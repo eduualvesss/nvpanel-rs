@@ -1,0 +1,5 @@
+# Garante marcacao systemd nos dispositivos NVIDIA para ordenacao de boot
+# sem alterar permissoes, dono ou grupo definidos pelo driver.
+SUBSYSTEM=="nvidia", KERNEL=="nvidia*", TAG+="systemd"
+KERNEL=="nvidia-modeset", TAG+="systemd"
+KERNEL=="nvidiactl", TAG+="systemd"

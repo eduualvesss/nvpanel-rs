@@ -4,8 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "nvpanel-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "nvpanel-run"
+path = "src/bin/nvpanel_run.rs"
+
 [dependencies]
 anyhow.workspace = true
-nvml-wrapper.workspace = true
 nvpanel-core.workspace = true
-
+tokio.workspace = true
+zbus.workspace = true

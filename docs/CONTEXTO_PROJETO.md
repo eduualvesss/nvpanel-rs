@@ -18,20 +18,27 @@
 - **`nvpanel-core`**:
   - Contratos D-Bus planos compatíveis com `zvariant::Type` (sem `Option<T>` e sem enums heterogêneos na fronteira IPC).
 
-## Hardware e Ambiente Validados (Fase 0)
+## Hardware e Ambiente Validados (Fase 0 — CONCLUÍDA)
 - **OS**: CachyOS (`linux-cachyos-lts`), KDE Plasma 6 (Wayland), Fish shell.
-- **GPU**: NVIDIA GeForce GTX 1060 6GB (Pascal, PCI `00000000:03:00.0`), driver `580.196.11` (GCC `16.2.1`).
+- **GPU**: NVIDIA GeForce GTX 1060 6GB (Pascal, GP106, PCI `00000000:03:00.0`), driver `580.196.11` (GCC `16.2.1`).
 - **Bibliotecas confirmadas no sistema**: `/usr/lib/libnvidia-ml.so.1` e `/usr/lib/libnvidia-api.so.1`.
 - **VBIOS real (lida via NVML)**:
   - Power Limit padrão: `120.0 W` (faixa `60.0 W .. 140.0 W`).
   - Ventoinhas: `1` ventoinha (`Fan #0`).
   - Clock P0 de VRAM: `4006 MHz`.
   - Offsets disponíveis: `gpc_clock_vf_offset` e `mem_clock_vf_offset`.
+- **Validação empírica NvAPI V/F (leitura validada)**:
+  - `80` pontos V/F válidos na faixa de tensão `450.00 mV` a `1243.75 mV`.
+  - Confirmado que na Pascal (GP106) a NvAPI reporta `GPC2CLK` (fator **2x** sobre `GPCCLK` nominal: `278..3822 MHz` corresponde a `139..1911 MHz`; cruzamento exato com `nvidia-smi` em P0: `873 MHz` == ponto `idx 15` `1746.0 MHz / 2`).
+  - O leitor NvAPI normaliza os pontos retornados para `GPCCLK` nominal (kHz) e expõe `clock_domain_divisor` (`2` para `GPC2CLK`, `1` para `GPCCLK`).
+- **Validação empírica `mem_clock_vf_offset` (em P0 com sleep de 400ms)**:
+  - `+50` na API NVML elevou o clock de memória de `4006 MHz` para `4032 MHz` (`+26 MHz`, razão `0.52x` pela quantização do PLL).
+  - **Decisão registrada**: `GpuProfile.mem_offset_mhz` armazena o valor exato da API NVML (convenção de taxa efetiva, alinhada ao LACT/`nvidia-settings`, preservando simetria `get == set`), com delta real em MCLK equivalente a `~0.5x` na GDDR5/Pascal.
 
 ## Decisões Arquiteturais Travadas (Fase 0)
 - **`/dev/nvidia-modeset`**: permissão `crw-rw-rw-` (`0666`); `nvpanel-nvkms` roda no `nvpanel-kde` (sem root), com trava estrita de ABI contra a versão do driver `580xx`.
 - **`nvidia_drm.modeset=Y` e `fbdev=Y`**: ambos em `/sys/module/nvidia_drm/parameters/` retornam `Permission denied` para usuário comum; o diagnóstico lê esses parâmetros via método D-Bus somente leitura no `nvpanel-daemon`.
-- **Locked clocks (`nvidia-smi -lgc`)**: não suportado na GTX 1060. `CoreMode::NvmlOffset` fica restrito a Power Limit + Core/Mem Offset; undervolt e trava de frequência dependem do backend `NvApiVfCurve` (layouts MIT adaptados do LACT em `.ref/lact_nvapi.rs`: `Info` 6.188 bytes, `Status` 88.844 bytes no heap via `Box::new_zeroed()`, `Control` 9.248 bytes, `_lib: Library` como último campo, `Send` sem `Sync`, e trava `VF_WRITE_VALIDATED = false` até validação empírica).
+- **Locked clocks (`nvidia-smi -lgc`)**: não suportado na GTX 1060. `CoreMode::NvmlOffset` fica restrito a Power Limit + Core/Mem Offset; undervolt e trava de frequência dependem do backend `NvApiVfCurve` (layouts MIT adaptados do LACT em `.ref/lact_nvapi.rs`: `Info` 6.188 bytes, `Status` 88.844 bytes no heap via `Box::new_zeroed()`, `Control` 9.248 bytes, `_lib: Library` como último campo, `Send` sem `Sync`). **`VF_WRITE_VALIDATED` continua `false`** até validação empírica dedicada posterior.
 - **`kscreen-doctor` (saída `DP-1`, `1920x1080@180.00*`)**:
   - `addCustomMode.<W>.<H>.<mHz>.<reduced|full>` e `removeCustomMode.<idx>` validados.
   - Sintaxe ICC confirmada: `output.<SAIDA>.iccprofile."<PATH>"` + `colorProfileSource.ICC` (SDR) e `hdrIccProfile` + `hdrColorProfileSource` (HDR).
@@ -43,10 +50,21 @@
 - **Referências**: `LICENSE-LACT` (MIT) na raiz e `.ref/lact_nvapi.rs` disponível localmente (ignorado no Git).
 
 ## Próximos Passos Imediatos
-1. **Finalizar Fase 0**:
-   - Adicionar sleep de `400ms` no `--test-mem-offset` do `nvpanel-cli` para confirmar fator 1x vs 2x da VRAM.
-   - Implementar leitor NvAPI somente leitura da curva V/F usando `.ref/lact_nvapi.rs` com testes unitários de tamanho em tempo de compilação e comparar com `nvidia-smi` sob carga.
-2. **Implementar Fase 1**:
-   - Expandir `nvpanel-core` (`GpuTelemetry`, `SystemDiagnostics`, `FanCurveConfig::interpolate`).
-   - Implementar `nvpanel-daemon` completo (`hardware.rs`, `watchdog.rs`, `polkit.rs`, `dbus_service.rs`, `main.rs`).
-   - Criar arquivos de integração em `system/{systemd,dbus,polkit,udev}`.
+1. **Fase 0 — CONCLUÍDA (Incrementos 1 e 2 finalizados)**:
+   - Leitor NvAPI somente leitura com normalização automática `GPC2CLK -> GPCCLK` e exposição de `clock_domain_divisor` em `crates/nvpanel-daemon/src/hw/nvapi.rs`.
+   - Contratos completos de `nvpanel-core` finalizados (`dbus`, `GpuTelemetry`, `SystemDiagnostics`, `LeaseInfo`, `FanCurveConfig::interpolate`, serialização TOML de `GpuProfile`, `GpuProfile::stock_default`, e suíte de testes unitários).
+   - `nvpanel-cli probe --vf-curve` atualizado para exibir o divisor detectado e frequências normalizadas.
+2. **Fase 1 — CONCLUÍDA (Incrementos 3 e 4 finalizados)**:
+   - **Fase 1A (Incremento 3 — Motor Interno do `nvpanel-daemon`)**:
+     - `SystemDiagnostics` expandido em `nvpanel-core` com `drm_modeset`, `drm_fbdev`, `safe_mode_active` e `safe_mode_reason` (planos, sem `Option<T>`).
+     - Camada `hw/` em `nvpanel-daemon`: `GpuBackend` + `HwError` (`backend.rs`), `RealGpuBackend` integrando NVML + `Option<NvApi>` + `read_sysfs_bool` (`nvml.rs`), e `HardwareWorkerHandle` (`Send + Sync`, thread dedicada com rollback atômico, travas `VF_WRITE_VALIDATED`/`locked_clocks_supported`/VBIOS e loop de fan curve de 1s com histerese em `worker.rs`).
+     - Implementados `watchdog.rs` (`nvpanel.safe=1`, `applying.lock` atômico e liberação após 20s), `profiles.rs` (`ProfileStore` com bloqueio de path traversal e escrita atômica) e `leases.rs` (`LeaseManager` com pilha de leases e limpeza por `owner_bus_name`).
+   - **Fase 1B (Incremento 4 — Servidor D-Bus, Polkit, Integração de Sistema e Migração da CLI)**:
+     - Autorização Polkit fail-closed (`polkit.rs`) consultando `org.freedesktop.PolicyKit1.Authority` com ações `apply-profile`, `manage-profiles` e `acquire-lease`.
+     - Serviço System D-Bus `org.nvpanel.Daemon` (`/org/nvpanel/Daemon`) em `dbus_service.rs`, validação Polkit em todos os 8 métodos mutáveis, 7 métodos somente leitura e watcher `NameOwnerChanged` para liberação automática de leases após `SIGKILL`.
+     - Binário `nvpanel-daemon` em `src/main.rs` com suporte a `--reset` (`ExecStopPost`), fluxo de boot seguro (`boot.toml` + watchdog `applying.lock`) e encerramento limpo em `SIGTERM`/`SIGINT`.
+     - Arquivos de integração de sistema criados em `system/systemd/nvpanel-daemon.service`, `system/dbus/org.nvpanel.Daemon.conf`, `system/polkit/org.nvpanel.daemon.policy` e `system/udev/99-nvpanel.rules`.
+     - `nvpanel-cli` migrado para cliente D-Bus puro (removidas dependências diretas `nvpanel-daemon` e `nvml-wrapper`) com subcomandos `status`, `vf-curve`, `profiles`, `leases`, `reset` e `run`, além do binário dedicado `nvpanel-run`.
+3. **Próximo passo — Fase 2 (`nvpanel-nvkms` + `nvpanel-kde`)**:
+   - Implementar controle nativo de cor/Digital Vibrance em `nvpanel-nvkms` (`/dev/nvidia-modeset`, sem root, com trava estrita de ABI contra driver `580xx`).
+   - Implementar serviço de sessão `nvpanel-kde` (`org.nvpanel.Kde`, `systemd --user`) integrando `kscreen-doctor` (resoluções customizadas, perfis ICC SDR/HDR e rollback de vídeo de 15s) e `nvpanel-nvkms`.

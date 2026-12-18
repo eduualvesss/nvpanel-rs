@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>nvpanel-rs</vendor>
+  <vendor_url>https://github.com/eduualvesss/nvpanel-rs</vendor_url>
+
+  <action id="org.nvpanel.daemon.apply-profile">
+    <description>Apply NVIDIA GPU tuning profile or reset to stock</description>
+    <message>Authentication is required to modify NVIDIA GPU power, clock, or fan settings.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.nvpanel.daemon.manage-profiles">
+    <description>Create, update, or delete saved NVIDIA GPU profiles</description>
+    <message>Authentication is required to manage saved NVIDIA GPU profiles or boot configuration.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.nvpanel.daemon.acquire-lease">
+    <description>Acquire or release a temporary saved GPU profile lease</description>
+    <message>Authentication is required to acquire a temporary NVIDIA GPU profile lease.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

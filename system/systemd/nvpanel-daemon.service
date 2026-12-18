@@ -1,0 +1,35 @@
+[Unit]
+Description=nvpanel-rs NVIDIA GPU Tuning Daemon
+Documentation=https://github.com/eduualvesss/nvpanel-rs
+After=systemd-udevd.service dbus.service
+Wants=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.nvpanel.Daemon
+ExecStart=/usr/bin/nvpanel-daemon
+ExecStopPost=/usr/bin/nvpanel-daemon --reset
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+# Endurecimento compativel com NVML/NvAPI, /etc/nvpanel, /var/lib/nvpanel,
+# /sys/module/nvidia_drm/parameters/ e /proc/cmdline.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/nvpanel /var/lib/nvpanel
+ConfigurationDirectory=nvpanel
+StateDirectory=nvpanel
+PrivateTmp=yes
+ProtectKernelTunables=no
+DevicePolicy=closed
+DeviceAllow=char-nvidia rwm
+DeviceAllow=/dev/nvidiactl rwm
+DeviceAllow=/dev/nvidia-modeset rwm
+DeviceAllow=/dev/nvidia-uvm rwm
+# Em distros onde o nome em /proc/devices difira de "nvidia", pode-se usar
+# DeviceAllow=char-195 rwm
+
+[Install]
+WantedBy=multi-user.target

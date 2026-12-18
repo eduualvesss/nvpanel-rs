@@ -13,3 +13,4 @@ Estas regras são obrigatórias para qualquer sessão ou tarefa neste repositór
    - Sem emojis nativos.
    - Sem travessões.
 6. **Atualização da memória técnica**: Sempre que uma etapa ou validação em hardware for concluída, atualize `docs/CONTEXTO_PROJETO.md` antes de encerrar a tarefa.
+7. **Registro de alterações em `docs/alteracoes/`**: Toda vez que o agente produzir alterações no repositório, salve um arquivo `.md` dentro da pasta já existente `docs/alteracoes/` (sem criar outras pastas paralelas) contendo o relatório de alterações enviado no chat (padrão de nome `YYYY-MM-DD_HHMM-<slug>.md`).

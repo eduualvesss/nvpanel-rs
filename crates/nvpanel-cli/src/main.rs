@@ -1,93 +1,251 @@
-use anyhow::{Context, Result};
-use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-use nvml_wrapper::Nvml;
+//! Cliente CLI puro de `org.nvpanel.Daemon` via System D-Bus (sem root).
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+use anyhow::{bail, Context, Result};
+use nvpanel_cli::proxy::connect_daemon;
+use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
 
-    match args.get(1).map(String::as_str) {
-        Some("probe") => {
-            let test_mem = args
-                .windows(2)
-                .find(|w| w[0] == "--test-mem-offset")
-                .and_then(|w| w[1].parse::<i32>().ok());
-            run_nvml_probe(test_mem)
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match args.first().map(String::as_str) {
+        Some("status") => run_status().await,
+        Some("vf-curve") => run_vf_curve().await,
+        Some("profiles") => run_profiles(&args[1..]).await,
+        Some("leases") => run_leases().await,
+        Some("reset") => run_reset().await,
+        Some("run") => {
+            let parsed = parse_run_args(&args[1..])?;
+            let code = execute_with_lease(&parsed).await?;
+            std::process::exit(code);
         }
-        _ => {
-            println!("Uso:");
-            println!("  nvpanel-cli probe");
-            println!("  sudo nvpanel-cli probe --test-mem-offset 50");
+        Some("--help") | Some("-h") | Some("help") | None => {
+            print_usage();
             Ok(())
+        }
+        Some(other) => {
+            print_usage();
+            bail!("subcomando desconhecido: {other}");
         }
     }
 }
 
-fn run_nvml_probe(test_mem_offset: Option<i32>) -> Result<()> {
-    let nvml = Nvml::init().context("falha ao inicializar NVML (libnvidia-ml.so)")?;
-    let dev = nvml.device_by_index(0).context("nenhuma GPU NVIDIA no indice 0")?;
+fn print_usage() {
+    println!("Uso:");
+    println!("  nvpanel-cli status");
+    println!("  nvpanel-cli vf-curve");
+    println!("  nvpanel-cli profiles list");
+    println!("  nvpanel-cli profiles show <name>");
+    println!("  nvpanel-cli profiles apply <name>");
+    println!("  nvpanel-cli profiles delete <name>");
+    println!("  nvpanel-cli leases");
+    println!("  nvpanel-cli reset");
+    println!("  nvpanel-cli run --profile <name> -- <cmd> [args...]");
+}
 
-    let name = dev.name()?;
-    let driver = nvml.sys_driver_version()?;
-    let pci = dev.pci_info()?;
+fn format_pstate(pstate: u8) -> String {
+    if pstate == u8::MAX {
+        String::from("Unknown")
+    } else {
+        format!("P{pstate}")
+    }
+}
 
-    let pwr_default = dev.power_management_limit_default()? as f64 / 1000.0;
-    let pwr_current = dev.power_management_limit()? as f64 / 1000.0;
-    let pwr_limits = dev.power_management_limit_constraints()?;
+async fn run_status() -> Result<()> {
+    let (_conn, proxy) = connect_daemon().await?;
+    let telemetry = proxy
+        .get_telemetry()
+        .await
+        .context("falha ao consultar GetTelemetry no nvpanel-daemon")?;
+    let diag = proxy
+        .get_diagnostics()
+        .await
+        .context("falha ao consultar GetDiagnostics no nvpanel-daemon")?;
 
-    let num_fans = dev.num_fans().unwrap_or(0);
-    let temp = dev.temperature(TemperatureSensor::Gpu)?;
-    let gr_clk = dev.clock_info(Clock::Graphics)?;
-    let mem_clk = dev.clock_info(Clock::Memory)?;
-
-    println!("=== NVML Probe (Fase 0) ===");
-    println!("GPU:              {name} ({})", pci.bus_id);
-    println!("Driver NVML:      {driver}");
-    println!("Temperatura:      {temp} C");
+    println!("=== Telemetria GPU ===");
     println!(
-        "Power Limit:      atual {pwr_current:.1} W | padrao {pwr_default:.1} W | faixa {:.1} W .. {:.1} W",
-        pwr_limits.min_limit as f64 / 1000.0,
-        pwr_limits.max_limit as f64 / 1000.0
+        "GPU #{}:           {} ({})",
+        telemetry.gpu_index, telemetry.name, telemetry.pci_bus_id
     );
-    println!("Clocks atuais:    Core {gr_clk} MHz | Mem {mem_clk} MHz");
-    println!("Ventoinhas:       {num_fans}");
-    for idx in 0..num_fans {
-        let speed = dev.fan_speed(idx).unwrap_or(0);
-        println!("  Fan #{idx}:        {speed}%");
+    println!("Driver:           {}", telemetry.driver_version);
+    println!("Perfil ativo:     {}", telemetry.active_profile);
+    println!("Leases ativos:    {}", telemetry.active_lease_count);
+    println!("P-State:          {}", format_pstate(telemetry.pstate));
+    println!("Temperatura:      {} C", telemetry.temp_c);
+    println!(
+        "Consumo / Limite: {:.1} W / {:.1} W (padrao {:.1} W | faixa {:.1} W .. {:.1} W)",
+        f64::from(telemetry.power_draw_mw) / 1000.0,
+        f64::from(telemetry.power_limit_mw) / 1000.0,
+        f64::from(telemetry.power_default_mw) / 1000.0,
+        f64::from(telemetry.power_min_mw) / 1000.0,
+        f64::from(telemetry.power_max_mw) / 1000.0
+    );
+    println!(
+        "Clocks:           Core {} MHz ({:+} MHz) | Mem {} MHz ({:+} MHz)",
+        telemetry.core_clock_mhz,
+        telemetry.core_offset_mhz,
+        telemetry.mem_clock_mhz,
+        telemetry.mem_offset_mhz
+    );
+    if telemetry.fan_speeds_percent.is_empty() {
+        println!("Ventoinhas:       nenhuma reportada");
+    } else {
+        let fans: Vec<String> = telemetry
+            .fan_speeds_percent
+            .iter()
+            .enumerate()
+            .map(|(i, pct)| format!("#{i}={pct}%"))
+            .collect();
+        println!("Ventoinhas:       {}", fans.join(", "));
     }
 
-    match dev.gpc_clock_vf_offset() {
-        Ok(v) => println!("Core VF Offset:   {v} MHz"),
-        Err(e) => println!("Core VF Offset:   indisponivel ({e})"),
-    }
-    match dev.mem_clock_vf_offset() {
-        Ok(v) => println!("Mem VF Offset:    {v} MHz"),
-        Err(e) => println!("Mem VF Offset:    indisponivel ({e})"),
-    }
-
-    if let Some(delta) = test_mem_offset {
-        println!();
-        println!("--- Teste de Multiplicador Mem Offset (+{delta} MHz) ---");
-        let before_offset = dev.mem_clock_vf_offset().unwrap_or(0);
-        let before_clk = dev.clock_info(Clock::Memory)?;
-
-        if let Err(e) = dev.set_mem_clock_vf_offset(delta) {
-            println!("Falha ao aplicar set_mem_clock_vf_offset({delta}): {e}");
-            return Ok(());
-        }
-
-        let after_offset = dev.mem_clock_vf_offset().unwrap_or(0);
-        let after_clk = dev.clock_info(Clock::Memory)?;
-
-        let _ = dev.set_mem_clock_vf_offset(before_offset);
-
-        println!("Offset antes: {before_offset} MHz -> lido apos escrita: {after_offset} MHz");
-        println!(
-            "Clock Mem antes: {before_clk} MHz -> apos escrita: {after_clk} MHz (delta observado: {} MHz)",
-            after_clk as i32 - before_clk as i32
-        );
-        println!("Offset restaurado para {before_offset} MHz.");
+    println!();
+    println!("=== Diagnostico do Sistema ===");
+    println!("Daemon versao:    {}", diag.daemon_version);
+    println!("NVML disponivel:  {}", diag.nvml_available);
+    println!("NvAPI disponivel: {}", diag.nvapi_available);
+    println!("VF write valid.:  {}", diag.vf_write_validated);
+    println!("Locked clocks:    {}", diag.locked_clocks_supported);
+    println!("VF clock divisor: {}x", diag.vf_clock_divisor);
+    println!("NVKMS acessivel:  {}", diag.nvkms_device_accessible);
+    println!("drm_modeset:      {}", diag.drm_modeset);
+    println!("drm_fbdev:        {}", diag.drm_fbdev);
+    println!("safe_mode_active: {}", diag.safe_mode_active);
+    if !diag.safe_mode_reason.is_empty() {
+        println!("safe_mode_reason: {}", diag.safe_mode_reason);
     }
 
     Ok(())
 }
 
+async fn run_vf_curve() -> Result<()> {
+    let (_conn, proxy) = connect_daemon().await?;
+    let points = proxy
+        .get_vf_curve()
+        .await
+        .context("falha ao consultar GetVfCurve no nvpanel-daemon")?;
+    let diag = proxy.get_diagnostics().await.ok();
+
+    println!("=== Curva V/F (normalizada GPCCLK) ===");
+    if let Some(d) = diag {
+        println!("Divisor dominio:  {}x", d.vf_clock_divisor);
+    }
+    println!("Pontos validos:   {}", points.len());
+
+    if points.is_empty() {
+        println!("Nenhum ponto V/F retornado.");
+        return Ok(());
+    }
+
+    println!();
+    println!("idx | voltage_mV | base_MHz | effective_MHz | offset_MHz");
+    println!("----+------------+----------+---------------+-----------");
+    for p in &points {
+        println!(
+            "{:>3} | {:>10.2} | {:>8.1} | {:>13.1} | {:>+10.1}",
+            p.index,
+            f64::from(p.voltage_uv) / 1000.0,
+            f64::from(p.base_freq_khz) / 1000.0,
+            f64::from(p.effective_freq_khz) / 1000.0,
+            f64::from(p.offset_khz) / 1000.0
+        );
+    }
+
+    Ok(())
+}
+
+async fn run_profiles(args: &[String]) -> Result<()> {
+    let (_conn, proxy) = connect_daemon().await?;
+
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let names = proxy
+                .list_profiles()
+                .await
+                .context("falha ao listar perfis")?;
+            if names.is_empty() {
+                println!("Nenhum perfil salvo.");
+            } else {
+                for name in names {
+                    println!("{name}");
+                }
+            }
+            Ok(())
+        }
+        Some("show") => {
+            let name = args
+                .get(1)
+                .context("uso: nvpanel-cli profiles show <name>")?;
+            let profile = proxy
+                .get_profile(name)
+                .await
+                .with_context(|| format!("falha ao carregar perfil '{name}'"))?;
+            let toml = profile
+                .to_toml_string()
+                .context("falha ao formatar perfil em TOML")?;
+            print!("{toml}");
+            Ok(())
+        }
+        Some("apply") => {
+            let name = args
+                .get(1)
+                .context("uso: nvpanel-cli profiles apply <name>")?;
+            proxy
+                .apply_saved_profile(name)
+                .await
+                .with_context(|| format!("falha ao aplicar perfil '{name}'"))?;
+            println!("Perfil '{name}' aplicado.");
+            Ok(())
+        }
+        Some("delete") => {
+            let name = args
+                .get(1)
+                .context("uso: nvpanel-cli profiles delete <name>")?;
+            proxy
+                .delete_profile(name)
+                .await
+                .with_context(|| format!("falha ao remover perfil '{name}'"))?;
+            println!("Perfil '{name}' removido.");
+            Ok(())
+        }
+        _ => bail!("uso: nvpanel-cli profiles <list|show <name>|apply <name>|delete <name>>"),
+    }
+}
+
+async fn run_leases() -> Result<()> {
+    let (_conn, proxy) = connect_daemon().await?;
+    let leases = proxy
+        .list_leases()
+        .await
+        .context("falha ao listar leases ativos")?;
+
+    if leases.is_empty() {
+        println!("Nenhum lease ativo.");
+        return Ok(());
+    }
+
+    println!("lease_id | profile | pid | owner | acquired_unix");
+    println!("---------+---------+-----+-------+--------------");
+    for lease in leases {
+        println!(
+            "{} | {} | {} | {} | {}",
+            lease.lease_id,
+            lease.profile_name,
+            lease.pid,
+            lease.owner_bus_name,
+            lease.acquired_unix_secs
+        );
+    }
+
+    Ok(())
+}
+
+async fn run_reset() -> Result<()> {
+    let (_conn, proxy) = connect_daemon().await?;
+    proxy
+        .reset_to_stock()
+        .await
+        .context("falha ao executar ResetToStock no nvpanel-daemon")?;
+    println!("GPU restaurada para configuracoes de fabrica (stock).");
+    Ok(())
+}
