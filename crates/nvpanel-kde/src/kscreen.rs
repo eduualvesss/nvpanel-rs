@@ -1,0 +1,932 @@
+//! Ponte assincrona para `kscreen-doctor` (KDE Plasma 6 / Wayland).
+//! Executa argumentos diretamente via `execve` (sem shell) e valida todas
+//! as entradas antes de acionar o compositor.
+
+use nvpanel_core::{
+    validate_output_name, ColorProfileTarget, CoreError, CustomModeRequest, DisplayModeInfo,
+    DisplayOutputInfo,
+};
+use serde::Deserialize;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path};
+use std::pin::Pin;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::runtime::Handle;
+
+pub type KScreenFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type RegularFileChecker = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+#[derive(Debug, Error)]
+pub enum KScreenError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error("mode_id invalido: '{0}'")]
+    InvalidModeId(String),
+    #[error("caminho de perfil ICC invalido ou inseguro: '{0}'")]
+    InvalidIccPath(String),
+    #[error("extensao de perfil ICC invalida (esperado .icc ou .icm): '{0}'")]
+    InvalidIccExtension(String),
+    #[error("arquivo de perfil ICC nao encontrado ou nao e arquivo regular: '{0}'")]
+    IccFileNotFound(String),
+    #[error("falha ao executar kscreen-doctor: {0}")]
+    SpawnFailed(String),
+    #[error("kscreen-doctor retornou codigo {exit_code}: {stderr}")]
+    CommandFailed { exit_code: i32, stderr: String },
+    #[error("falha ao interpretar JSON de kscreen-doctor: {0}")]
+    JsonParse(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+    pub exit_code: i32,
+}
+
+/// Executor abstrato do binario `kscreen-doctor` para permitir mocks
+/// deterministicos nos testes sem tocar no monitor real.
+pub trait KScreenRunner: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        args: &'a [String],
+    ) -> KScreenFuture<'a, Result<CommandOutput, KScreenError>>;
+
+    fn is_available(&self) -> bool;
+}
+
+#[derive(Debug, Clone)]
+pub struct RealKScreenRunner {
+    runtime: Handle,
+}
+
+impl RealKScreenRunner {
+    pub fn new(runtime: Handle) -> Self {
+        Self { runtime }
+    }
+
+    /// Captura o `Handle` do runtime Tokio atual.
+    /// Deve ser chamado dentro de um contexto Tokio ativo (ex.: `main`).
+    pub fn from_current() -> Self {
+        Self::new(Handle::current())
+    }
+
+    async fn exec_command(
+        &self,
+        program: &'static str,
+        args: Vec<String>,
+    ) -> Result<CommandOutput, KScreenError> {
+        // Despacha no runtime Tokio explicito para funcionar tambem quando chamado
+        // a partir da thread `zruntime` do zbus (sem reactor Tokio ativo).
+        // Invoca o binario diretamente via execve, sem shell intermediario.
+        let output = self
+            .runtime
+            .spawn(async move { Command::new(program).args(&args).output().await })
+            .await
+            .map_err(|err| {
+                KScreenError::SpawnFailed(format!("task de execucao de {program} falhou: {err}"))
+            })?
+            .map_err(|err| KScreenError::SpawnFailed(err.to_string()))?;
+
+        Ok(CommandOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            success: output.status.success(),
+            exit_code: output.status.code().unwrap_or(-1),
+        })
+    }
+}
+
+impl KScreenRunner for RealKScreenRunner {
+    fn run<'a>(
+        &'a self,
+        args: &'a [String],
+    ) -> KScreenFuture<'a, Result<CommandOutput, KScreenError>> {
+        let args_owned = args.to_vec();
+        Box::pin(async move { self.exec_command("kscreen-doctor", args_owned).await })
+    }
+
+    fn is_available(&self) -> bool {
+        find_executable_in_path("kscreen-doctor")
+    }
+}
+
+fn find_executable_in_path(binary_name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove sequencias de escape ANSI (CSI/OSC) emitidas pelo `kscreen-doctor`
+/// antes do parse JSON ou formatacao de mensagens de erro.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.peek().copied() {
+            Some('[') => {
+                // Sequencia CSI: ESC [ ... <final byte 0x40..=0x7E>
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                // Sequencia OSC: ESC ] ... (BEL ou ST = ESC \)
+                let _ = chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                let _ = chars.next();
+            }
+            None => {}
+        }
+    }
+
+    out
+}
+
+pub fn validate_mode_id(mode_id: &str) -> Result<(), KScreenError> {
+    if mode_id.is_empty() || mode_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(KScreenError::InvalidModeId(mode_id.to_owned()));
+    }
+    Ok(())
+}
+
+fn default_regular_file_checker() -> RegularFileChecker {
+    Arc::new(|path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    })
+}
+
+pub struct KScreenBridge {
+    runner: Arc<dyn KScreenRunner>,
+    is_regular_file: RegularFileChecker,
+}
+
+impl KScreenBridge {
+    pub fn new(runner: Arc<dyn KScreenRunner>) -> Self {
+        Self {
+            runner,
+            is_regular_file: default_regular_file_checker(),
+        }
+    }
+
+    pub fn with_file_checker(
+        runner: Arc<dyn KScreenRunner>,
+        is_regular_file: RegularFileChecker,
+    ) -> Self {
+        Self {
+            runner,
+            is_regular_file,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.runner.is_available()
+    }
+
+    pub async fn list_outputs(&self) -> Result<Vec<DisplayOutputInfo>, KScreenError> {
+        let args = vec![String::from("--json")];
+        let output = self.exec_checked(&args).await?;
+        parse_kscreen_outputs(&output.stdout)
+    }
+
+    pub async fn add_custom_mode(&self, req: &CustomModeRequest) -> Result<(), KScreenError> {
+        req.validate()?;
+        let arg = format!(
+            "output.{}.addCustomMode.{}.{}.{}.{}",
+            req.output_name,
+            req.width,
+            req.height,
+            req.refresh_mhz,
+            req.timing.as_kscreen_str()
+        );
+        self.exec_checked(&[arg]).await?;
+        Ok(())
+    }
+
+    pub async fn remove_custom_mode(
+        &self,
+        output_name: &str,
+        mode_index: u32,
+    ) -> Result<(), KScreenError> {
+        validate_output_name(output_name)?;
+        let arg = format!("output.{output_name}.removeCustomMode.{mode_index}");
+        self.exec_checked(&[arg]).await?;
+        Ok(())
+    }
+
+    pub async fn apply_mode(&self, output_name: &str, mode_id: &str) -> Result<(), KScreenError> {
+        validate_output_name(output_name)?;
+        validate_mode_id(mode_id)?;
+        let arg = format!("output.{output_name}.mode.{mode_id}");
+        self.exec_checked(&[arg]).await?;
+        Ok(())
+    }
+
+    pub async fn set_icc_profile(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        icc_path: &str,
+    ) -> Result<(), KScreenError> {
+        validate_output_name(output_name)?;
+
+        if icc_path.is_empty() {
+            let reset_arg = match target {
+                ColorProfileTarget::Sdr => {
+                    format!("output.{output_name}.colorProfileSource.sRGB")
+                }
+                ColorProfileTarget::Hdr => {
+                    format!("output.{output_name}.hdrColorProfileSource.sRGB")
+                }
+            };
+            self.exec_checked(&[reset_arg]).await?;
+            return Ok(());
+        }
+
+        self.validate_icc_path(icc_path)?;
+
+        // Como `tokio::process::Command::args` executa diretamente via `execve` (sem shell),
+        // `<PATH>` e passado sem aspas literais extras; as aspas exibidas em `kscreen-doctor --help`
+        // servem apenas para protecao em invocacoes interativas de shell.
+        let args = match target {
+            ColorProfileTarget::Sdr => vec![
+                format!("output.{output_name}.iccprofile.{icc_path}"),
+                format!("output.{output_name}.colorProfileSource.ICC"),
+            ],
+            ColorProfileTarget::Hdr => vec![
+                format!("output.{output_name}.hdrIccProfile.{icc_path}"),
+                format!("output.{output_name}.hdrColorProfileSource.ICC"),
+            ],
+        };
+
+        self.exec_checked(&args).await?;
+        Ok(())
+    }
+
+    fn validate_icc_path(&self, icc_path: &str) -> Result<(), KScreenError> {
+        if icc_path.trim().is_empty()
+            || icc_path.contains("..")
+            || icc_path.contains('\0')
+            || icc_path.contains('\n')
+            || icc_path.contains('\r')
+            || icc_path.contains('"')
+            || icc_path.contains('\'')
+            || Path::new(icc_path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(KScreenError::InvalidIccPath(icc_path.to_owned()));
+        }
+
+        let path = Path::new(icc_path);
+        let valid_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("icc") || e.eq_ignore_ascii_case("icm"))
+            .unwrap_or(false);
+        if !valid_ext {
+            return Err(KScreenError::InvalidIccExtension(icc_path.to_owned()));
+        }
+
+        if !(self.is_regular_file)(path) {
+            return Err(KScreenError::IccFileNotFound(icc_path.to_owned()));
+        }
+
+        Ok(())
+    }
+
+    async fn exec_checked(&self, args: &[String]) -> Result<CommandOutput, KScreenError> {
+        let output = self.runner.run(args).await?;
+        if !output.success {
+            let clean_err = strip_ansi(&output.stderr).trim().to_owned();
+            let detail = if clean_err.is_empty() {
+                strip_ansi(&output.stdout).trim().to_owned()
+            } else {
+                clean_err
+            };
+            return Err(KScreenError::CommandFailed {
+                exit_code: output.exit_code,
+                stderr: detail,
+            });
+        }
+        Ok(output)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawKScreenDoc {
+    #[serde(default)]
+    outputs: Vec<RawOutput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOutput {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    connected: bool,
+    #[serde(default)]
+    current_mode_id: Option<String>,
+    #[serde(default)]
+    preferred_modes: Vec<String>,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default)]
+    hdr: bool,
+    #[serde(default)]
+    icc_profile_path: Option<String>,
+    #[serde(default, alias = "hdrIccProfile")]
+    hdr_icc_profile_path: Option<String>,
+    #[serde(default)]
+    modes: Vec<RawMode>,
+    #[serde(default)]
+    custom_modes: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    size: RawSize,
+    #[serde(default)]
+    refresh_rate: f64,
+    #[serde(default, alias = "custom")]
+    is_custom: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSize {
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+fn parse_kscreen_outputs(raw_stdout: &str) -> Result<Vec<DisplayOutputInfo>, KScreenError> {
+    let cleaned = strip_ansi(raw_stdout);
+    let trimmed = cleaned.trim();
+    let doc: RawKScreenDoc =
+        serde_json::from_str(trimmed).map_err(|err| KScreenError::JsonParse(err.to_string()))?;
+
+    let mut outputs = Vec::with_capacity(doc.outputs.len());
+    for raw in doc.outputs {
+        let current_mode_id = raw.current_mode_id.unwrap_or_default();
+        let scale = raw.scale.unwrap_or(1.0);
+        let scale_percent = if scale.is_finite() && scale >= 0.0 {
+            (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        } else {
+            100
+        };
+
+        let modes = raw
+            .modes
+            .into_iter()
+            .map(|mode| {
+                let refresh_mhz = if mode.refresh_rate.is_finite() && mode.refresh_rate >= 0.0 {
+                    (mode.refresh_rate * 1000.0)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                };
+                let is_current = !current_mode_id.is_empty() && mode.id == current_mode_id;
+                let is_preferred = raw.preferred_modes.iter().any(|pref| pref == &mode.id);
+                let is_custom = mode.is_custom
+                    || matches_custom_mode_list(
+                        &raw.custom_modes,
+                        &mode.id,
+                        mode.size.width,
+                        mode.size.height,
+                        refresh_mhz,
+                    );
+
+                DisplayModeInfo {
+                    id: mode.id,
+                    width: mode.size.width,
+                    height: mode.size.height,
+                    refresh_mhz,
+                    is_current,
+                    is_preferred,
+                    is_custom,
+                }
+            })
+            .collect();
+
+        outputs.push(DisplayOutputInfo {
+            id: raw.id,
+            name: raw.name,
+            enabled: raw.enabled,
+            connected: raw.connected,
+            current_mode_id,
+            scale_percent,
+            hdr_enabled: raw.hdr,
+            sdr_icc_path: raw.icc_profile_path.unwrap_or_default(),
+            hdr_icc_path: raw.hdr_icc_profile_path.unwrap_or_default(),
+            vibrance: 0,
+            modes,
+        });
+    }
+
+    Ok(outputs)
+}
+
+fn matches_custom_mode_list(
+    custom_modes: &[serde_json::Value],
+    mode_id: &str,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) -> bool {
+    custom_modes.iter().any(|entry| {
+        if let Some(id) = entry.as_str() {
+            return id == mode_id;
+        }
+        if let Some(obj) = entry.as_object() {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                if id == mode_id {
+                    return true;
+                }
+            }
+            let w = obj
+                .get("size")
+                .and_then(|s| s.get("width"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| obj.get("width").and_then(|v| v.as_u64()));
+            let h = obj
+                .get("size")
+                .and_then(|s| s.get("height"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| obj.get("height").and_then(|v| v.as_u64()));
+            let hz = obj.get("refreshRate").and_then(|v| v.as_f64());
+            if let (Some(w), Some(h), Some(hz)) = (w, h, hz) {
+                let entry_mhz = (hz * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+                return w == u64::from(width)
+                    && h == u64::from(height)
+                    && entry_mhz.abs_diff(refresh_mhz) <= 2;
+            }
+        }
+        false
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use nvpanel_core::TimingStandard;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    pub(crate) struct MockKScreenRunner {
+        pub(crate) available: bool,
+        pub(crate) json_stdout: Mutex<String>,
+        pub(crate) recorded_calls: Mutex<Vec<Vec<String>>>,
+        pub(crate) fail_next_write: Mutex<bool>,
+    }
+
+    impl MockKScreenRunner {
+        pub(crate) fn new(json_stdout: impl Into<String>) -> Arc<Self> {
+            Arc::new(Self {
+                available: true,
+                json_stdout: Mutex::new(json_stdout.into()),
+                recorded_calls: Mutex::new(Vec::new()),
+                fail_next_write: Mutex::new(false),
+            })
+        }
+
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
+            self.recorded_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl KScreenRunner for MockKScreenRunner {
+        fn run<'a>(
+            &'a self,
+            args: &'a [String],
+        ) -> KScreenFuture<'a, Result<CommandOutput, KScreenError>> {
+            let args_owned = args.to_vec();
+            Box::pin(async move {
+                self.recorded_calls.lock().unwrap().push(args_owned.clone());
+
+                if args_owned.len() == 1 && args_owned[0] == "--json" {
+                    let stdout = self.json_stdout.lock().unwrap().clone();
+                    return Ok(CommandOutput {
+                        stdout,
+                        stderr: String::new(),
+                        success: true,
+                        exit_code: 0,
+                    });
+                }
+
+                let mut fail = self.fail_next_write.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Ok(CommandOutput {
+                        stdout: String::new(),
+                        stderr: String::from("\x1b[31mfailed to apply output config\x1b[0m"),
+                        success: false,
+                        exit_code: 1,
+                    });
+                }
+
+                Ok(CommandOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    success: true,
+                    exit_code: 0,
+                })
+            })
+        }
+
+        fn is_available(&self) -> bool {
+            self.available
+        }
+    }
+
+    pub(crate) fn sample_plasma6_json_with_ansi() -> String {
+        String::from(
+            "\x1b[32m{\n\
+            \"outputs\": [\n\
+                {\n\
+                    \"id\": 1,\n\
+                    \"name\": \"DP-1\",\n\
+                    \"enabled\": true,\n\
+                    \"connected\": true,\n\
+                    \"currentModeId\": \"2\",\n\
+                    \"preferredModes\": [\"1\"],\n\
+                    \"scale\": 1.25,\n\
+                    \"hdr\": true,\n\
+                    \"iccProfilePath\": \"/home/user/sdr.icc\",\n\
+                    \"hdrIccProfilePath\": \"/home/user/hdr.icm\",\n\
+                    \"modes\": [\n\
+                        {\n\
+                            \"id\": \"1\",\n\
+                            \"name\": \"1920x1080@60\",\n\
+                            \"refreshRate\": 59.94300079345703,\n\
+                            \"size\": { \"width\": 1920, \"height\": 1080 }\n\
+                        },\n\
+                        {\n\
+                            \"id\": \"2\",\n\
+                            \"name\": \"1920x1080@180\",\n\
+                            \"refreshRate\": 180.0030059814453,\n\
+                            \"size\": { \"width\": 1920, \"height\": 1080 }\n\
+                        },\n\
+                        {\n\
+                            \"id\": \"99\",\n\
+                            \"name\": \"1920x1080@144\",\n\
+                            \"refreshRate\": 144,\n\
+                            \"size\": { \"width\": 1920, \"height\": 1080 },\n\
+                            \"custom\": true\n\
+                        }\n\
+                    ]\n\
+                },\n\
+                {\n\
+                    \"id\": 2,\n\
+                    \"name\": \"HDMI-A-1\",\n\
+                    \"enabled\": false,\n\
+                    \"connected\": false,\n\
+                    \"currentModeId\": null,\n\
+                    \"scale\": null,\n\
+                    \"hdr\": false,\n\
+                    \"iccProfilePath\": null,\n\
+                    \"modes\": []\n\
+                }\n\
+            ]\n\
+            }\x1b[0m\n",
+        )
+    }
+
+    #[tokio::test]
+    async fn list_outputs_strips_ansi_and_converts_refresh_rate_to_mhz() {
+        let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        let outputs = bridge.list_outputs().await.unwrap();
+        assert_eq!(outputs.len(), 2);
+
+        let dp1 = &outputs[0];
+        assert_eq!(dp1.id, 1);
+        assert_eq!(dp1.name, "DP-1");
+        assert!(dp1.enabled);
+        assert!(dp1.connected);
+        assert_eq!(dp1.current_mode_id, "2");
+        assert_eq!(dp1.scale_percent, 125);
+        assert!(dp1.hdr_enabled);
+        assert_eq!(dp1.sdr_icc_path, "/home/user/sdr.icc");
+        assert_eq!(dp1.hdr_icc_path, "/home/user/hdr.icm");
+        assert_eq!(dp1.vibrance, 0);
+        assert_eq!(dp1.modes.len(), 3);
+
+        assert_eq!(dp1.modes[0].id, "1");
+        assert_eq!(dp1.modes[0].width, 1920);
+        assert_eq!(dp1.modes[0].height, 1080);
+        assert_eq!(dp1.modes[0].refresh_mhz, 59_943);
+        assert!(!dp1.modes[0].is_current);
+        assert!(dp1.modes[0].is_preferred);
+        assert!(!dp1.modes[0].is_custom);
+
+        assert_eq!(dp1.modes[1].id, "2");
+        assert_eq!(dp1.modes[1].refresh_mhz, 180_003);
+        assert!(dp1.modes[1].is_current);
+        assert!(!dp1.modes[1].is_preferred);
+        assert!(!dp1.modes[1].is_custom);
+
+        assert_eq!(dp1.modes[2].id, "99");
+        assert_eq!(dp1.modes[2].refresh_mhz, 144_000);
+        assert!(!dp1.modes[2].is_current);
+        assert!(dp1.modes[2].is_custom);
+
+        let hdmi = &outputs[1];
+        assert_eq!(hdmi.name, "HDMI-A-1");
+        assert!(!hdmi.enabled);
+        assert!(!hdmi.connected);
+        assert_eq!(hdmi.current_mode_id, "");
+        assert_eq!(hdmi.scale_percent, 100);
+        assert_eq!(hdmi.sdr_icc_path, "");
+        assert_eq!(hdmi.hdr_icc_path, "");
+
+        assert_eq!(runner.calls(), vec![vec![String::from("--json")]]);
+    }
+
+    #[tokio::test]
+    async fn generates_exact_kscreen_cli_arguments_for_modes_and_icc() {
+        let runner = MockKScreenRunner::new("{}");
+        let valid_files: HashSet<String> = [
+            String::from("/home/user/colors/monitor.icc"),
+            String::from("/home/user/colors/monitor_hdr.ICM"),
+        ]
+        .into_iter()
+        .collect();
+        let checker: RegularFileChecker =
+            Arc::new(move |p: &Path| valid_files.contains(&p.to_string_lossy().into_owned()));
+
+        let bridge = KScreenBridge::with_file_checker(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>,
+            checker,
+        );
+
+        bridge
+            .add_custom_mode(&CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 180_000,
+                timing: TimingStandard::Reduced,
+            })
+            .await
+            .unwrap();
+
+        bridge
+            .add_custom_mode(&CustomModeRequest {
+                output_name: String::from("HDMI-A-1"),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                timing: TimingStandard::Full,
+            })
+            .await
+            .unwrap();
+
+        bridge.remove_custom_mode("DP-1", 0).await.unwrap();
+        bridge.apply_mode("DP-1", "2").await.unwrap();
+
+        bridge
+            .set_icc_profile(
+                "DP-1",
+                ColorProfileTarget::Sdr,
+                "/home/user/colors/monitor.icc",
+            )
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile(
+                "DP-1",
+                ColorProfileTarget::Hdr,
+                "/home/user/colors/monitor_hdr.ICM",
+            )
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "")
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Hdr, "")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            runner.calls(),
+            vec![
+                vec!["output.DP-1.addCustomMode.1920.1080.180000.reduced"],
+                vec!["output.HDMI-A-1.addCustomMode.2560.1440.144000.full"],
+                vec!["output.DP-1.removeCustomMode.0"],
+                vec!["output.DP-1.mode.2"],
+                vec![
+                    "output.DP-1.iccprofile./home/user/colors/monitor.icc",
+                    "output.DP-1.colorProfileSource.ICC",
+                ],
+                vec![
+                    "output.DP-1.hdrIccProfile./home/user/colors/monitor_hdr.ICM",
+                    "output.DP-1.hdrColorProfileSource.ICC",
+                ],
+                vec!["output.DP-1.colorProfileSource.sRGB"],
+                vec!["output.DP-1.hdrColorProfileSource.sRGB"],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_invalid_extensions_and_malformed_outputs_before_exec() {
+        let runner = MockKScreenRunner::new("{}");
+        let existing_files: HashSet<String> = [
+            String::from("/valid/profile.icc"),
+            String::from("/valid/notes.txt"),
+        ]
+        .into_iter()
+        .collect();
+        let checker: RegularFileChecker =
+            Arc::new(move |p: &Path| existing_files.contains(&p.to_string_lossy().into_owned()));
+
+        let bridge = KScreenBridge::with_file_checker(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>,
+            checker,
+        );
+
+        // Path traversal e caracteres proibidos
+        for unsafe_path in [
+            "../profile.icc",
+            "/valid/../etc/profile.icc",
+            "/valid/bad\0.icc",
+            "/valid/bad\n.icc",
+            "/valid/\"quoted\".icc",
+            "/valid/'quoted'.icc",
+            "   ",
+        ] {
+            assert!(
+                matches!(
+                    bridge
+                        .set_icc_profile("DP-1", ColorProfileTarget::Sdr, unsafe_path)
+                        .await,
+                    Err(KScreenError::InvalidIccPath(_))
+                ),
+                "esperava rejeicao para '{unsafe_path}'"
+            );
+        }
+
+        // Extensoes invalidas
+        for bad_ext in ["/valid/notes.txt", "/valid/noext", "/valid/profile.icc.bak"] {
+            assert!(matches!(
+                bridge
+                    .set_icc_profile("DP-1", ColorProfileTarget::Sdr, bad_ext)
+                    .await,
+                Err(KScreenError::InvalidIccExtension(_))
+            ));
+        }
+
+        // Arquivo inexistente / nao regular
+        assert!(matches!(
+            bridge
+                .set_icc_profile("DP-1", ColorProfileTarget::Hdr, "/missing/profile.icc")
+                .await,
+            Err(KScreenError::IccFileNotFound(_))
+        ));
+
+        // Nomes de saida malformados
+        for bad_output in ["", "DP 1", "DP.1", "../DP-1", "output;rm"] {
+            assert!(matches!(
+                bridge.remove_custom_mode(bad_output, 0).await,
+                Err(KScreenError::Core(CoreError::InvalidOutputName(_)))
+            ));
+            assert!(matches!(
+                bridge.apply_mode(bad_output, "1").await,
+                Err(KScreenError::Core(CoreError::InvalidOutputName(_)))
+            ));
+            assert!(matches!(
+                bridge
+                    .set_icc_profile(bad_output, ColorProfileTarget::Sdr, "")
+                    .await,
+                Err(KScreenError::Core(CoreError::InvalidOutputName(_)))
+            ));
+        }
+
+        // mode_id invalido
+        for bad_mode in ["", "1 2", "1\n2", "\t"] {
+            assert!(matches!(
+                bridge.apply_mode("DP-1", bad_mode).await,
+                Err(KScreenError::InvalidModeId(_))
+            ));
+        }
+
+        // Nenhuma invocacao ao kscreen-doctor pode ter ocorrido
+        assert!(runner.calls().is_empty());
+    }
+
+    /// Executor minimo baseado apenas em `std::thread::park`, garantindo ausencia
+    /// total de contexto Tokio para simular a thread `zruntime` do `zbus`.
+    pub(crate) fn block_on_without_tokio<F: Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        assert!(
+            Handle::try_current().is_err(),
+            "teste de regressao deve executar fora de qualquer runtime Tokio"
+        );
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn real_kscreen_runner_executes_from_non_tokio_thread_without_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("falha ao criar runtime Tokio de teste");
+        let runner = RealKScreenRunner::new(rt.handle().clone());
+
+        let join_result = std::thread::spawn(move || {
+            // Exercita o mesmo caminho `self.runtime.spawn(Command::new(...).output())`
+            // fora do Tokio, garantindo ausencia de panico no reactor de processos.
+            let echo_out = block_on_without_tokio(
+                runner.exec_command("echo", vec![String::from("nvpanel-zruntime-ok")]),
+            )
+            .expect("exec_command(echo) nao deve falhar");
+            assert!(echo_out.success);
+            assert_eq!(echo_out.stdout.trim(), "nvpanel-zruntime-ok");
+
+            // Tambem exercita `KScreenRunner::run` em modo estritamente somente leitura (--help).
+            let help_args = vec![String::from("--help")];
+            let help_res = block_on_without_tokio(runner.run(&help_args));
+            if runner.is_available() {
+                let out = help_res.expect("kscreen-doctor --help nao deve falhar quando instalado");
+                assert!(out.success);
+            } else {
+                assert!(matches!(help_res, Err(KScreenError::SpawnFailed(_))));
+            }
+        })
+        .join();
+
+        assert!(
+            join_result.is_ok(),
+            "thread sem contexto Tokio entrou em panico ao chamar RealKScreenRunner"
+        );
+    }
+}

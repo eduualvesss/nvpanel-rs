@@ -46,7 +46,7 @@
 
 ## Crates e Stack Atual
 - **Workspace com 6 crates**: `nvpanel-core`, `nvpanel-nvkms`, `nvpanel-daemon`, `nvpanel-kde`, `nvpanel-ui`, `nvpanel-cli`.
-- **Dependências resolvidas**: `zbus 6.7`, `nvml-wrapper 0.13`, `libloading 0.9`, `tokio 1.54`, `iced 0.13`, `serde 1.0`, `toml 0.8`.
+- **Dependências resolvidas**: `zbus 6.7`, `nvml-wrapper 0.13`, `libloading 0.9`, `tokio 1.54`, `iced 0.13`, `serde 1.0`, `serde_json 1.0`, `toml 0.8`.
 - **Referências**: `LICENSE-LACT` (MIT) na raiz e `.ref/lact_nvapi.rs` disponível localmente (ignorado no Git).
 
 ## Próximos Passos Imediatos
@@ -65,6 +65,14 @@
      - Binário `nvpanel-daemon` em `src/main.rs` com suporte a `--reset` (`ExecStopPost`), fluxo de boot seguro (`boot.toml` + watchdog `applying.lock`) e encerramento limpo em `SIGTERM`/`SIGINT`.
      - Arquivos de integração de sistema criados em `system/systemd/nvpanel-daemon.service`, `system/dbus/org.nvpanel.Daemon.conf`, `system/polkit/org.nvpanel.daemon.policy` e `system/udev/99-nvpanel.rules`.
      - `nvpanel-cli` migrado para cliente D-Bus puro (removidas dependências diretas `nvpanel-daemon` e `nvml-wrapper`) com subcomandos `status`, `vf-curve`, `profiles`, `leases`, `reset` e `run`, além do binário dedicado `nvpanel-run`.
-3. **Próximo passo — Fase 2 (`nvpanel-nvkms` + `nvpanel-kde`)**:
-   - Implementar controle nativo de cor/Digital Vibrance em `nvpanel-nvkms` (`/dev/nvidia-modeset`, sem root, com trava estrita de ABI contra driver `580xx`).
-   - Implementar serviço de sessão `nvpanel-kde` (`org.nvpanel.Kde`, `systemd --user`) integrando `kscreen-doctor` (resoluções customizadas, perfis ICC SDR/HDR e rollback de vídeo de 15s) e `nvpanel-nvkms`.
+3. **Fase 2A — CONCLUÍDA (Incremento 5 finalizado — Contratos de Display/Cor + Agente de Sessão `nvpanel-kde`)**:
+   - Contratos D-Bus planos de Display e Cor em `nvpanel-core` (sem `Option<T>`): `TimingStandard`, `ColorProfileTarget` (`#[repr(u8)]` com codec `u8` para `zbus::wire`), `DisplayModeInfo`, `DisplayOutputInfo`, `CustomModeRequest` (com `validate()`), `PendingDisplayChange`, `KdeDiagnostics`, validadores `validate_output_name`/`validate_vibrance` e novos erros em `CoreError`.
+   - Agente de sessão `nvpanel-kde` (sem root) implementado:
+     - Ponte `kscreen-doctor` (`kscreen.rs`) via `execve` direto (sem shell), limpeza de ANSI antes do parse JSON, conversão para mHz, validação estrita de saída/modo/ICC (bloqueando `..`, `\0`, `\n`, aspas e extensões fora de `.icc`/`.icm`) e suporte a SDR/HDR + reset `sRGB`.
+     - Gerenciador de rollback automático de 15s (`rollback.rs`): no máximo 1 transação pendente, token único, cancelamento por `confirm(token)`, reversão imediata por `revert_now()` e reversão automática em timeout ou no encerramento do serviço (`SIGTERM`/`SIGINT`).
+     - Abstração de Digital Vibrance (`color.rs`): trait `VibranceBackend: Send + Sync`, validação obrigatória da faixa `-1024..=1023` em `ColorController` e `StubNvkmsBackend` (`abi_status = "pending_phase_2b_headers"`).
+     - Serviço Session D-Bus `org.nvpanel.Kde` (`/org/nvpanel/Kde`) em `dbus_service.rs` e binário `nvpanel-kde` em `main.rs`, além da unit `system/systemd/user/nvpanel-kde.service`.
+   - `nvpanel-cli` expandido com proxy Session D-Bus `org.nvpanel.Kde` (`kde_proxy.rs`) e subcomando `display` (`list`, `diagnostics`, `pending`, `add-mode`, `remove-mode`, `apply-mode`, `confirm`, `revert`, `set-icc`, `set-vibrance`).
+4. **Próximo passo — Fase 2B (`nvpanel-nvkms` com headers `580xx` + trava de ABI)**:
+   - Implementar controle nativo de cor / Digital Vibrance em `nvpanel-nvkms` sobre `/dev/nvidia-modeset` (sem root) com structs FFI derivadas dos headers exatos do ramo `580xx` e trava estrita de versão/ABI do driver.
+   - Integrar o backend real `nvpanel-nvkms` na trait `VibranceBackend` do `nvpanel-kde` substituindo `StubNvkmsBackend` (com fallback seguro caso a ABI não corresponda).

@@ -1,6 +1,7 @@
-//! Cliente CLI puro de `org.nvpanel.Daemon` via System D-Bus (sem root).
+//! Cliente CLI puro de `org.nvpanel.Daemon` (System D-Bus) e `org.nvpanel.Kde` (Session D-Bus), sem root.
 
 use anyhow::{bail, Context, Result};
+use nvpanel_cli::display::{execute_display_command, parse_display_args};
 use nvpanel_cli::proxy::connect_daemon;
 use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
 
@@ -14,6 +15,10 @@ async fn main() -> Result<()> {
         Some("profiles") => run_profiles(&args[1..]).await,
         Some("leases") => run_leases().await,
         Some("reset") => run_reset().await,
+        Some("display") => {
+            let cmd = parse_display_args(&args[1..])?;
+            execute_display_command(cmd).await
+        }
         Some("run") => {
             let parsed = parse_run_args(&args[1..])?;
             let code = execute_with_lease(&parsed).await?;
@@ -41,6 +46,16 @@ fn print_usage() {
     println!("  nvpanel-cli leases");
     println!("  nvpanel-cli reset");
     println!("  nvpanel-cli run --profile <name> -- <cmd> [args...]");
+    println!("  nvpanel-cli display list");
+    println!("  nvpanel-cli display diagnostics");
+    println!("  nvpanel-cli display pending");
+    println!("  nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz> [--timing reduced|full]");
+    println!("  nvpanel-cli display remove-mode <output> <index>");
+    println!("  nvpanel-cli display apply-mode <output> <mode_id>");
+    println!("  nvpanel-cli display confirm <token>");
+    println!("  nvpanel-cli display revert");
+    println!("  nvpanel-cli display set-icc <output> <sdr|hdr> <path|--reset>");
+    println!("  nvpanel-cli display set-vibrance <output> <value>");
 }
 
 fn format_pstate(pstate: u8) -> String {

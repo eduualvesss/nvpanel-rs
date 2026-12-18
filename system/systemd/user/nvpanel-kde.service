@@ -1,0 +1,15 @@
+[Unit]
+Description=nvpanel KDE Wayland session agent
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.nvpanel.Kde
+ExecStart=/usr/bin/nvpanel-kde
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

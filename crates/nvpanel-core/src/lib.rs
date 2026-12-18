@@ -29,6 +29,16 @@ pub enum CoreError {
     TomlSerialize(String),
     #[error("falha ao desserializar perfil TOML: {0}")]
     TomlDeserialize(String),
+    #[error("nome de saida de video invalido: {0}")]
+    InvalidOutputName(String),
+    #[error(
+        "resolucao customizada invalida ({width}x{height}): esperado 320..=15360 x 240..=8640"
+    )]
+    InvalidCustomModeResolution { width: u32, height: u32 },
+    #[error("taxa de atualizacao customizada invalida ({0} mHz): esperado 24000..=540000")]
+    InvalidCustomModeRefresh(u32),
+    #[error("valor de Digital Vibrance fora da faixa -1024..=1023: {0}")]
+    InvalidVibrance(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -306,6 +316,173 @@ pub struct LeaseInfo {
     pub profile_name: String,
     pub pid: u32,
     pub acquired_unix_secs: u64,
+}
+
+pub const VIBRANCE_MIN: i32 = -1024;
+pub const VIBRANCE_MAX: i32 = 1023;
+
+pub fn validate_output_name(output_name: &str) -> Result<(), CoreError> {
+    if output_name.is_empty()
+        || output_name.len() > 32
+        || !output_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CoreError::InvalidOutputName(output_name.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn validate_vibrance(value: i32) -> Result<(), CoreError> {
+    if !(VIBRANCE_MIN..=VIBRANCE_MAX).contains(&value) {
+        return Err(CoreError::InvalidVibrance(value));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[repr(u8)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum TimingStandard {
+    Reduced = 0,
+    Full = 1,
+}
+
+impl TimingStandard {
+    pub fn as_kscreen_str(&self) -> &'static str {
+        match self {
+            Self::Reduced => "reduced",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl From<TimingStandard> for u8 {
+    fn from(value: TimingStandard) -> Self {
+        value as u8
+    }
+}
+
+impl TryFrom<u8> for TimingStandard {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Reduced),
+            1 => Ok(Self::Full),
+            other => Err(format!("TimingStandard invalido: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[repr(u8)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum ColorProfileTarget {
+    Sdr = 0,
+    Hdr = 1,
+}
+
+impl From<ColorProfileTarget> for u8 {
+    fn from(value: ColorProfileTarget) -> Self {
+        value as u8
+    }
+}
+
+impl TryFrom<u8> for ColorProfileTarget {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Sdr),
+            1 => Ok(Self::Hdr),
+            other => Err(format!("ColorProfileTarget invalido: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct DisplayModeInfo {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub is_current: bool,
+    pub is_preferred: bool,
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct DisplayOutputInfo {
+    pub id: u32,
+    pub name: String,
+    pub enabled: bool,
+    pub connected: bool,
+    pub current_mode_id: String,
+    pub scale_percent: u32,
+    pub hdr_enabled: bool,
+    pub sdr_icc_path: String,
+    pub hdr_icc_path: String,
+    pub vibrance: i32,
+    pub modes: Vec<DisplayModeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CustomModeRequest {
+    pub output_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub timing: TimingStandard,
+}
+
+impl CustomModeRequest {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_output_name(&self.output_name)?;
+
+        if !(320..=15_360).contains(&self.width) || !(240..=8_640).contains(&self.height) {
+            return Err(CoreError::InvalidCustomModeResolution {
+                width: self.width,
+                height: self.height,
+            });
+        }
+
+        if !(24_000..=540_000).contains(&self.refresh_mhz) {
+            return Err(CoreError::InvalidCustomModeRefresh(self.refresh_mhz));
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct PendingDisplayChange {
+    pub active: bool,
+    pub token: String,
+    pub output_name: String,
+    pub summary: String,
+    pub expires_unix_secs: u64,
+}
+
+impl PendingDisplayChange {
+    pub fn none() -> Self {
+        Self {
+            active: false,
+            token: String::new(),
+            output_name: String::new(),
+            summary: String::new(),
+            expires_unix_secs: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct KdeDiagnostics {
+    pub kscreen_available: bool,
+    pub nvkms_available: bool,
+    pub nvkms_abi_status: String,
+    pub nvkms_driver_version: String,
+    pub session_type: String,
 }
 
 pub fn enforce_monotonic_vf(points: &mut [VfPoint]) {
@@ -747,5 +924,181 @@ mod tests {
         for pair in points.windows(2) {
             assert!(pair[0].effective_freq_khz <= pair[1].effective_freq_khz);
         }
+    }
+
+    #[test]
+    fn display_and_color_types_have_valid_dbus_signatures_and_roundtrip() {
+        assert!(!TimingStandard::SIGNATURE.to_string().is_empty());
+        assert!(!ColorProfileTarget::SIGNATURE.to_string().is_empty());
+        assert!(!DisplayModeInfo::SIGNATURE.to_string().is_empty());
+        assert!(!DisplayOutputInfo::SIGNATURE.to_string().is_empty());
+        assert!(!CustomModeRequest::SIGNATURE.to_string().is_empty());
+        assert!(!PendingDisplayChange::SIGNATURE.to_string().is_empty());
+        assert!(!KdeDiagnostics::SIGNATURE.to_string().is_empty());
+
+        assert_eq!(TimingStandard::Reduced.as_kscreen_str(), "reduced");
+        assert_eq!(TimingStandard::Full.as_kscreen_str(), "full");
+
+        let none_pending = PendingDisplayChange::none();
+        assert!(!none_pending.active);
+        assert!(none_pending.token.is_empty());
+        assert!(none_pending.output_name.is_empty());
+        assert!(none_pending.summary.is_empty());
+        assert_eq!(none_pending.expires_unix_secs, 0);
+
+        // Verifica roundtrip binario D-Bus (inclui enums #[repr(u8)])
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+
+        let target = ColorProfileTarget::Hdr;
+        let encoded = zbus::wire::to_bytes(ctxt, &target).unwrap();
+        let (decoded, _): (ColorProfileTarget, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, target);
+
+        let req = CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 180_000,
+            timing: TimingStandard::Reduced,
+        };
+        let encoded = zbus::wire::to_bytes(ctxt, &req).unwrap();
+        let (decoded, _): (CustomModeRequest, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, req);
+
+        let output = DisplayOutputInfo {
+            id: 1,
+            name: String::from("DP-1"),
+            enabled: true,
+            connected: true,
+            current_mode_id: String::from("2"),
+            scale_percent: 100,
+            hdr_enabled: false,
+            sdr_icc_path: String::from("/home/user/monitor.icc"),
+            hdr_icc_path: String::new(),
+            vibrance: 256,
+            modes: vec![DisplayModeInfo {
+                id: String::from("2"),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 180_003,
+                is_current: true,
+                is_preferred: false,
+                is_custom: false,
+            }],
+        };
+        let encoded = zbus::wire::to_bytes(ctxt, &output).unwrap();
+        let (decoded, _): (DisplayOutputInfo, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, output);
+
+        let pending = PendingDisplayChange {
+            active: true,
+            token: String::from("disp-123"),
+            output_name: String::from("DP-1"),
+            summary: String::from("DP-1: 2 -> 1"),
+            expires_unix_secs: 1_700_000_015,
+        };
+        let encoded = zbus::wire::to_bytes(ctxt, &pending).unwrap();
+        let (decoded, _): (PendingDisplayChange, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, pending);
+
+        let diag = KdeDiagnostics {
+            kscreen_available: true,
+            nvkms_available: false,
+            nvkms_abi_status: String::from("pending_phase_2b_headers"),
+            nvkms_driver_version: String::new(),
+            session_type: String::from("wayland"),
+        };
+        let encoded = zbus::wire::to_bytes(ctxt, &diag).unwrap();
+        let (decoded, _): (KdeDiagnostics, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, diag);
+    }
+
+    #[test]
+    fn custom_mode_request_validation_accepts_bounds_and_rejects_invalid_inputs() {
+        let min_valid = CustomModeRequest {
+            output_name: String::from("A"),
+            width: 320,
+            height: 240,
+            refresh_mhz: 24_000,
+            timing: TimingStandard::Reduced,
+        };
+        assert!(min_valid.validate().is_ok());
+
+        let max_valid = CustomModeRequest {
+            output_name: String::from("DP_1-HDMI-A-12345678901234567890"),
+            width: 15_360,
+            height: 8_640,
+            refresh_mhz: 540_000,
+            timing: TimingStandard::Full,
+        };
+        assert_eq!(max_valid.output_name.len(), 32);
+        assert!(max_valid.validate().is_ok());
+
+        for bad_name in [
+            "",
+            "DP 1",
+            "DP.1",
+            "../DP-1",
+            "DP/1",
+            "a".repeat(33).as_str(),
+        ] {
+            let req = CustomModeRequest {
+                output_name: bad_name.to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                timing: TimingStandard::Reduced,
+            };
+            assert!(matches!(
+                req.validate(),
+                Err(CoreError::InvalidOutputName(_))
+            ));
+        }
+
+        for (w, h) in [(319, 1080), (15_361, 1080), (1920, 239), (1920, 8_641)] {
+            let req = CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: w,
+                height: h,
+                refresh_mhz: 60_000,
+                timing: TimingStandard::Reduced,
+            };
+            assert!(matches!(
+                req.validate(),
+                Err(CoreError::InvalidCustomModeResolution {
+                    width,
+                    height
+                }) if width == w && height == h
+            ));
+        }
+
+        for bad_hz in [0, 23_999, 540_001] {
+            let req = CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: bad_hz,
+                timing: TimingStandard::Full,
+            };
+            assert!(matches!(
+                req.validate(),
+                Err(CoreError::InvalidCustomModeRefresh(v)) if v == bad_hz
+            ));
+        }
+    }
+
+    #[test]
+    fn vibrance_validation_checks_bounds() {
+        assert!(validate_vibrance(-1024).is_ok());
+        assert!(validate_vibrance(0).is_ok());
+        assert!(validate_vibrance(1023).is_ok());
+        assert!(matches!(
+            validate_vibrance(-1025),
+            Err(CoreError::InvalidVibrance(-1025))
+        ));
+        assert!(matches!(
+            validate_vibrance(1024),
+            Err(CoreError::InvalidVibrance(1024))
+        ));
     }
 }

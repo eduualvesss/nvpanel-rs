@@ -2,3 +2,14 @@
 name = "nvpanel-kde"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+nvpanel-core.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
