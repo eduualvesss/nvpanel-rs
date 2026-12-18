@@ -452,12 +452,14 @@ name = "nvpanel-kde"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "nvpanel-core",
  "nvpanel-nvkms",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "zbus",

@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use nvpanel_core::{
-    ColorProfileTarget, CustomModeRequest, DisplayOutputInfo, KdeDiagnostics, PendingDisplayChange,
+    ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayOutputInfo, KdeDiagnostics,
+    PendingDisplayChange,
 };
 use zbus::Connection;
 
@@ -27,6 +28,13 @@ pub trait Kde {
         icc_path: &str,
     ) -> zbus::Result<()>;
     fn set_vibrance(&self, output_name: &str, value: i32) -> zbus::Result<()>;
+    fn apply_color_calibration(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        calibration: &ColorCalibration,
+    ) -> zbus::Result<String>;
+    fn reapply_saved_color(&self) -> zbus::Result<u32>;
 }
 
 /// Conecta no Session D-Bus e retorna a conexao junto com o `KdeProxy`.

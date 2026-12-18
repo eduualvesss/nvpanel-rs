@@ -39,6 +39,8 @@ pub enum CoreError {
     InvalidCustomModeRefresh(u32),
     #[error("valor de Digital Vibrance fora da faixa -1024..=1023: {0}")]
     InvalidVibrance(i32),
+    #[error("calibracao de cor invalida: {0}")]
+    InvalidColorCalibration(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -321,6 +323,13 @@ pub struct LeaseInfo {
 pub const VIBRANCE_MIN: i32 = -1024;
 pub const VIBRANCE_MAX: i32 = 1023;
 
+pub const COLOR_BRIGHTNESS_MIN_MILLI: i32 = -500;
+pub const COLOR_BRIGHTNESS_MAX_MILLI: i32 = 500;
+pub const COLOR_CONTRAST_MIN_MILLI: u32 = 500;
+pub const COLOR_CONTRAST_MAX_MILLI: u32 = 2000;
+pub const COLOR_GAMMA_MIN_MILLI: u32 = 500;
+pub const COLOR_GAMMA_MAX_MILLI: u32 = 3000;
+
 pub fn validate_output_name(output_name: &str) -> Result<(), CoreError> {
     if output_name.is_empty()
         || output_name.len() > 32
@@ -398,6 +407,70 @@ impl TryFrom<u8> for ColorProfileTarget {
             1 => Ok(Self::Hdr),
             other => Err(format!("ColorProfileTarget invalido: {other}")),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ColorCalibration {
+    pub brightness_milli: i32,
+    pub contrast_milli: u32,
+    pub gamma_r_milli: u32,
+    pub gamma_g_milli: u32,
+    pub gamma_b_milli: u32,
+}
+
+impl Default for ColorCalibration {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl ColorCalibration {
+    pub const fn identity() -> Self {
+        Self {
+            brightness_milli: 0,
+            contrast_milli: 1000,
+            gamma_r_milli: 1000,
+            gamma_g_milli: 1000,
+            gamma_b_milli: 1000,
+        }
+    }
+
+    pub const fn is_identity(&self) -> bool {
+        self.brightness_milli == 0
+            && self.contrast_milli == 1000
+            && self.gamma_r_milli == 1000
+            && self.gamma_g_milli == 1000
+            && self.gamma_b_milli == 1000
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !(COLOR_BRIGHTNESS_MIN_MILLI..=COLOR_BRIGHTNESS_MAX_MILLI)
+            .contains(&self.brightness_milli)
+        {
+            return Err(CoreError::InvalidColorCalibration(format!(
+                "brightness_milli={} fora da faixa {}..={}",
+                self.brightness_milli, COLOR_BRIGHTNESS_MIN_MILLI, COLOR_BRIGHTNESS_MAX_MILLI
+            )));
+        }
+        if !(COLOR_CONTRAST_MIN_MILLI..=COLOR_CONTRAST_MAX_MILLI).contains(&self.contrast_milli) {
+            return Err(CoreError::InvalidColorCalibration(format!(
+                "contrast_milli={} fora da faixa {}..={}",
+                self.contrast_milli, COLOR_CONTRAST_MIN_MILLI, COLOR_CONTRAST_MAX_MILLI
+            )));
+        }
+        for (channel, value) in [
+            ("gamma_r_milli", self.gamma_r_milli),
+            ("gamma_g_milli", self.gamma_g_milli),
+            ("gamma_b_milli", self.gamma_b_milli),
+        ] {
+            if !(COLOR_GAMMA_MIN_MILLI..=COLOR_GAMMA_MAX_MILLI).contains(&value) {
+                return Err(CoreError::InvalidColorCalibration(format!(
+                    "{channel}={value} fora da faixa {COLOR_GAMMA_MIN_MILLI}..={COLOR_GAMMA_MAX_MILLI}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1100,5 +1173,97 @@ mod tests {
             validate_vibrance(1024),
             Err(CoreError::InvalidVibrance(1024))
         ));
+    }
+
+    #[test]
+    fn color_calibration_signature_roundtrip_and_bounds() {
+        assert_eq!(ColorCalibration::SIGNATURE.to_string(), "(iuuuu)");
+
+        let identity = ColorCalibration::identity();
+        assert_eq!(identity, ColorCalibration::default());
+        assert!(identity.is_identity());
+        assert!(identity.validate().is_ok());
+
+        let min_valid = ColorCalibration {
+            brightness_milli: -500,
+            contrast_milli: 500,
+            gamma_r_milli: 500,
+            gamma_g_milli: 500,
+            gamma_b_milli: 500,
+        };
+        assert!(!min_valid.is_identity());
+        assert!(min_valid.validate().is_ok());
+
+        let max_valid = ColorCalibration {
+            brightness_milli: 500,
+            contrast_milli: 2000,
+            gamma_r_milli: 3000,
+            gamma_g_milli: 3000,
+            gamma_b_milli: 3000,
+        };
+        assert!(!max_valid.is_identity());
+        assert!(max_valid.validate().is_ok());
+
+        let custom = ColorCalibration {
+            brightness_milli: 50,
+            contrast_milli: 1100,
+            gamma_r_milli: 1200,
+            gamma_g_milli: 1000,
+            gamma_b_milli: 950,
+        };
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+        let encoded = zbus::wire::to_bytes(ctxt, &custom).unwrap();
+        let (decoded, _): (ColorCalibration, _) = encoded.deserialize().unwrap();
+        assert_eq!(decoded, custom);
+
+        let invalid_cases = [
+            ColorCalibration {
+                brightness_milli: -501,
+                ..identity
+            },
+            ColorCalibration {
+                brightness_milli: 501,
+                ..identity
+            },
+            ColorCalibration {
+                contrast_milli: 499,
+                ..identity
+            },
+            ColorCalibration {
+                contrast_milli: 2001,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_r_milli: 499,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_r_milli: 3001,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_g_milli: 499,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_g_milli: 3001,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_b_milli: 499,
+                ..identity
+            },
+            ColorCalibration {
+                gamma_b_milli: 3001,
+                ..identity
+            },
+        ];
+
+        for bad in invalid_cases {
+            assert!(
+                matches!(bad.validate(), Err(CoreError::InvalidColorCalibration(_))),
+                "esperado erro InvalidColorCalibration para {bad:?}"
+            );
+        }
     }
 }

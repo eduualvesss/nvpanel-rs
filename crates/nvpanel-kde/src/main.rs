@@ -3,9 +3,14 @@
 use anyhow::{Context, Result};
 use nvpanel_core::dbus::{KDE_BUS_NAME, KDE_OBJECT_PATH};
 use nvpanel_kde::color::{ColorController, RealNvkmsBackend, VibranceBackend};
+use nvpanel_kde::color_state::{
+    reapply_saved_vibrance, ColorStateStore, DebouncedReapplier, DEFAULT_REAPPLY_DEBOUNCE,
+};
 use nvpanel_kde::dbus_service::{KdeService, KdeState};
+use nvpanel_kde::icc::IccStore;
 use nvpanel_kde::kscreen::{KScreenBridge, RealKScreenRunner};
 use nvpanel_kde::rollback::{DisplayRollbackManager, DEFAULT_ROLLBACK_TIMEOUT};
+use nvpanel_kde::watchers;
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
@@ -22,7 +27,7 @@ async fn main() -> Result<()> {
     let rollback = Arc::new(DisplayRollbackManager::new(
         Arc::clone(&bridge),
         DEFAULT_ROLLBACK_TIMEOUT,
-        runtime,
+        runtime.clone(),
     ));
     let nvkms_backend = Arc::new(RealNvkmsBackend::probe_or_fallback());
     if nvkms_backend.is_available() {
@@ -38,8 +43,46 @@ async fn main() -> Result<()> {
             "backend nativo nvpanel-nvkms indisponivel; operando em modo fallback seguro"
         );
     }
-    let color = ColorController::new(nvkms_backend);
-    let state = Arc::new(KdeState::new(bridge, rollback, color));
+    let color = Arc::new(ColorController::new(nvkms_backend));
+    let color_store = Arc::new(ColorStateStore::new(ColorStateStore::default_path()));
+    let icc_store = Arc::new(IccStore::new(IccStore::default_dir()));
+
+    if color_store.exists() && color.is_available() {
+        match reapply_saved_vibrance(&color_store, &bridge, &color).await {
+            Ok(count) if count > 0 => {
+                info!(
+                    count,
+                    path = %color_store.path().display(),
+                    "Digital Vibrance salvo reaplicado no startup"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    path = %color_store.path().display(),
+                    "falha ao reaplicar Digital Vibrance salvo no startup: {err}"
+                );
+            }
+        }
+    }
+
+    let state = Arc::new(KdeState::new(
+        Arc::clone(&bridge),
+        rollback,
+        Arc::clone(&color),
+        Arc::clone(&color_store),
+        icc_store,
+        runtime.clone(),
+    ));
+
+    let reapplier = Arc::new(DebouncedReapplier::for_kde(
+        runtime.clone(),
+        DEFAULT_REAPPLY_DEBOUNCE,
+        color_store,
+        bridge,
+        color,
+    ));
+    let watcher_handles = watchers::spawn_watchers(runtime, Arc::clone(&reapplier));
 
     let connection = Connection::session()
         .await
@@ -61,6 +104,9 @@ async fn main() -> Result<()> {
 
     wait_for_shutdown_signal().await?;
     info!("sinal de encerramento recebido; finalizando nvpanel-kde");
+
+    reapplier.cancel();
+    watcher_handles.shutdown().await;
 
     let pending = state.get_pending_change();
     if pending.active {

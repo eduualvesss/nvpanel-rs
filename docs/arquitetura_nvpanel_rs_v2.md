@@ -26,7 +26,9 @@ O projeto aplica isolamento estrito de privilegios entre tres fronteiras de proc
    - Expoe o servico Session D-Bus `org.nvpanel.Kde` em `/org/nvpanel/Kde`.
    - Ponte segura para `kscreen-doctor` (`kscreen.rs`) usando `execve` direto (sem shell), limpeza de sequencias ANSI antes do parse JSON, conversao para mHz e validacao estrita de nomes de saida, IDs de modo e caminhos ICC (`.icc`/`.icm`, bloqueando `..`, `\0`, `\n` e aspas).
    - Gerenciador de rollback automatico de display (`rollback.rs`): no maximo 1 transacao pendente por vez, token unico de confirmacao, timeout padrao de 15s e reversao imediata tanto sob comando explicito quanto em `SIGTERM`/`SIGINT`.
+   - Gerador leve de perfis ICC v2.4 em Rust puro (`icc.rs`): gera perfis RGB Display D50 com matriz sRGB Bradford, curvas EOTF sRGB (`rTRC`/`gTRC`/`bTRC`) e tabela `vcgt` (3 canais x 256 entradas u16 big-endian) aplicando brilho, contraste e gama por canal R/G/B, com gravacao atomica em `$XDG_DATA_HOME/nvpanel/icc` (`IccStore`).
    - Controle nativo de Digital Vibrance (`color.rs`) via `nvpanel-nvkms` diretamente sobre `/dev/nvidia-modeset` (permissao `0666`, sem root), encapsulado em `RealNvkmsBackend::probe_or_fallback()` com degradacao segura sem panico caso a ABI do driver divirja ou o dispositivo nao esteja acessivel.
+   - Persistencia TOML por saida em `$XDG_CONFIG_HOME/nvpanel/kde-color.toml` (`color_state.rs`) e reaplicacao automatica com debounce (`DebouncedReapplier`, 800ms) acionada por watchers em background (`watchers.rs`): netlink `NETLINK_KOBJECT_UEVENT` em Rust puro via `libc` (`SUBSYSTEM=drm` com `ACTION=change` ou `HOTPLUG=1`) e System D-Bus `org.freedesktop.login1.Manager::PrepareForSleep(false)`, ambos com degradacao segura e cancelamento limpo em `SIGTERM`/`SIGINT`.
 
 3. **`nvpanel-ui` (`iced 0.13`) e `nvpanel-cli` / `nvpanel-run` (usuario comum)**
    - Nunca executam como root e nunca acessam NVML, NvAPI ou `/dev/nvidia-modeset` diretamente.
@@ -53,8 +55,8 @@ Todos os metodos mutaveis de `org.nvpanel.Daemon` consultam `org.freedesktop.Pol
 
 ### 4.2 Invariante `zbus` (`zruntime`) vs Tokio
 - Com `zbus 6.7`, metodos `#[zbus::interface]` executam na thread interna `zruntime` do `zbus`, onde **nao existe reactor Tokio ativo** (`tokio::runtime::Handle::try_current()` retorna erro).
-- Consequentemente, qualquer chamada a `tokio::process::Command`, `tokio::spawn` ou `tokio::time::{sleep, timeout}` alcancavel a partir de um metodo D-Bus DEVE usar um `tokio::runtime::Handle` capturado na inicializacao (`#[tokio::main]`) e injetado explicitamente nas estruturas de estado:
-  - Em `nvpanel-kde`: `RealKScreenRunner` (`runtime.spawn(...)` para `kscreen-doctor`) e `DisplayRollbackManager` (`runtime.spawn(...)` para o timer de 15s).
+- Consequentemente, qualquer chamada a `tokio::process::Command`, `tokio::spawn`, `tokio::time::{sleep, timeout}` ou `tokio::io::unix::AsyncFd` alcancavel a partir de um metodo D-Bus DEVE usar um `tokio::runtime::Handle` capturado na inicializacao (`#[tokio::main]`) e injetado explicitamente nas estruturas de estado:
+  - Em `nvpanel-kde`: `RealKScreenRunner` (`runtime.spawn(...)` para `kscreen-doctor`), `DisplayRollbackManager` (`runtime.spawn(...)` para o timer de 15s), `DebouncedReapplier` (`runtime.spawn(...)` para debounce), `watchers` (`AsyncFd::register` e stream `login1` dentro do runtime Tokio) e `KdeState`.
   - Em `nvpanel-daemon`: `DaemonState` injeta `tokio::runtime::Handle` em `watchdog::schedule_lock_release_on(&handle, ...)` para o timer de 20s do `applying.lock`.
 - Estruturas agnosticas de executor (`tokio::sync::Mutex`, `tokio::sync::oneshot`, `std::sync::mpsc`, `std::fs`) permanecem seguras em `zruntime`.
 
@@ -105,6 +107,6 @@ Todos os metodos mutaveis de `org.nvpanel.Daemon` consultam `org.freedesktop.Pol
 - **Fase 1B (CONCLUIDA - Incremento 4)**: servidor System D-Bus `org.nvpanel.Daemon`, Polkit fail-closed (3 acoes), watcher `NameOwnerChanged`, integracao `system/`, migracao da `nvpanel-cli` para cliente D-Bus puro e binario `nvpanel-run`.
 - **Fase 2A (CONCLUIDA - Incremento 5 + Hotfixes 5.1 e 5.2)**: contratos de display/cor, agente de sessao `nvpanel-kde` (`kscreen-doctor`, rollback automatico 15s, `ColorController`), subcomando `nvpanel-cli display` e correcao definitiva da invariante `zruntime` vs Tokio tanto no `nvpanel-kde` quanto no `nvpanel-daemon`.
 - **Fase 2B (CONCLUIDA - Incremento 6)**: vendorizacao minima dos headers MIT `580.196.11` (`LICENSE-NVIDIA-MIT` + `headers/nvidia-580.196.11/`), implementacao de `nvpanel-nvkms` com `bindgen` e trava estrita de ABI, integracao de `RealNvkmsBackend::probe_or_fallback()` no `nvpanel-kde` e ordenacao numerica dos modos em `nvpanel-cli display list`.
-- **Fase 2C (PROXIMA)**: reaplicacao automatica de cor/vibrance apos DPMS e suspensao/resume via sinais `login1` e eventos `udev`, alem de geracao leve de perfis ICC.
-- **Fase 3**: interface grafica desktop `nvpanel-ui` em `iced 0.13` (dark mode minimalista, alto contraste, cantos retos `border.radius = 0.0`, sem gradientes fortes, sem emojis).
+- **Fase 2C (CONCLUIDA - Incremento 7)**: contrato plano `ColorCalibration` em `nvpanel-core`, gerador ICC v2.4 puro em Rust (`icc.rs` com `vcgt` + `IccStore`), persistencia atomica TOML (`color_state.rs`), reaplicacao automatica com debounce pos-suspensao (`login1` `PrepareForSleep(false)`) e pos-DPMS/hotplug (`NETLINK_KOBJECT_UEVENT` via `libc` em `watchers.rs`), metodos `ApplyColorCalibration` e `ReapplySavedColor` no `org.nvpanel.Kde`, e subcomandos `nvpanel-cli display calibrate` e `display reapply-color`.
+- **Fase 3 (PROXIMA)**: interface grafica desktop `nvpanel-ui` em `iced 0.13` (dark mode minimalista, alto contraste, cantos retos `border.radius = 0.0`, sem gradientes fortes, sem emojis).
 - **Fase 4**: validacao empirica dedicada para habilitar `VF_WRITE_VALIDATED`, recursos condicionais de fallback bootloader/EDID/CVT-RB e empacotamento final (PKGBUILD / systemd).

@@ -56,6 +56,8 @@ fn print_usage() {
     println!("  nvpanel-cli display revert");
     println!("  nvpanel-cli display set-icc <output> <sdr|hdr> <path|--reset>");
     println!("  nvpanel-cli display set-vibrance <output> <value>");
+    println!("  nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]");
+    println!("  nvpanel-cli display reapply-color");
 }
 
 fn format_pstate(pstate: u8) -> String {

@@ -1,21 +1,27 @@
 //! Servico Session D-Bus `org.nvpanel.Kde` para gerenciamento de display,
-//! perfis ICC, rollback automatico de 15s e Digital Vibrance na sessao KDE.
+//! perfis ICC, calibracao de cor, rollback automatico de 15s e Digital Vibrance na sessao KDE.
 
 use crate::color::{ColorController, ColorError};
+use crate::color_state::{reapply_saved_vibrance, ColorStateError, ColorStateStore};
+use crate::icc::{IccError, IccStore};
 use crate::kscreen::{validate_mode_id, KScreenBridge, KScreenError};
 use crate::rollback::{DisplayRollbackManager, RevertPlan, RollbackError};
 use nvpanel_core::{
-    validate_output_name, ColorProfileTarget, CustomModeRequest, DisplayOutputInfo, KdeDiagnostics,
-    PendingDisplayChange,
+    validate_output_name, ColorCalibration, ColorProfileTarget, CustomModeRequest,
+    DisplayOutputInfo, KdeDiagnostics, PendingDisplayChange,
 };
 use std::sync::Arc;
-use tracing::debug;
+use tokio::runtime::Handle;
+use tracing::{debug, warn};
 use zbus::fdo;
 
 pub struct KdeState {
     bridge: Arc<KScreenBridge>,
     rollback: Arc<DisplayRollbackManager>,
-    color: ColorController,
+    color: Arc<ColorController>,
+    color_store: Arc<ColorStateStore>,
+    icc_store: Arc<IccStore>,
+    runtime: Handle,
     apply_lock: tokio::sync::Mutex<()>,
     session_type_override: Option<String>,
 }
@@ -24,15 +30,25 @@ impl KdeState {
     pub fn new(
         bridge: Arc<KScreenBridge>,
         rollback: Arc<DisplayRollbackManager>,
-        color: ColorController,
+        color: Arc<ColorController>,
+        color_store: Arc<ColorStateStore>,
+        icc_store: Arc<IccStore>,
+        runtime: Handle,
     ) -> Self {
         Self {
             bridge,
             rollback,
             color,
+            color_store,
+            icc_store,
+            runtime,
             apply_lock: tokio::sync::Mutex::new(()),
             session_type_override: None,
         }
+    }
+
+    pub fn runtime(&self) -> &Handle {
+        &self.runtime
     }
 
     pub fn with_session_type(mut self, session_type: impl Into<String>) -> Self {
@@ -183,7 +199,61 @@ impl KdeState {
     pub fn set_vibrance(&self, output_name: &str, value: i32) -> fdo::Result<()> {
         self.color
             .set_vibrance(output_name, value)
-            .map_err(color_err_to_fdo)
+            .map_err(color_err_to_fdo)?;
+
+        if let Err(err) = self.color_store.set_output_vibrance(output_name, value) {
+            warn!(
+                output = %output_name,
+                value,
+                path = %self.color_store.path().display(),
+                "Digital Vibrance aplicado no hardware, mas falhou ao persistir estado: {err}"
+            );
+        }
+
+        Ok(())
+    }
+
+    pub async fn apply_color_calibration(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        calibration: ColorCalibration,
+    ) -> fdo::Result<String> {
+        validate_output_name(output_name)
+            .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
+        calibration
+            .validate()
+            .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
+
+        if calibration.is_identity() {
+            self.bridge
+                .set_icc_profile(output_name, target, "")
+                .await
+                .map_err(kscreen_err_to_fdo)?;
+            return Ok(String::new());
+        }
+
+        let generated_path = self
+            .icc_store
+            .write_calibration_profile(output_name, target, &calibration)
+            .map_err(icc_err_to_fdo)?;
+
+        let path_str = generated_path.to_str().ok_or_else(|| {
+            fdo::Error::Failed(String::from("caminho do perfil ICC gerado nao e UTF-8 valido"))
+        })?;
+
+        self.bridge
+            .set_icc_profile(output_name, target, path_str)
+            .await
+            .map_err(kscreen_err_to_fdo)?;
+
+        Ok(path_str.to_owned())
+    }
+
+    pub async fn reapply_saved_color(&self) -> fdo::Result<u32> {
+        reapply_saved_vibrance(&self.color_store, &self.bridge, &self.color)
+            .await
+            .map_err(color_state_err_to_fdo)
     }
 }
 
@@ -252,6 +322,21 @@ impl KdeService {
     async fn set_vibrance(&self, output_name: String, value: i32) -> fdo::Result<()> {
         self.state.set_vibrance(&output_name, value)
     }
+
+    async fn apply_color_calibration(
+        &self,
+        output_name: String,
+        target: ColorProfileTarget,
+        calibration: ColorCalibration,
+    ) -> fdo::Result<String> {
+        self.state
+            .apply_color_calibration(&output_name, target, calibration)
+            .await
+    }
+
+    async fn reapply_saved_color(&self) -> fdo::Result<u32> {
+        self.state.reapply_saved_color().await
+    }
 }
 
 fn kscreen_err_to_fdo(err: KScreenError) -> fdo::Error {
@@ -288,20 +373,74 @@ fn color_err_to_fdo(err: ColorError) -> fdo::Error {
     }
 }
 
+fn icc_err_to_fdo(err: IccError) -> fdo::Error {
+    match err {
+        IccError::Core(_) | IccError::UnsafePath(_) => fdo::Error::InvalidArgs(err.to_string()),
+        IccError::Io { .. } => fdo::Error::Failed(err.to_string()),
+    }
+}
+
+fn color_state_err_to_fdo(err: ColorStateError) -> fdo::Error {
+    match err {
+        ColorStateError::Core(_) => fdo::Error::InvalidArgs(err.to_string()),
+        ColorStateError::KScreen(inner) => kscreen_err_to_fdo(inner),
+        ColorStateError::Io { .. }
+        | ColorStateError::TomlSerialize(_)
+        | ColorStateError::TomlDeserialize(_)
+        | ColorStateError::LockPoisoned => fdo::Error::Failed(err.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::color::tests::MockVibranceBackend;
     use crate::color::{StubNvkmsBackend, VibranceBackend};
-    use crate::kscreen::tests::{sample_plasma6_json_with_ansi, MockKScreenRunner};
+    use crate::kscreen::tests::{
+        block_on_without_tokio, sample_plasma6_json_with_ansi, MockKScreenRunner,
+    };
     use crate::kscreen::KScreenRunner;
     use nvpanel_core::dbus::{KDE_BUS_NAME, KDE_INTERFACE};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use zbus::object_server::Interface;
 
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempStores {
+        root: PathBuf,
+        color_store: Arc<ColorStateStore>,
+        icc_store: Arc<IccStore>,
+    }
+
+    impl TempStores {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "nvpanel-kde-dbus-{label}-{}-{}",
+                std::process::id(),
+                TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let color_store = Arc::new(ColorStateStore::new(root.join("kde-color.toml")));
+            let icc_store = Arc::new(IccStore::new(root.join("icc")));
+            Self {
+                root,
+                color_store,
+                icc_store,
+            }
+        }
+    }
+
+    impl Drop for TempStores {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     #[tokio::test]
     async fn kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts() {
+        let stores = TempStores::new("rollback");
+        let handle = Handle::current();
         let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
         let bridge = Arc::new(KScreenBridge::new(
             Arc::clone(&runner) as Arc<dyn KScreenRunner>
@@ -309,10 +448,18 @@ mod tests {
         let rollback = Arc::new(DisplayRollbackManager::new(
             Arc::clone(&bridge),
             Duration::from_millis(50),
-            tokio::runtime::Handle::current(),
+            handle.clone(),
         ));
-        let color = ColorController::new(Arc::new(StubNvkmsBackend::new()));
-        let state = KdeState::new(bridge, rollback, color).with_session_type("wayland");
+        let color = Arc::new(ColorController::new(Arc::new(StubNvkmsBackend::new())));
+        let state = KdeState::new(
+            bridge,
+            rollback,
+            color,
+            Arc::clone(&stores.color_store),
+            Arc::clone(&stores.icc_store),
+            handle,
+        )
+        .with_session_type("wayland");
 
         let pending = state.apply_mode("DP-1", "1").await.unwrap();
         assert!(pending.active);
@@ -341,6 +488,8 @@ mod tests {
 
     #[tokio::test]
     async fn kde_state_integrates_vibrance_backend_and_diagnostics() {
+        let stores = TempStores::new("vibrance");
+        let handle = Handle::current();
         let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
         let bridge = Arc::new(KScreenBridge::new(
             Arc::clone(&runner) as Arc<dyn KScreenRunner>
@@ -348,14 +497,28 @@ mod tests {
         let rollback = Arc::new(DisplayRollbackManager::new(
             Arc::clone(&bridge),
             Duration::from_secs(15),
-            tokio::runtime::Handle::current(),
+            handle.clone(),
         ));
         let vibrance = MockVibranceBackend::available("580.196.11");
-        let color = ColorController::new(Arc::clone(&vibrance) as Arc<dyn VibranceBackend>);
-        let state = KdeState::new(bridge, rollback, color).with_session_type("wayland");
+        let color = Arc::new(ColorController::new(
+            Arc::clone(&vibrance) as Arc<dyn VibranceBackend>
+        ));
+        let state = KdeState::new(
+            bridge,
+            rollback,
+            color,
+            Arc::clone(&stores.color_store),
+            Arc::clone(&stores.icc_store),
+            handle,
+        )
+        .with_session_type("wayland");
 
         state.set_vibrance("DP-1", 320).unwrap();
         assert!(state.set_vibrance("DP-1", 2000).is_err());
+
+        // Verifica persistencia automatica em disco
+        let saved = stores.color_store.load().unwrap();
+        assert_eq!(saved.vibrance.get("DP-1"), Some(&320));
 
         let outputs = state.list_outputs().await.unwrap();
         assert_eq!(outputs[0].name, "DP-1");
@@ -367,6 +530,89 @@ mod tests {
         assert_eq!(diag.nvkms_abi_status, "matched_580xx");
         assert_eq!(diag.nvkms_driver_version, "580.196.11");
         assert_eq!(diag.session_type, "wayland");
+    }
+
+    #[tokio::test]
+    async fn kde_state_apply_color_calibration_and_reapply_saved_color() {
+        let stores = TempStores::new("calibration");
+        let handle = Handle::current();
+        let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
+        let bridge = Arc::new(KScreenBridge::new(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>
+        ));
+        let rollback = Arc::new(DisplayRollbackManager::new(
+            Arc::clone(&bridge),
+            Duration::from_secs(15),
+            handle.clone(),
+        ));
+        let vibrance = MockVibranceBackend::available("580.196.11");
+        let color = Arc::new(ColorController::new(
+            Arc::clone(&vibrance) as Arc<dyn VibranceBackend>
+        ));
+        let state = KdeState::new(
+            bridge,
+            rollback,
+            color,
+            Arc::clone(&stores.color_store),
+            Arc::clone(&stores.icc_store),
+            handle,
+        );
+
+        // Calibracao invalida falha antes de gerar arquivo ou acionar kscreen-doctor
+        let invalid = ColorCalibration {
+            brightness_milli: 999,
+            ..ColorCalibration::identity()
+        };
+        assert!(state
+            .apply_color_calibration("DP-1", ColorProfileTarget::Sdr, invalid)
+            .await
+            .is_err());
+        assert!(runner.calls().is_empty());
+
+        // Perfil customizado gera .icc atomico e aplica via kscreen-doctor
+        let custom = ColorCalibration {
+            brightness_milli: 50,
+            contrast_milli: 1100,
+            gamma_r_milli: 1200,
+            gamma_g_milli: 1000,
+            gamma_b_milli: 950,
+        };
+        let icc_path = state
+            .apply_color_calibration("DP-1", ColorProfileTarget::Sdr, custom)
+            .await
+            .unwrap();
+        assert!(Path::new(&icc_path).is_file());
+        assert!(icc_path.ends_with("DP-1_sdr.icc"));
+
+        // Identidade reseta para sRGB e retorna string vazia
+        let reset_path = state
+            .apply_color_calibration("DP-1", ColorProfileTarget::Sdr, ColorCalibration::identity())
+            .await
+            .unwrap();
+        assert!(reset_path.is_empty());
+
+        // Persistencia e reaplicacao de Digital Vibrance
+        state.set_vibrance("DP-1", 400).unwrap();
+        vibrance.set_calls.lock().unwrap().clear();
+
+        let reapplied = state.reapply_saved_color().await.unwrap();
+        assert_eq!(reapplied, 1);
+        assert_eq!(
+            *vibrance.set_calls.lock().unwrap(),
+            vec![(String::from("DP-1"), 400)]
+        );
+
+        assert_eq!(
+            runner.calls(),
+            vec![
+                vec![
+                    format!("output.DP-1.iccprofile.{icc_path}"),
+                    String::from("output.DP-1.colorProfileSource.ICC"),
+                ],
+                vec![String::from("output.DP-1.colorProfileSource.sRGB")],
+                vec![String::from("--json")],
+            ]
+        );
     }
 
     #[test]
@@ -393,9 +639,8 @@ mod tests {
     }
 
     #[test]
-    fn kde_state_apply_mode_runs_from_non_tokio_thread_without_panic() {
-        use crate::kscreen::tests::block_on_without_tokio;
-
+    fn kde_state_methods_run_from_non_tokio_thread_without_panic() {
+        let stores = TempStores::new("non-tokio");
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -410,37 +655,70 @@ mod tests {
         let rollback = Arc::new(DisplayRollbackManager::new(
             Arc::clone(&bridge),
             Duration::from_millis(50),
-            handle,
+            handle.clone(),
         ));
-        let color = ColorController::new(Arc::new(StubNvkmsBackend::new()));
-        let state = Arc::new(KdeState::new(bridge, rollback, color).with_session_type("wayland"));
+        let vibrance = MockVibranceBackend::available("580.196.11");
+        let color = Arc::new(ColorController::new(
+            Arc::clone(&vibrance) as Arc<dyn VibranceBackend>
+        ));
+        let state = Arc::new(
+            KdeState::new(
+                bridge,
+                rollback,
+                color,
+                Arc::clone(&stores.color_store),
+                Arc::clone(&stores.icc_store),
+                handle,
+            )
+            .with_session_type("wayland"),
+        );
 
         let state_thread = Arc::clone(&state);
         let runner_thread = Arc::clone(&runner);
+        let vibrance_thread = Arc::clone(&vibrance);
 
         let join_result = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+
             let pending = block_on_without_tokio(state_thread.apply_mode("DP-1", "1"))
                 .expect("apply_mode nao deve falhar fora do contexto Tokio");
             assert!(pending.active);
             assert_eq!(pending.output_name, "DP-1");
 
             std::thread::sleep(Duration::from_millis(150));
-
             assert!(!state_thread.get_pending_change().active);
+
+            let cal = ColorCalibration {
+                brightness_milli: 20,
+                contrast_milli: 1050,
+                gamma_r_milli: 1100,
+                gamma_g_milli: 1000,
+                gamma_b_milli: 1000,
+            };
+            let icc_path = block_on_without_tokio(state_thread.apply_color_calibration(
+                "DP-1",
+                ColorProfileTarget::Hdr,
+                cal,
+            ))
+            .expect("apply_color_calibration nao deve falhar fora do contexto Tokio");
+            assert!(Path::new(&icc_path).is_file());
+
+            state_thread.set_vibrance("DP-1", 150).unwrap();
+            vibrance_thread.set_calls.lock().unwrap().clear();
+            let count = block_on_without_tokio(state_thread.reapply_saved_color())
+                .expect("reapply_saved_color nao deve falhar fora do contexto Tokio");
+            assert_eq!(count, 1);
             assert_eq!(
-                runner_thread.calls(),
-                vec![
-                    vec![String::from("--json")],
-                    vec![String::from("output.DP-1.mode.1")],
-                    vec![String::from("output.DP-1.mode.2")],
-                ]
+                *vibrance_thread.set_calls.lock().unwrap(),
+                vec![(String::from("DP-1"), 150)]
             );
+            assert_eq!(runner_thread.calls().len(), 5);
         })
         .join();
 
         assert!(
             join_result.is_ok(),
-            "KdeState::apply_mode entrou em panico em thread sem contexto Tokio"
+            "metodos de KdeState entraram em panico em thread sem contexto Tokio"
         );
     }
 }

@@ -20,11 +20,11 @@
 - **`nvpanel-kde` (sessao do usuario, `systemd --user`)**:
   - Unit em `system/systemd/user/nvpanel-kde.service`.
   - Session D-Bus `org.nvpanel.Kde` (`/org/nvpanel/Kde`).
-  - Ponte `kscreen-doctor` (via `execve` sem shell), perfis ICC SDR/HDR, rollback automatico de video de 15s e backend nativo `nvpanel-nvkms` (`RealNvkmsBackend::probe_or_fallback()`).
+  - Ponte `kscreen-doctor` (via `execve` sem shell), gerador ICC v2.4 em Rust puro (`icc.rs`, tag `vcgt` + curvas sRGB D50) gravado em `$XDG_DATA_HOME/nvpanel/icc`, perfis ICC SDR/HDR, rollback automatico de video de 15s, backend nativo `nvpanel-nvkms` (`RealNvkmsBackend::probe_or_fallback()`), persistencia TOML em `$XDG_CONFIG_HOME/nvpanel/kde-color.toml` (`color_state.rs`) e reaplicacao automatica com debounce pos-suspensao (`login1` `PrepareForSleep(false)`) e pos-DPMS/hotplug (`NETLINK_KOBJECT_UEVENT` via `libc` em `watchers.rs`).
 - **`nvpanel-core`**:
   - Contratos D-Bus planos compativeis com `zvariant::Type` (sem `Option<T>` e sem enums heterogeneos na fronteira IPC).
 - **Invariante `zbus` vs Tokio**:
-  - Metodos `#[zbus::interface]` no `zbus 6.7` executam na thread `zruntime` sem reactor Tokio ativo; toda chamada a `tokio::process`, `tokio::spawn` ou `tokio::time` alcancavel via D-Bus DEVE usar `tokio::runtime::Handle` injetado (`RealKScreenRunner`, `DisplayRollbackManager` no `nvpanel-kde`, e `DaemonState` / `watchdog::schedule_lock_release_on` no `nvpanel-daemon`).
+  - Metodos `#[zbus::interface]` no `zbus 6.7` executam na thread `zruntime` sem reactor Tokio ativo; toda chamada a `tokio::process`, `tokio::spawn`, `tokio::time` ou `AsyncFd` alcancavel via D-Bus DEVE usar `tokio::runtime::Handle` injetado (`RealKScreenRunner`, `DisplayRollbackManager`, `DebouncedReapplier`, `watchers` e `KdeState` no `nvpanel-kde`, e `DaemonState` / `watchdog::schedule_lock_release_on` no `nvpanel-daemon`).
 
 ## Hardware e Ambiente Validados (Fase 0: CONCLUIDA)
 - **OS**: CachyOS (`linux-cachyos-lts`), KDE Plasma 6 (Wayland), Fish shell.
@@ -78,10 +78,13 @@
    - Crate `nvpanel-nvkms` implementado com `bindgen`, trava estrita de ABI (`parse_nvidia_version_file`, `verify_driver_abi`, `encode_build_version_string`), transporte abstrato `NvkmsTransport` + `RealNvkmsDevice` (guard RAII de `FreeDevice`) e controle de Digital Vibrance sobre `/dev/nvidia-modeset`.
    - Integracao de `RealNvkmsBackend::probe_or_fallback()` no `nvpanel-kde` com fallback seguro em caso de divergencia de ABI ou indisponibilidade do device.
    - Ordenacao numerica dos modos por `mode.id` no `nvpanel-cli display list`.
-6. **Fase 2C: PROXIMA**:
-   - Reaplicacao pos-DPMS e pos-suspensao/resume via `login1` e `udev`.
-   - Geracao leve de perfis ICC para SDR/HDR.
-7. **Fase 3: PLANEJADA**:
+6. **Fase 2C: CONCLUIDA (Incremento 7 - Calibracao ICC v2.4, persistencia e reaplicacao automatica de cor)**:
+   - Contrato plano `ColorCalibration` (`brightness_milli`, `contrast_milli`, `gamma_r/g/b_milli`, assinatura D-Bus `(iuuuu)`) e `CoreError::InvalidColorCalibration` em `nvpanel-core`.
+   - Gerador ICC v2.4 em Rust puro (`crates/nvpanel-kde/src/icc.rs`, cabecalho D50, primarias sRGB Bradford, `rTRC`/`gTRC`/`bTRC` sRGB e `vcgt` 3x256 u16) com escrita atomica em `IccStore` (`$XDG_DATA_HOME/nvpanel/icc`).
+   - Persistencia TOML atomica de Digital Vibrance por saida (`$XDG_CONFIG_HOME/nvpanel/kde-color.toml`), reaplicacao seletiva em saidas conectadas e `DebouncedReapplier` (800ms) em `color_state.rs`.
+   - Watchers em background (`watchers.rs`) sem `libudev`: netlink `NETLINK_KOBJECT_UEVENT` via `libc` + `AsyncFd::register` para `SUBSYSTEM=drm` (`ACTION=change`/`HOTPLUG=1`) e System D-Bus `org.freedesktop.login1` (`PrepareForSleep(false)`), com cancelamento limpo em `SIGTERM`/`SIGINT`.
+   - Metodos `ApplyColorCalibration` e `ReapplySavedColor` no `org.nvpanel.Kde` e subcomandos `nvpanel-cli display calibrate` e `nvpanel-cli display reapply-color`.
+7. **Fase 3: PROXIMA**:
    - Interface grafica desktop `nvpanel-ui` em `iced 0.13` (dark mode minimalista, alto contraste, cantos retos, sem gradientes fortes, sem emojis).
 8. **Fase 4: PLANEJADA**:
    - Validacao empirica dedicada de escrita V/F (`VF_WRITE_VALIDATED`), fallback condicional de bootloader/EDID/CVT-RB e empacotamento final.

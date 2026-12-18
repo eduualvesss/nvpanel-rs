@@ -2,7 +2,9 @@
 
 use crate::kde_proxy::connect_kde;
 use anyhow::{bail, Context, Result};
-use nvpanel_core::{ColorProfileTarget, CustomModeRequest, DisplayModeInfo, TimingStandard};
+use nvpanel_core::{
+    ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayModeInfo, TimingStandard,
+};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,12 @@ pub enum DisplayCommand {
         output_name: String,
         value: i32,
     },
+    Calibrate {
+        output_name: String,
+        target: ColorProfileTarget,
+        calibration: ColorCalibration,
+    },
+    ReapplyColor,
 }
 
 pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
@@ -102,8 +110,15 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
                 .with_context(|| format!("valor de vibrance invalido: '{}'", args[2]))?;
             Ok(DisplayCommand::SetVibrance { output_name, value })
         }
+        Some("calibrate") => parse_calibrate(&args[1..]),
+        Some("reapply-color") => {
+            if args.len() != 1 {
+                bail!("uso: nvpanel-cli display reapply-color");
+            }
+            Ok(DisplayCommand::ReapplyColor)
+        }
         _ => bail!(
-            "uso: nvpanel-cli display <list|diagnostics|pending|add-mode|remove-mode|apply-mode|confirm|revert|set-icc|set-vibrance>"
+            "uso: nvpanel-cli display <list|diagnostics|pending|add-mode|remove-mode|apply-mode|confirm|revert|set-icc|set-vibrance|calibrate|reapply-color>"
         ),
     }
 }
@@ -184,6 +199,127 @@ fn parse_set_icc(args: &[String]) -> Result<DisplayCommand> {
         output_name,
         target,
         icc_path,
+    })
+}
+
+fn parse_target_flag(raw: &str) -> Result<ColorProfileTarget> {
+    match raw.to_ascii_lowercase().as_str() {
+        "sdr" => Ok(ColorProfileTarget::Sdr),
+        "hdr" => Ok(ColorProfileTarget::Hdr),
+        other => bail!("alvo de cor invalido '{other}': use 'sdr' ou 'hdr'"),
+    }
+}
+
+fn parse_milli_i32(flag: &str, raw: &str) -> Result<i32> {
+    let val: f64 = raw
+        .parse()
+        .with_context(|| format!("valor invalido para {flag}: '{raw}'"))?;
+    if !val.is_finite() {
+        bail!("valor nao finito para {flag}: '{raw}'");
+    }
+    let scaled = (val * 1000.0).round();
+    if scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
+        bail!("valor fora de escala para {flag}: '{raw}'");
+    }
+    Ok(scaled as i32)
+}
+
+fn parse_milli_u32(flag: &str, raw: &str) -> Result<u32> {
+    let val: f64 = raw
+        .parse()
+        .with_context(|| format!("valor invalido para {flag}: '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        bail!("valor invalido para {flag}: '{raw}'");
+    }
+    let scaled = (val * 1000.0).round();
+    if scaled > f64::from(u32::MAX) {
+        bail!("valor fora de escala para {flag}: '{raw}'");
+    }
+    Ok(scaled as u32)
+}
+
+fn parse_calibrate(args: &[String]) -> Result<DisplayCommand> {
+    const USAGE: &str = "uso: nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]";
+
+    if args.is_empty() || args[0].starts_with("--") {
+        bail!("{USAGE}");
+    }
+
+    let output_name = args[0].clone();
+    let mut target = ColorProfileTarget::Sdr;
+    let mut reset = false;
+    let mut brightness: Option<i32> = None;
+    let mut contrast: Option<u32> = None;
+    let mut gamma_all: Option<u32> = None;
+    let mut gamma_r: Option<u32> = None;
+    let mut gamma_g: Option<u32> = None;
+    let mut gamma_b: Option<u32> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--reset" {
+            reset = true;
+            i += 1;
+            continue;
+        }
+
+        let (flag, value) = if let Some((f, v)) = arg.split_once('=') {
+            (f, v)
+        } else {
+            if i + 1 >= args.len() {
+                bail!("valor ausente para {arg}\n{USAGE}");
+            }
+            i += 1;
+            (arg, args[i].as_str())
+        };
+
+        match flag {
+            "--target" => target = parse_target_flag(value)?,
+            "--brightness" => brightness = Some(parse_milli_i32(flag, value)?),
+            "--contrast" => contrast = Some(parse_milli_u32(flag, value)?),
+            "--gamma" => gamma_all = Some(parse_milli_u32(flag, value)?),
+            "--gamma-r" => gamma_r = Some(parse_milli_u32(flag, value)?),
+            "--gamma-g" => gamma_g = Some(parse_milli_u32(flag, value)?),
+            "--gamma-b" => gamma_b = Some(parse_milli_u32(flag, value)?),
+            other => bail!("opcao desconhecida '{other}'\n{USAGE}"),
+        }
+
+        i += 1;
+    }
+
+    let has_adjustments = brightness.is_some()
+        || contrast.is_some()
+        || gamma_all.is_some()
+        || gamma_r.is_some()
+        || gamma_g.is_some()
+        || gamma_b.is_some();
+
+    if reset && has_adjustments {
+        bail!("--reset nao pode ser combinado com --brightness/--contrast/--gamma");
+    }
+
+    let calibration = if reset {
+        ColorCalibration::identity()
+    } else {
+        let base_gamma = gamma_all.unwrap_or(1000);
+        ColorCalibration {
+            brightness_milli: brightness.unwrap_or(0),
+            contrast_milli: contrast.unwrap_or(1000),
+            gamma_r_milli: gamma_r.unwrap_or(base_gamma),
+            gamma_g_milli: gamma_g.unwrap_or(base_gamma),
+            gamma_b_milli: gamma_b.unwrap_or(base_gamma),
+        }
+    };
+
+    calibration
+        .validate()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    Ok(DisplayCommand::Calibrate {
+        output_name,
+        target,
+        calibration,
     })
 }
 
@@ -398,6 +534,38 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             println!("Digital Vibrance da saida {output_name} ajustado para {value}.");
             Ok(())
         }
+        DisplayCommand::Calibrate {
+            output_name,
+            target,
+            calibration,
+        } => {
+            let target_label = match target {
+                ColorProfileTarget::Sdr => "SDR",
+                ColorProfileTarget::Hdr => "HDR",
+            };
+            let generated = proxy
+                .apply_color_calibration(&output_name, target, &calibration)
+                .await
+                .context("falha ao aplicar calibracao de cor no nvpanel-kde")?;
+            if generated.is_empty() {
+                println!(
+                    "Calibracao de cor {target_label} da saida {output_name} restaurada para sRGB."
+                );
+            } else {
+                println!(
+                    "Calibracao de cor {target_label} aplicada na saida {output_name} (ICC: {generated})."
+                );
+            }
+            Ok(())
+        }
+        DisplayCommand::ReapplyColor => {
+            let count = proxy
+                .reapply_saved_color()
+                .await
+                .context("falha ao reaplicar configuracoes salvas de cor no nvpanel-kde")?;
+            println!("Digital Vibrance salvo reaplicado em {count} saida(s) conectada(s).");
+            Ok(())
+        }
     }
 }
 
@@ -535,6 +703,74 @@ mod tests {
                 value: -256,
             }
         );
+
+        assert_eq!(
+            parse_display_args(&s(&["reapply-color"])).unwrap(),
+            DisplayCommand::ReapplyColor
+        );
+
+        assert_eq!(
+            parse_display_args(&s(&[
+                "calibrate",
+                "DP-1",
+                "--brightness",
+                "0.05",
+                "--contrast",
+                "1.1",
+                "--gamma",
+                "1.2",
+                "--gamma-r",
+                "1.35",
+                "--gamma-b=0.95",
+                "--target",
+                "hdr",
+            ]))
+            .unwrap(),
+            DisplayCommand::Calibrate {
+                output_name: String::from("DP-1"),
+                target: ColorProfileTarget::Hdr,
+                calibration: ColorCalibration {
+                    brightness_milli: 50,
+                    contrast_milli: 1100,
+                    gamma_r_milli: 1350,
+                    gamma_g_milli: 1200,
+                    gamma_b_milli: 950,
+                },
+            }
+        );
+
+        // Ordem invertida: --gamma-r antes de --gamma continua prevalecendo para o canal R
+        assert_eq!(
+            parse_display_args(&s(&[
+                "calibrate",
+                "DP-1",
+                "--gamma-r",
+                "1.05",
+                "--gamma",
+                "1.25",
+            ]))
+            .unwrap(),
+            DisplayCommand::Calibrate {
+                output_name: String::from("DP-1"),
+                target: ColorProfileTarget::Sdr,
+                calibration: ColorCalibration {
+                    brightness_milli: 0,
+                    contrast_milli: 1000,
+                    gamma_r_milli: 1050,
+                    gamma_g_milli: 1250,
+                    gamma_b_milli: 1250,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_display_args(&s(&["calibrate", "DP-1", "--target", "sdr", "--reset"])).unwrap(),
+            DisplayCommand::Calibrate {
+                output_name: String::from("DP-1"),
+                target: ColorProfileTarget::Sdr,
+                calibration: ColorCalibration::identity(),
+            }
+        );
     }
 
     #[test]
@@ -548,6 +784,11 @@ mod tests {
         assert!(parse_display_args(&s(&["set-icc", "DP-1", "p3", "/a.icc"])).is_err());
         assert!(parse_display_args(&s(&["set-icc", "DP-1", "sdr", "--unknown"])).is_err());
         assert!(parse_display_args(&s(&["set-vibrance", "DP-1", "abc"])).is_err());
+        assert!(parse_display_args(&s(&["reapply-color", "extra"])).is_err());
+        assert!(parse_display_args(&s(&["calibrate"])).is_err());
+        assert!(parse_display_args(&s(&["calibrate", "DP-1", "--reset", "--gamma", "1.2"])).is_err());
+        assert!(parse_display_args(&s(&["calibrate", "DP-1", "--brightness", "0.9"])).is_err());
+        assert!(parse_display_args(&s(&["calibrate", "DP-1", "--gamma", "NaN"])).is_err());
     }
 
     #[test]
