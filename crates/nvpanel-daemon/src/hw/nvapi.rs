@@ -175,6 +175,10 @@ impl NvApi {
     /// Le a curva V/F atual da GPU fisica `gpu_index` em modo estritamente somente leitura,
     /// usando `reference_max_clock_khz` (ex.: `max_clock_info(Clock::Graphics) * 1000` da NVML)
     /// para detectar com precisao se a NvAPI reporta `GPC2CLK` (divisor `2`) ou `GPCCLK` (`1`).
+    ///
+    /// Limitacao conhecida: assume correspondencia direta de indice entre NVML e
+    /// `NvAPI_EnumPhysicalGPUs` (validado para configuracoes single-GPU; multi-GPU exigira
+    /// correlacao explicita por PCI Bus ID quando o ID NvAPI correspondente for validado).
     pub fn read_vf_curve_with_reference(
         &self,
         gpu_index: usize,
@@ -343,11 +347,12 @@ fn normalize_vf_points(points: &mut [VfPoint], divisor: u32) {
         return;
     }
 
+    let div = i64::from(divisor);
     for p in points.iter_mut() {
+        let raw_diff = i64::from(p.effective_freq_khz) - i64::from(p.base_freq_khz);
         p.base_freq_khz /= divisor;
         p.effective_freq_khz /= divisor;
-        p.offset_khz = (i64::from(p.effective_freq_khz) - i64::from(p.base_freq_khz))
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        p.offset_khz = (raw_diff / div).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     }
 }
 
@@ -666,5 +671,21 @@ mod tests {
         let future_1x = extract_normalized_vf_curve(&info, &status, Some(4_200_000));
         assert_eq!(future_1x.clock_domain_divisor, 1);
         assert_eq!(future_1x.points[1].effective_freq_khz, 4_200_000);
+    }
+
+    #[test]
+    fn normalize_vf_points_computes_offset_from_raw_diff_before_division() {
+        let mut pts = vec![VfPoint {
+            index: 0,
+            voltage_uv: 800_000,
+            base_freq_khz: 1_001,
+            effective_freq_khz: 1_004,
+            offset_khz: 3,
+        }];
+        normalize_vf_points(&mut pts, 2);
+        // (1004 - 1001) / 2 == 1 (evita erro de +1 kHz de 502 - 500 == 2)
+        assert_eq!(pts[0].base_freq_khz, 500);
+        assert_eq!(pts[0].effective_freq_khz, 502);
+        assert_eq!(pts[0].offset_khz, 1);
     }
 }

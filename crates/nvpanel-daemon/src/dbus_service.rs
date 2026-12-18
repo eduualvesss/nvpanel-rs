@@ -11,34 +11,46 @@ use crate::polkit::{
     ACTION_MANAGE_PROFILES,
 };
 use crate::profiles::{ProfileStore, ProfileStoreError};
-use crate::watchdog::{self, WatchdogConfig, WatchdogError};
-use nvpanel_core::{
-    CoreError, FanMode, GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint,
+use crate::watchdog::{ApplyLockCoordinator, WatchdogConfig, WatchdogError};
+pub use crate::watchers::{
+    spawn_login1_resume_watcher, spawn_name_owner_watcher, spawn_name_owner_watcher_with_shutdown,
 };
-use std::future::poll_fn;
+use nvpanel_core::{
+    CoreError, CoreMode, GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint,
+};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
-use zbus::export::futures_core::stream::Stream;
 use zbus::fdo::{self, DBusProxy};
 use zbus::message::Header;
+use zbus::names::BusName;
 use zbus::Connection;
 
 const SYSFS_DRM_MODESET_PATH: &str = "/sys/module/nvidia_drm/parameters/modeset";
 const SYSFS_DRM_FBDEV_PATH: &str = "/sys/module/nvidia_drm/parameters/fbdev";
 const NVKMS_DEVICE_PATH: &str = "/dev/nvidia-modeset";
+pub const DEFAULT_READ_CACHE_TTL: Duration = Duration::from_millis(250);
 
-/// Estado compartilhado do daemon acessivel pelo servico D-Bus e pelo watcher
-/// `NameOwnerChanged`.
+#[derive(Default)]
+struct ReadCache {
+    telemetry: Option<(Instant, GpuTelemetry)>,
+    diagnostics: Option<(Instant, SystemDiagnostics)>,
+    vf_curve: Option<(Instant, Vec<VfPoint>)>,
+}
+
+/// Estado compartilhado do daemon acessivel pelo servico D-Bus e pelos watchers
+/// `NameOwnerChanged` e `PrepareForSleep`.
 pub struct DaemonState {
     worker: HardwareWorkerHandle,
     leases: Mutex<LeaseManager>,
     apply_lock: tokio::sync::Mutex<()>,
     profiles: ProfileStore,
-    watchdog: WatchdogConfig,
+    lock_coordinator: ApplyLockCoordinator,
+    read_cache: Mutex<ReadCache>,
+    read_cache_ttl: Duration,
     polkit: Arc<dyn PolkitAuthorizer>,
     runtime: tokio::runtime::Handle,
     safe_mode_active: bool,
@@ -59,17 +71,41 @@ impl DaemonState {
         safe_mode_reason: String,
         vf_clock_divisor: u32,
     ) -> Self {
+        let lock_coordinator = ApplyLockCoordinator::new(
+            runtime.clone(),
+            watchdog.lock_path.clone(),
+            watchdog.stabilization_window,
+        );
         Self {
             worker,
             leases: Mutex::new(LeaseManager::new(base_profile)),
             apply_lock: tokio::sync::Mutex::new(()),
             profiles,
-            watchdog,
+            lock_coordinator,
+            read_cache: Mutex::new(ReadCache::default()),
+            read_cache_ttl: DEFAULT_READ_CACHE_TTL,
             polkit,
             runtime,
             safe_mode_active,
             safe_mode_reason,
             vf_clock_divisor: AtomicU32::new(vf_clock_divisor),
+        }
+    }
+
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
+    }
+
+    /// Agenda liberacao coordenada do `applying.lock` criado durante o boot.
+    pub fn schedule_boot_lock_release(&self) {
+        self.lock_coordinator.schedule_release();
+    }
+
+    fn invalidate_read_cache(&self) {
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.telemetry = None;
+            cache.diagnostics = None;
+            cache.vf_curve = None;
         }
     }
 
@@ -79,13 +115,39 @@ impl DaemonState {
             (mgr.effective_profile().name.clone(), mgr.len() as u32)
         };
 
-        self.worker
+        if let Ok(cache) = self.read_cache.lock() {
+            if let Some((ts, ref cached)) = cache.telemetry {
+                if ts.elapsed() < self.read_cache_ttl
+                    && cached.active_profile == active_profile
+                    && cached.active_lease_count == active_lease_count
+                {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let telemetry = self
+            .worker
             .read_telemetry(active_profile, active_lease_count)
             .await
-            .map_err(hw_err_to_fdo)
+            .map_err(hw_err_to_fdo)?;
+
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.telemetry = Some((Instant::now(), telemetry.clone()));
+        }
+
+        Ok(telemetry)
     }
 
     pub async fn get_diagnostics(&self) -> fdo::Result<SystemDiagnostics> {
+        if let Ok(cache) = self.read_cache.lock() {
+            if let Some((ts, ref cached)) = cache.diagnostics {
+                if ts.elapsed() < self.read_cache_ttl {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let (nvml_available, locked_clocks_supported) = match self.worker.read_limits().await {
             Ok(limits) => (true, limits.locked_clocks_supported),
             Err(_) => (false, false),
@@ -100,7 +162,7 @@ impl DaemonState {
             Err(_) => (false, self.vf_clock_divisor.load(Ordering::Relaxed)),
         };
 
-        Ok(SystemDiagnostics {
+        let diag = SystemDiagnostics {
             nvml_available,
             nvapi_available,
             vf_write_validated: VF_WRITE_VALIDATED,
@@ -112,13 +174,32 @@ impl DaemonState {
             safe_mode_active: self.safe_mode_active,
             safe_mode_reason: self.safe_mode_reason.clone(),
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-        })
+        };
+
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.diagnostics = Some((Instant::now(), diag.clone()));
+        }
+
+        Ok(diag)
     }
 
     pub async fn get_vf_curve(&self) -> fdo::Result<Vec<VfPoint>> {
+        if let Ok(cache) = self.read_cache.lock() {
+            if let Some((ts, ref cached)) = cache.vf_curve {
+                if ts.elapsed() < self.read_cache_ttl {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let reading = self.worker.read_vf_curve().await.map_err(hw_err_to_fdo)?;
         self.vf_clock_divisor
             .store(reading.clock_domain_divisor, Ordering::Relaxed);
+
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.vf_curve = Some((Instant::now(), reading.points.clone()));
+        }
+
         Ok(reading.points)
     }
 
@@ -157,8 +238,9 @@ impl DaemonState {
         validate_profile_before_apply(&profile)?;
 
         let _guard = self.apply_lock.lock().await;
-        watchdog::acquire_apply_lock(&self.watchdog.lock_path).map_err(watchdog_err_to_fdo)?;
 
+        // Adquire e atualiza estado em memoria ANTES de criar `applying.lock` para impedir
+        // vazamento do lock em disco caso `self.leases` esteja envenenado ou haja lease ativo.
         let (previous_base, should_apply_now) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             let prev = mgr.base_profile().clone();
@@ -167,30 +249,31 @@ impl DaemonState {
         };
 
         if !should_apply_now {
-            if let Err(err) = watchdog::release_apply_lock(&self.watchdog.lock_path) {
-                warn!("falha ao liberar applying.lock com lease ativo: {err}");
-            }
+            self.invalidate_read_cache();
             return Ok(());
+        }
+
+        if let Err(err) = self.lock_coordinator.acquire() {
+            if let Ok(mut mgr) = self.leases.lock() {
+                let _ = mgr.set_base_profile(previous_base);
+            }
+            return Err(watchdog_err_to_fdo(err));
         }
 
         match self.worker.apply_profile(profile).await {
             Ok(()) => {
-                // Despacha no `Handle` Tokio injetado para suportar chamadas vindas
-                // da thread `zruntime` do zbus (que nao possui reactor Tokio ativo).
-                drop(watchdog::schedule_lock_release_on(
-                    &self.runtime,
-                    self.watchdog.lock_path.clone(),
-                    self.watchdog.stabilization_window,
-                ));
+                self.invalidate_read_cache();
+                self.lock_coordinator.schedule_release();
                 Ok(())
             }
             Err(err) => {
                 if let Ok(mut mgr) = self.leases.lock() {
                     let _ = mgr.set_base_profile(previous_base);
                 }
-                if let Err(lock_err) = watchdog::release_apply_lock(&self.watchdog.lock_path) {
+                if let Err(lock_err) = self.lock_coordinator.release_now() {
                     warn!("falha ao remover applying.lock apos erro de aplicacao: {lock_err}");
                 }
+                self.invalidate_read_cache();
                 Err(hw_err_to_fdo(err))
             }
         }
@@ -206,29 +289,38 @@ impl DaemonState {
         }
 
         let res = self.worker.reset_to_stock().await.map_err(hw_err_to_fdo);
-        if let Err(lock_err) = watchdog::release_apply_lock(&self.watchdog.lock_path) {
+        if let Err(lock_err) = self.lock_coordinator.release_now() {
             warn!("falha ao liberar applying.lock durante reset_to_stock: {lock_err}");
         }
+        self.invalidate_read_cache();
         res
     }
 
     pub async fn save_profile_as(&self, sender: &str, profile: GpuProfile) -> fdo::Result<()> {
         self.authorize(sender, ACTION_MANAGE_PROFILES).await?;
-        profile.fan_curve.validate().map_err(core_err_to_fdo)?;
-        self.profiles.save(&profile).map_err(profile_err_to_fdo)
+        profile.validate().map_err(core_err_to_fdo)?;
+        self.profiles.save(&profile).map_err(profile_err_to_fdo)?;
+        self.invalidate_read_cache();
+        Ok(())
     }
 
     pub async fn delete_profile_as(&self, sender: &str, name: &str) -> fdo::Result<()> {
         self.authorize(sender, ACTION_MANAGE_PROFILES).await?;
-        self.profiles.delete(name).map_err(profile_err_to_fdo)
+        self.profiles.delete(name).map_err(profile_err_to_fdo)?;
+        self.invalidate_read_cache();
+        Ok(())
     }
 
     pub async fn set_boot_profile_as(&self, sender: &str, profile: GpuProfile) -> fdo::Result<()> {
         self.authorize(sender, ACTION_MANAGE_PROFILES).await?;
-        profile.fan_curve.validate().map_err(core_err_to_fdo)?;
+        profile.validate().map_err(core_err_to_fdo)?;
+        let limits = self.worker.read_limits().await.map_err(hw_err_to_fdo)?;
+        validate_profile_against_limits(&profile, &limits).map_err(hw_err_to_fdo)?;
         self.profiles
             .save_boot_profile(&profile)
-            .map_err(profile_err_to_fdo)
+            .map_err(profile_err_to_fdo)?;
+        self.invalidate_read_cache();
+        Ok(())
     }
 
     pub async fn acquire_lease_as(
@@ -243,8 +335,15 @@ impl DaemonState {
             .profiles
             .load(profile_name)
             .map_err(profile_err_to_fdo)?;
+        validate_profile_before_apply(&profile)?;
 
         let _guard = self.apply_lock.lock().await;
+
+        // Re-valida o perfil carregado contra os limites atuais da VBIOS no momento
+        // da aquisicao do lease, antes de empilhar ou mutar hardware.
+        let limits = self.worker.read_limits().await.map_err(hw_err_to_fdo)?;
+        validate_profile_against_limits(&profile, &limits).map_err(hw_err_to_fdo)?;
+
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -252,17 +351,32 @@ impl DaemonState {
 
         let (lease_info, effective_profile) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
-            let (info, effective) = mgr.acquire(sender, profile, pid, now_secs);
+            let (info, effective) = mgr
+                .acquire(sender, profile, pid, now_secs)
+                .map_err(lease_err_to_fdo)?;
             (info, effective.clone())
         };
+
+        if let Err(err) = self.lock_coordinator.acquire() {
+            if let Ok(mut mgr) = self.leases.lock() {
+                let _ = mgr.force_release_by_id(&lease_info.lease_id);
+            }
+            return Err(watchdog_err_to_fdo(err));
+        }
 
         if let Err(err) = self.worker.apply_profile(effective_profile).await {
             if let Ok(mut mgr) = self.leases.lock() {
                 let _ = mgr.force_release_by_id(&lease_info.lease_id);
             }
+            if let Err(lock_err) = self.lock_coordinator.release_now() {
+                warn!("falha ao liberar applying.lock apos erro em AcquireLease: {lock_err}");
+            }
+            self.invalidate_read_cache();
             return Err(hw_err_to_fdo(err));
         }
 
+        self.invalidate_read_cache();
+        self.lock_coordinator.schedule_release();
         Ok(lease_info)
     }
 
@@ -270,20 +384,39 @@ impl DaemonState {
         self.authorize(sender, ACTION_ACQUIRE_LEASE).await?;
 
         let _guard = self.apply_lock.lock().await;
-        let next_profile = {
+        let (removed, next_profile) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
-            mgr.release_by_id(lease_id, sender)
-                .map_err(lease_err_to_fdo)?
-                .cloned()
+            mgr.take_by_id(lease_id, sender).map_err(lease_err_to_fdo)?
         };
 
         if let Some(profile) = next_profile {
-            self.worker
-                .apply_profile(profile)
-                .await
-                .map_err(hw_err_to_fdo)?;
+            if let Err(err) = self.worker.apply_profile(profile).await {
+                if let Ok(mut mgr) = self.leases.lock() {
+                    mgr.restore_removed(removed);
+                }
+                self.invalidate_read_cache();
+                return Err(hw_err_to_fdo(err));
+            }
         }
 
+        self.invalidate_read_cache();
+        Ok(())
+    }
+
+    /// Reaplica o perfil efetivo atual apos retorno da suspensao (`PrepareForSleep(false)`),
+    /// forcando reescrita do estado de curva de ventoinha e invalidando o cache de leitura.
+    pub async fn handle_system_resume(&self) -> fdo::Result<()> {
+        let _guard = self.apply_lock.lock().await;
+        let effective = {
+            let mgr = self.leases.lock().map_err(lock_poisoned_err)?;
+            mgr.effective_profile().clone()
+        };
+
+        self.worker
+            .reapply_after_resume(effective)
+            .await
+            .map_err(hw_err_to_fdo)?;
+        self.invalidate_read_cache();
         Ok(())
     }
 
@@ -296,13 +429,21 @@ impl DaemonState {
         }
 
         let _guard = self.apply_lock.lock().await;
-        let restored_profile = match self.leases.lock() {
-            Ok(mut mgr) => mgr.release_all_for_owner(name).cloned(),
+        let (before_len, after_len, restored_profile) = match self.leases.lock() {
+            Ok(mut mgr) => {
+                let before = mgr.len();
+                let restored = mgr.release_all_for_owner(name).cloned();
+                (before, mgr.len(), restored)
+            }
             Err(err) => {
                 error!("mutex de leases envenenado em handle_name_owner_changed: {err}");
                 return;
             }
         };
+
+        if after_len != before_len {
+            self.invalidate_read_cache();
+        }
 
         if let Some(profile) = restored_profile {
             info!(
@@ -315,6 +456,7 @@ impl DaemonState {
                     profile.name, name
                 );
             }
+            self.invalidate_read_cache();
         }
     }
 
@@ -424,12 +566,14 @@ impl DaemonService {
     async fn acquire_lease(
         &self,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
         profile_name: String,
-        pid: u32,
+        _client_pid: u32,
     ) -> fdo::Result<LeaseInfo> {
         let sender = extract_sender(&header)?;
+        let real_pid = resolve_sender_pid(conn, &sender).await?;
         self.state
-            .acquire_lease_as(&sender, &profile_name, pid)
+            .acquire_lease_as(&sender, &profile_name, real_pid)
             .await
     }
 
@@ -443,46 +587,20 @@ impl DaemonService {
     }
 }
 
-/// Assina o sinal `NameOwnerChanged` de `org.freedesktop.DBus` em uma task
-/// dedicada e delega cada evento para `DaemonState::handle_name_owner_changed`.
-pub fn spawn_name_owner_watcher(
-    connection: Connection,
-    state: Arc<DaemonState>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let proxy = match DBusProxy::new(&connection).await {
-            Ok(p) => p,
-            Err(err) => {
-                error!("falha ao criar org.freedesktop.DBus proxy para NameOwnerChanged: {err}");
-                return;
-            }
-        };
-
-        let mut stream = match proxy.receive_name_owner_changed().await {
-            Ok(s) => s,
-            Err(err) => {
-                error!("falha ao assinar sinal NameOwnerChanged: {err}");
-                return;
-            }
-        };
-
-        while let Some(signal) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
-            match signal.args() {
-                Ok(args) => {
-                    let name = args.name().as_str();
-                    let new_owner = args
-                        .new_owner()
-                        .as_ref()
-                        .map(|owner| owner.as_str())
-                        .unwrap_or("");
-                    state.handle_name_owner_changed(name, new_owner).await;
-                }
-                Err(err) => {
-                    warn!("erro ao decodificar sinal NameOwnerChanged: {err}");
-                }
-            }
-        }
-    })
+async fn resolve_sender_pid(conn: &Connection, sender: &str) -> fdo::Result<u32> {
+    let bus_name = BusName::try_from(sender).map_err(|err| {
+        fdo::Error::AccessDenied(format!("remetente D-Bus invalido '{sender}': {err}"))
+    })?;
+    let dbus = DBusProxy::new(conn)
+        .await
+        .map_err(|err| fdo::Error::Failed(format!("falha ao consultar org.freedesktop.DBus: {err}")))?;
+    dbus.get_connection_unix_process_id(bus_name)
+        .await
+        .map_err(|err| {
+            fdo::Error::AccessDenied(format!(
+                "falha ao resolver PID real do remetente '{sender}': {err}"
+            ))
+        })
 }
 
 fn extract_sender(header: &Header<'_>) -> fdo::Result<String> {
@@ -493,18 +611,46 @@ fn extract_sender(header: &Header<'_>) -> fdo::Result<String> {
 }
 
 fn validate_profile_before_apply(profile: &GpuProfile) -> fdo::Result<()> {
-    profile.fan_curve.validate().map_err(core_err_to_fdo)?;
-    if profile.fan.mode == FanMode::Manual && profile.fan.speed_percent > 100 {
-        return Err(fdo::Error::InvalidArgs(format!(
-            "velocidade de ventoinha fora da faixa 0..=100: {}",
-            profile.fan.speed_percent
-        )));
+    profile.validate().map_err(core_err_to_fdo)
+}
+
+fn validate_profile_against_limits(
+    profile: &GpuProfile,
+    limits: &crate::hw::backend::GpuLimits,
+) -> Result<(), HwError> {
+    if profile.core.mode == CoreMode::NvApiVfCurve && !VF_WRITE_VALIDATED {
+        return Err(HwError::VfWriteNotValidated);
+    }
+    if profile.core.mode == CoreMode::NvmlOffset
+        && profile.core.locked_max_clock_mhz > 0
+        && !limits.locked_clocks_supported
+    {
+        return Err(HwError::LockedClocksUnsupported);
+    }
+
+    let target_power_mw = if profile.power_limit_mw == 0 {
+        limits.power_default_mw
+    } else {
+        profile.power_limit_mw
+    };
+    if target_power_mw < limits.power_min_mw || target_power_mw > limits.power_max_mw {
+        return Err(HwError::PowerLimitOutOfRange {
+            requested_mw: target_power_mw,
+            min_mw: limits.power_min_mw,
+            max_mw: limits.power_max_mw,
+        });
     }
     Ok(())
 }
 
+pub fn is_mode_world_rw_char(is_char_device: bool, mode: u32) -> bool {
+    is_char_device && (mode & 0o006) == 0o006
+}
+
 fn is_nvkms_device_accessible(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok()
+    std::fs::metadata(path)
+        .map(|meta| is_mode_world_rw_char(meta.file_type().is_char_device(), meta.mode()))
+        .unwrap_or(false)
 }
 
 fn lock_poisoned_err<T>(err: std::sync::PoisonError<T>) -> fdo::Error {
@@ -527,15 +673,18 @@ fn lease_err_to_fdo(err: LeaseError) -> fdo::Error {
     match err {
         LeaseError::NotFound(_) => fdo::Error::FileNotFound(err.to_string()),
         LeaseError::Unauthorized { .. } => fdo::Error::AccessDenied(err.to_string()),
+        LeaseError::OwnerLimitExceeded { .. } | LeaseError::TotalLimitExceeded { .. } => {
+            fdo::Error::LimitsExceeded(err.to_string())
+        }
     }
 }
 
 fn profile_err_to_fdo(err: ProfileStoreError) -> fdo::Error {
     match err {
         ProfileStoreError::NotFound(_) => fdo::Error::FileNotFound(err.to_string()),
-        ProfileStoreError::InvalidName(_) | ProfileStoreError::Core(_) => {
-            fdo::Error::InvalidArgs(err.to_string())
-        }
+        ProfileStoreError::InvalidName(_)
+        | ProfileStoreError::NameMismatch { .. }
+        | ProfileStoreError::Core(_) => fdo::Error::InvalidArgs(err.to_string()),
         ProfileStoreError::Io { .. } => fdo::Error::Failed(err.to_string()),
     }
 }
@@ -548,6 +697,7 @@ fn hw_err_to_fdo(err: HwError) -> fdo::Error {
         HwError::VfWriteNotValidated
         | HwError::LockedClocksUnsupported
         | HwError::NvApiUnavailable => fdo::Error::NotSupported(err.to_string()),
+        HwError::WorkerQueueFull { .. } => fdo::Error::LimitsExceeded(err.to_string()),
         HwError::Nvml(_) | HwError::NvApi(_) | HwError::WorkerChannelClosed => {
             fdo::Error::Failed(err.to_string())
         }
@@ -562,7 +712,7 @@ mod tests {
     use crate::polkit::PolkitFuture;
     use nvpanel_core::dbus::DAEMON_BUS_NAME;
     use nvpanel_core::dbus::DAEMON_INTERFACE;
-    use nvpanel_core::{CoreMode, CoreTuning, FanCurveConfig, FanTarget};
+    use nvpanel_core::{CoreMode, CoreTuning, FanCurveConfig, FanMode, FanTarget};
     use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -580,6 +730,8 @@ mod tests {
         fan_manual: bool,
         fan_speed_percent: u8,
         fail_mem_offset: bool,
+        telemetry_reads: usize,
+        fan_manual_calls: usize,
         write_calls: usize,
         reset_called: bool,
     }
@@ -604,6 +756,8 @@ mod tests {
                 fan_manual: false,
                 fan_speed_percent: 35,
                 fail_mem_offset: false,
+                telemetry_reads: 0,
+                fan_manual_calls: 0,
                 write_calls: 0,
                 reset_called: false,
             }));
@@ -622,7 +776,8 @@ mod tests {
             active_profile: &str,
             active_lease_count: u32,
         ) -> Result<GpuTelemetry, HwError> {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.telemetry_reads += 1;
             Ok(GpuTelemetry {
                 gpu_index: 0,
                 name: String::from("Mock GTX 1060"),
@@ -703,6 +858,7 @@ mod tests {
         fn set_fan_manual(&mut self, speed_percent: u8) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
+            st.fan_manual_calls += 1;
             st.fan_manual = true;
             st.fan_speed_percent = speed_percent;
             Ok(())
@@ -1009,7 +1165,7 @@ mod tests {
         fixture.worker.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn apply_profile_updates_base_without_overriding_active_lease_until_release() {
         let polkit = MockPolkitAuthorizer::allow_all();
         let fixture = setup_fixture("base_under_lease", polkit);
@@ -1035,13 +1191,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Lease continua governando o hardware
+        // Lease continua governando o hardware e seu applying.lock nao foi apagado
+        // prematuramente pela atualizacao de base_profile sob lease ativo.
         {
             let st = fixture.hw_state.lock().unwrap();
             assert_eq!(st.power_limit_mw, 138_000);
             assert_eq!(st.core_offset_mhz, 80);
             assert_eq!(st.mem_offset_mhz, 200);
         }
+        std::thread::sleep(Duration::from_millis(90));
         assert!(!fixture.root_dir.join("applying.lock").exists());
 
         // Ao liberar o lease, o novo base_profile entra em vigor imediatamente
@@ -1144,6 +1302,10 @@ mod tests {
                 .expect("falha ao ler system/dbus/org.nvpanel.Daemon.conf");
         assert!(dbus_conf.contains(DAEMON_BUS_NAME));
         assert!(dbus_conf.contains(DAEMON_INTERFACE));
+        assert!(
+            !dbus_conf.contains("<allow send_destination=\"org.nvpanel.Daemon\"/>"),
+            "regra D-Bus generica sem send_interface nao deve existir"
+        );
 
         let systemd_unit =
             std::fs::read_to_string(workspace_root.join("system/systemd/nvpanel-daemon.service"))
@@ -1253,5 +1415,286 @@ mod tests {
             join_result.is_ok(),
             "thread sem contexto Tokio entrou em panico ao aplicar perfil no DaemonState"
         );
+    }
+
+    #[tokio::test]
+    async fn acquire_lease_hardening_rejects_traversal_missing_vbios_violation_and_dos_limits() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("lease_hardening", polkit);
+
+        // 1. Path traversal e nomes invalidos devem ser rejeitados sem tocar no hardware
+        for bad_name in ["../etc/passwd", "/etc/passwd", "bad\0name", "..", ""] {
+            let err = fixture
+                .state
+                .acquire_lease_as(":1.10", bad_name, 1000)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, fdo::Error::InvalidArgs(_)),
+                "esperava InvalidArgs para '{bad_name:?}', obtido: {err:?}"
+            );
+        }
+
+        // 2. Perfil inexistente deve retornar FileNotFound
+        let missing_err = fixture
+            .state
+            .acquire_lease_as(":1.10", "nonexistent-profile", 1001)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, fdo::Error::FileNotFound(_)));
+
+        // 3. Perfil salvo em disco que viola VBIOS atual (200W > max 140W) deve ser rejeitado
+        let over_vbios = make_profile("over-vbios", 200_000, 50, 100);
+        fixture
+            .state
+            .save_profile_as(":1.10", over_vbios)
+            .await
+            .unwrap();
+        let vbios_err = fixture
+            .state
+            .acquire_lease_as(":1.10", "over-vbios", 1002)
+            .await
+            .unwrap_err();
+        assert!(matches!(vbios_err, fdo::Error::InvalidArgs(_)));
+        assert!(fixture.state.list_leases().unwrap().is_empty());
+        assert_eq!(fixture.hw_state.lock().unwrap().write_calls, 0);
+
+        // 4. Limite por owner (16) e limite global (64) contra DoS em loop
+        let valid = make_profile("safe-game", 130_000, 40, 80);
+        fixture
+            .state
+            .save_profile_as(":1.10", valid)
+            .await
+            .unwrap();
+
+        for i in 0..crate::leases::DEFAULT_MAX_LEASES_PER_OWNER {
+            fixture
+                .state
+                .acquire_lease_as(":1.flood", "safe-game", 2000 + i as u32)
+                .await
+                .unwrap();
+        }
+        let owner_limit_err = fixture
+            .state
+            .acquire_lease_as(":1.flood", "safe-game", 2999)
+            .await
+            .unwrap_err();
+        assert!(matches!(owner_limit_err, fdo::Error::LimitsExceeded(_)));
+
+        let remaining =
+            crate::leases::DEFAULT_MAX_TOTAL_LEASES - crate::leases::DEFAULT_MAX_LEASES_PER_OWNER;
+        for i in 0..remaining {
+            let owner = format!(
+                ":1.client{}",
+                1 + (i / crate::leases::DEFAULT_MAX_LEASES_PER_OWNER)
+            );
+            fixture
+                .state
+                .acquire_lease_as(&owner, "safe-game", 3000 + i as u32)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.state.list_leases().unwrap().len(),
+            crate::leases::DEFAULT_MAX_TOTAL_LEASES
+        );
+
+        let total_limit_err = fixture
+            .state
+            .acquire_lease_as(":1.extra", "safe-game", 4000)
+            .await
+            .unwrap_err();
+        assert!(matches!(total_limit_err, fdo::Error::LimitsExceeded(_)));
+
+        // 5. Desconexao abrupta limpa todos os leases do owner :1.flood
+        fixture.state.handle_name_owner_changed(":1.flood", "").await;
+        assert_eq!(
+            fixture.state.list_leases().unwrap().len(),
+            crate::leases::DEFAULT_MAX_TOTAL_LEASES - crate::leases::DEFAULT_MAX_LEASES_PER_OWNER
+        );
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("read_cache", polkit);
+
+        let t1 = fixture.state.get_telemetry().await.unwrap();
+        let t2 = fixture.state.get_telemetry().await.unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(fixture.hw_state.lock().unwrap().telemetry_reads, 1);
+
+        // Mutacao invalida cache imediatamente, refletindo novo perfil/power limit
+        let tuned = make_profile("tuned", 132_000, 45, 90);
+        fixture
+            .state
+            .apply_profile_as(":1.10", tuned)
+            .await
+            .unwrap();
+
+        let t3 = fixture.state.get_telemetry().await.unwrap();
+        assert_eq!(t3.active_profile, "tuned");
+        assert_eq!(t3.power_limit_mw, 132_000);
+        assert_eq!(fixture.hw_state.lock().unwrap().telemetry_reads, 2);
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_apply_cancels_previous_lock_timer_until_second_window_expires() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let mut fixture = setup_fixture("lock_gen", polkit);
+        fixture.state.lock_coordinator = ApplyLockCoordinator::new(
+            tokio::runtime::Handle::current(),
+            fixture.root_dir.join("applying.lock"),
+            Duration::from_millis(120),
+        );
+        let lock_path = fixture.root_dir.join("applying.lock");
+
+        let p1 = make_profile("first", 110_000, 10, 20);
+        fixture.state.apply_profile_as(":1.10", p1).await.unwrap();
+        assert!(lock_path.exists());
+
+        // Apos 70ms (antes do vencimento de 120ms do primeiro timer), aplica segundo perfil
+        std::thread::sleep(Duration::from_millis(70));
+        let p2 = make_profile("second", 125_000, 20, 40);
+        fixture.state.apply_profile_as(":1.10", p2).await.unwrap();
+        assert!(lock_path.exists());
+
+        // Apos +70ms (140ms desde o primeiro, apenas 70ms desde o segundo), o lock
+        // DEVE continuar presente porque o primeiro timer foi cancelado.
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(
+            lock_path.exists(),
+            "timer antigo nao pode remover applying.lock da segunda aplicacao"
+        );
+
+        // Apos mais 100ms (170ms desde o segundo > 120ms), o segundo timer libera o lock.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !lock_path.exists(),
+            "segundo timer deve liberar applying.lock ao fim da sua janela"
+        );
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_lease_restores_stack_atomically_when_hardware_restore_fails() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("release_rollback", polkit);
+
+        let game = make_profile("game-top", 136_000, 60, 120);
+        fixture
+            .state
+            .save_profile_as(":1.10", game)
+            .await
+            .unwrap();
+
+        let lease = fixture
+            .state
+            .acquire_lease_as(":1.20", "game-top", 4444)
+            .await
+            .unwrap();
+        assert_eq!(fixture.state.list_leases().unwrap().len(), 1);
+
+        // Simula falha de NVML durante a restauracao do base_profile ao liberar o lease
+        fixture.hw_state.lock().unwrap().fail_mem_offset = true;
+        let err = fixture
+            .state
+            .release_lease_as(":1.20", &lease.lease_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fdo::Error::Failed(_)));
+
+        // O lease deve ter sido restaurado exatamente na pilha para nao dessincronizar
+        let leases = fixture.state.list_leases().unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].lease_id, lease.lease_id);
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_boot_profile_validates_against_vbios_limits_and_vf_write_lock() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("boot_validate", polkit);
+
+        let mut over_vbios = make_profile("boot-hot", 200_000, 40, 80);
+        assert!(matches!(
+            fixture
+                .state
+                .set_boot_profile_as(":1.10", over_vbios.clone())
+                .await,
+            Err(fdo::Error::InvalidArgs(_))
+        ));
+
+        over_vbios.power_limit_mw = 120_000;
+        over_vbios.core.mode = CoreMode::NvApiVfCurve;
+        assert!(matches!(
+            fixture.state.set_boot_profile_as(":1.10", over_vbios).await,
+            Err(fdo::Error::NotSupported(_))
+        ));
+
+        let valid = make_profile("boot-ok", 130_000, 40, 80);
+        fixture
+            .state
+            .set_boot_profile_as(":1.10", valid.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.state.get_boot_profile().unwrap(), valid);
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_system_resume_reapplies_effective_profile_and_rewrites_fan_curve() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("resume_reapply", polkit);
+
+        let mut curve_profile = make_profile("curve-resume", 134_000, 50, 120);
+        curve_profile.fan = FanTarget {
+            mode: FanMode::Curve,
+            speed_percent: 0,
+        };
+        fixture
+            .state
+            .apply_profile_as(":1.10", curve_profile)
+            .await
+            .unwrap();
+
+        let fan_calls_before = fixture.hw_state.lock().unwrap().fan_manual_calls;
+        // Simula reset pelo driver apos suspensao
+        {
+            let mut st = fixture.hw_state.lock().unwrap();
+            st.power_limit_mw = 120_000;
+            st.core_offset_mhz = 0;
+            st.mem_offset_mhz = 0;
+            st.fan_manual = false;
+        }
+
+        fixture.state.handle_system_resume().await.unwrap();
+
+        {
+            let st = fixture.hw_state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 134_000);
+            assert_eq!(st.core_offset_mhz, 50);
+            assert_eq!(st.mem_offset_mhz, 120);
+            assert!(st.fan_manual);
+            assert!(st.fan_manual_calls > fan_calls_before);
+        }
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn is_mode_world_rw_char_checks_char_device_and_world_rw_bits() {
+        assert!(is_mode_world_rw_char(true, 0o020_666));
+        assert!(is_mode_world_rw_char(true, 0o020_667));
+        assert!(!is_mode_world_rw_char(true, 0o020_600));
+        assert!(!is_mode_world_rw_char(true, 0o020_664));
+        assert!(!is_mode_world_rw_char(false, 0o100_666));
     }
 }

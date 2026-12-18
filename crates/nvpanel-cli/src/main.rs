@@ -2,8 +2,17 @@
 
 use anyhow::{bail, Context, Result};
 use nvpanel_cli::display::{execute_display_command, parse_display_args};
-use nvpanel_cli::proxy::connect_daemon;
+use nvpanel_cli::proxy::{connect_daemon, format_dbus_error};
 use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
+
+fn daemon_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
+    format_dbus_error(
+        "org.nvpanel.Daemon",
+        "systemctl status nvpanel-daemon.service",
+        action,
+        err,
+    )
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -70,14 +79,12 @@ fn format_pstate(pstate: u8) -> String {
 
 async fn run_status() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    let telemetry = proxy
-        .get_telemetry()
-        .await
-        .context("falha ao consultar GetTelemetry no nvpanel-daemon")?;
-    let diag = proxy
-        .get_diagnostics()
-        .await
-        .context("falha ao consultar GetDiagnostics no nvpanel-daemon")?;
+    let telemetry = proxy.get_telemetry().await.map_err(|err| {
+        daemon_dbus_err("falha ao consultar GetTelemetry no nvpanel-daemon", err)
+    })?;
+    let diag = proxy.get_diagnostics().await.map_err(|err| {
+        daemon_dbus_err("falha ao consultar GetDiagnostics no nvpanel-daemon", err)
+    })?;
 
     println!("=== Telemetria GPU ===");
     println!(
@@ -137,10 +144,9 @@ async fn run_status() -> Result<()> {
 
 async fn run_vf_curve() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    let points = proxy
-        .get_vf_curve()
-        .await
-        .context("falha ao consultar GetVfCurve no nvpanel-daemon")?;
+    let points = proxy.get_vf_curve().await.map_err(|err| {
+        daemon_dbus_err("falha ao consultar GetVfCurve no nvpanel-daemon", err)
+    })?;
     let diag = proxy.get_diagnostics().await.ok();
 
     println!("=== Curva V/F (normalizada GPCCLK) ===");
@@ -179,7 +185,7 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             let names = proxy
                 .list_profiles()
                 .await
-                .context("falha ao listar perfis")?;
+                .map_err(|err| daemon_dbus_err("falha ao listar perfis", err))?;
             if names.is_empty() {
                 println!("Nenhum perfil salvo.");
             } else {
@@ -196,7 +202,7 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             let profile = proxy
                 .get_profile(name)
                 .await
-                .with_context(|| format!("falha ao carregar perfil '{name}'"))?;
+                .map_err(|err| daemon_dbus_err(&format!("falha ao carregar perfil '{name}'"), err))?;
             let toml = profile
                 .to_toml_string()
                 .context("falha ao formatar perfil em TOML")?;
@@ -210,7 +216,7 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             proxy
                 .apply_saved_profile(name)
                 .await
-                .with_context(|| format!("falha ao aplicar perfil '{name}'"))?;
+                .map_err(|err| daemon_dbus_err(&format!("falha ao aplicar perfil '{name}'"), err))?;
             println!("Perfil '{name}' aplicado.");
             Ok(())
         }
@@ -221,7 +227,7 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             proxy
                 .delete_profile(name)
                 .await
-                .with_context(|| format!("falha ao remover perfil '{name}'"))?;
+                .map_err(|err| daemon_dbus_err(&format!("falha ao remover perfil '{name}'"), err))?;
             println!("Perfil '{name}' removido.");
             Ok(())
         }
@@ -234,7 +240,7 @@ async fn run_leases() -> Result<()> {
     let leases = proxy
         .list_leases()
         .await
-        .context("falha ao listar leases ativos")?;
+        .map_err(|err| daemon_dbus_err("falha ao listar leases ativos", err))?;
 
     if leases.is_empty() {
         println!("Nenhum lease ativo.");
@@ -259,10 +265,9 @@ async fn run_leases() -> Result<()> {
 
 async fn run_reset() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    proxy
-        .reset_to_stock()
-        .await
-        .context("falha ao executar ResetToStock no nvpanel-daemon")?;
+    proxy.reset_to_stock().await.map_err(|err| {
+        daemon_dbus_err("falha ao executar ResetToStock no nvpanel-daemon", err)
+    })?;
     println!("GPU restaurada para configuracoes de fabrica (stock).");
     Ok(())
 }

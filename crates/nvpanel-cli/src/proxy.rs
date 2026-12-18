@@ -56,3 +56,42 @@ pub async fn connect_daemon() -> Result<(Connection, DaemonProxy<'static>)> {
         .context("falha ao criar proxy para org.nvpanel.Daemon")?;
     Ok((connection, proxy))
 }
+
+/// Formata erros D-Bus adicionando dica acionavel de servico systemd quando o destino
+/// nao esta registrado no barramento (`ServiceUnknown` / `NameHasNoOwner`).
+pub fn format_dbus_error(
+    service_label: &str,
+    unit_hint: &str,
+    action: &str,
+    err: zbus::Error,
+) -> anyhow::Error {
+    let raw = err.to_string();
+    if raw.contains("ServiceUnknown") || raw.contains("NameHasNoOwner") {
+        anyhow::anyhow!(
+            "{action}: servico {service_label} indisponivel (verifique `{unit_hint}`): {raw}"
+        )
+    } else {
+        anyhow::Error::new(err).context(action.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_dbus_error_adds_systemd_hint_for_service_unknown() {
+        let err = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(String::from(
+            "The name org.nvpanel.Daemon was not provided by any .service files",
+        ))));
+        let formatted = format_dbus_error(
+            "org.nvpanel.Daemon",
+            "systemctl status nvpanel-daemon.service",
+            "falha ao consultar GetTelemetry",
+            err,
+        );
+        let msg = format!("{formatted:#}");
+        assert!(msg.contains("org.nvpanel.Daemon"));
+        assert!(msg.contains("systemctl status nvpanel-daemon.service"));
+    }
+}

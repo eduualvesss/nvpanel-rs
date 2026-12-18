@@ -44,8 +44,12 @@ async fn main() -> Result<()> {
         );
     }
     let color = Arc::new(ColorController::new(nvkms_backend));
-    let color_store = Arc::new(ColorStateStore::new(ColorStateStore::default_path()));
-    let icc_store = Arc::new(IccStore::new(IccStore::default_dir()));
+    let color_store_path =
+        ColorStateStore::default_path().context("falha ao resolver caminho de kde-color.toml")?;
+    let icc_store_dir =
+        IccStore::default_dir().context("falha ao resolver diretorio de perfis ICC")?;
+    let color_store = Arc::new(ColorStateStore::new(color_store_path));
+    let icc_store = Arc::new(IccStore::new(icc_store_dir));
 
     if color_store.exists() && color.is_available() {
         match reapply_saved_vibrance(&color_store, &bridge, &color).await {
@@ -75,12 +79,24 @@ async fn main() -> Result<()> {
         runtime.clone(),
     ));
 
-    let reapplier = Arc::new(DebouncedReapplier::for_kde(
+    let state_for_reapply = Arc::clone(&state);
+    let reapplier = Arc::new(DebouncedReapplier::new(
         runtime.clone(),
         DEFAULT_REAPPLY_DEBOUNCE,
-        color_store,
-        bridge,
-        color,
+        move || {
+            let st = Arc::clone(&state_for_reapply);
+            async move {
+                match st.reapply_saved_color().await {
+                    Ok(count) if count > 0 => {
+                        info!(count, "Digital Vibrance salvo reaplicado apos evento do sistema");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!("falha na reaplicacao automatica de Digital Vibrance: {err}");
+                    }
+                }
+            }
+        },
     ));
     let watcher_handles = watchers::spawn_watchers(runtime, Arc::clone(&reapplier));
 

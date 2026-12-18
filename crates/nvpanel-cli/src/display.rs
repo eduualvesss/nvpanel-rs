@@ -1,6 +1,7 @@
 //! Parsing e execucao dos subcomandos `nvpanel-cli display ...` via Session D-Bus.
 
 use crate::kde_proxy::connect_kde;
+use crate::proxy::format_dbus_error;
 use anyhow::{bail, Context, Result};
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayModeInfo, TimingStandard,
@@ -323,6 +324,22 @@ fn parse_calibrate(args: &[String]) -> Result<DisplayCommand> {
     })
 }
 
+fn default_color_source_label(target: ColorProfileTarget) -> &'static str {
+    match target {
+        ColorProfileTarget::Sdr => "sRGB",
+        ColorProfileTarget::Hdr => "EDID",
+    }
+}
+
+fn kde_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
+    format_dbus_error(
+        "org.nvpanel.Kde",
+        "systemctl --user status nvpanel-kde.service",
+        action,
+        err,
+    )
+}
+
 pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
     let (_conn, proxy) = connect_kde().await?;
 
@@ -331,7 +348,7 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             let outputs = proxy
                 .list_outputs()
                 .await
-                .context("falha ao consultar ListOutputs no nvpanel-kde")?;
+                .map_err(|err| kde_dbus_err("falha ao consultar ListOutputs no nvpanel-kde", err))?;
             if outputs.is_empty() {
                 println!("Nenhuma saida de video reportada.");
                 return Ok(());
@@ -356,7 +373,7 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 println!(
                     "ICC HDR:          {}",
                     if out.hdr_icc_path.is_empty() {
-                        "(nenhum / sRGB)"
+                        "(nenhum / EDID)"
                     } else {
                         out.hdr_icc_path.as_str()
                     }
@@ -393,10 +410,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::Diagnostics => {
-            let diag = proxy
-                .get_diagnostics()
-                .await
-                .context("falha ao consultar GetDiagnostics no nvpanel-kde")?;
+            let diag = proxy.get_diagnostics().await.map_err(|err| {
+                kde_dbus_err("falha ao consultar GetDiagnostics no nvpanel-kde", err)
+            })?;
             println!("=== Diagnostico nvpanel-kde ===");
             println!("kscreen disponivel:   {}", diag.kscreen_available);
             println!("nvkms disponivel:     {}", diag.nvkms_available);
@@ -420,10 +436,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::Pending => {
-            let pending = proxy
-                .get_pending_change()
-                .await
-                .context("falha ao consultar GetPendingChange no nvpanel-kde")?;
+            let pending = proxy.get_pending_change().await.map_err(|err| {
+                kde_dbus_err("falha ao consultar GetPendingChange no nvpanel-kde", err)
+            })?;
             if !pending.active {
                 println!("Nenhuma mudanca de display pendente.");
             } else {
@@ -440,10 +455,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::AddMode(req) => {
-            proxy
-                .add_custom_mode(&req)
-                .await
-                .context("falha ao adicionar modo customizado no nvpanel-kde")?;
+            proxy.add_custom_mode(&req).await.map_err(|err| {
+                kde_dbus_err("falha ao adicionar modo customizado no nvpanel-kde", err)
+            })?;
             println!(
                 "Modo customizado adicionado em {}: {}x{}@{} mHz ({}).",
                 req.output_name,
@@ -461,7 +475,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             proxy
                 .remove_custom_mode(&output_name, mode_index)
                 .await
-                .context("falha ao remover modo customizado no nvpanel-kde")?;
+                .map_err(|err| {
+                    kde_dbus_err("falha ao remover modo customizado no nvpanel-kde", err)
+                })?;
             println!("Modo customizado #{mode_index} removido da saida {output_name}.");
             Ok(())
         }
@@ -472,7 +488,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             let pending = proxy
                 .apply_mode(&output_name, &mode_id)
                 .await
-                .context("falha ao aplicar modo de display no nvpanel-kde")?;
+                .map_err(|err| {
+                    kde_dbus_err("falha ao aplicar modo de display no nvpanel-kde", err)
+                })?;
             println!(
                 "Modo aplicado em {} ({}).",
                 pending.output_name, pending.summary
@@ -489,18 +507,16 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::Confirm { token } => {
-            proxy
-                .confirm_display_change(&token)
-                .await
-                .context("falha ao confirmar mudanca de display no nvpanel-kde")?;
+            proxy.confirm_display_change(&token).await.map_err(|err| {
+                kde_dbus_err("falha ao confirmar mudanca de display no nvpanel-kde", err)
+            })?;
             println!("Mudanca de display confirmada (token {token}).");
             Ok(())
         }
         DisplayCommand::Revert => {
-            proxy
-                .revert_display_change()
-                .await
-                .context("falha ao reverter mudanca de display no nvpanel-kde")?;
+            proxy.revert_display_change().await.map_err(|err| {
+                kde_dbus_err("falha ao reverter mudanca de display no nvpanel-kde", err)
+            })?;
             println!("Mudanca de display revertida para o modo anterior.");
             Ok(())
         }
@@ -513,13 +529,14 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 ColorProfileTarget::Sdr => "SDR",
                 ColorProfileTarget::Hdr => "HDR",
             };
+            let default_source = default_color_source_label(target);
             proxy
                 .set_icc_profile(&output_name, target, &icc_path)
                 .await
-                .context("falha ao configurar perfil ICC no nvpanel-kde")?;
+                .map_err(|err| kde_dbus_err("falha ao configurar perfil ICC no nvpanel-kde", err))?;
             if icc_path.is_empty() {
                 println!(
-                    "Perfil de cor {target_label} da saida {output_name} restaurado para sRGB."
+                    "Perfil de cor {target_label} da saida {output_name} restaurado para {default_source}."
                 );
             } else {
                 println!("Perfil ICC {target_label} aplicado na saida {output_name}: {icc_path}");
@@ -530,7 +547,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             proxy
                 .set_vibrance(&output_name, value)
                 .await
-                .context("falha ao ajustar Digital Vibrance no nvpanel-kde")?;
+                .map_err(|err| {
+                    kde_dbus_err("falha ao ajustar Digital Vibrance no nvpanel-kde", err)
+                })?;
             println!("Digital Vibrance da saida {output_name} ajustado para {value}.");
             Ok(())
         }
@@ -543,13 +562,16 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 ColorProfileTarget::Sdr => "SDR",
                 ColorProfileTarget::Hdr => "HDR",
             };
+            let default_source = default_color_source_label(target);
             let generated = proxy
                 .apply_color_calibration(&output_name, target, &calibration)
                 .await
-                .context("falha ao aplicar calibracao de cor no nvpanel-kde")?;
+                .map_err(|err| {
+                    kde_dbus_err("falha ao aplicar calibracao de cor no nvpanel-kde", err)
+                })?;
             if generated.is_empty() {
                 println!(
-                    "Calibracao de cor {target_label} da saida {output_name} restaurada para sRGB."
+                    "Calibracao de cor {target_label} da saida {output_name} restaurada para {default_source}."
                 );
             } else {
                 println!(
@@ -559,10 +581,12 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::ReapplyColor => {
-            let count = proxy
-                .reapply_saved_color()
-                .await
-                .context("falha ao reaplicar configuracoes salvas de cor no nvpanel-kde")?;
+            let count = proxy.reapply_saved_color().await.map_err(|err| {
+                kde_dbus_err(
+                    "falha ao reaplicar configuracoes salvas de cor no nvpanel-kde",
+                    err,
+                )
+            })?;
             println!("Digital Vibrance salvo reaplicado em {count} saida(s) conectada(s).");
             Ok(())
         }
@@ -821,5 +845,11 @@ mod tests {
             sorted_ids,
             vec!["1", "2", "9", "10", "20", "custom-a", "custom-b"]
         );
+    }
+
+    #[test]
+    fn default_color_source_label_distinguishes_sdr_srgb_from_hdr_edid() {
+        assert_eq!(default_color_source_label(ColorProfileTarget::Sdr), "sRGB");
+        assert_eq!(default_color_source_label(ColorProfileTarget::Hdr), "EDID");
     }
 }

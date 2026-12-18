@@ -3,13 +3,14 @@
 
 use crate::abi::{
     discover_rm_device_ids, read_active_driver_version, validate_output_name, verify_driver_abi,
-    DIGITAL_VIBRANCE_MAX, DIGITAL_VIBRANCE_MIN, NVKMS_HEADER_VERSION,
+    DIGITAL_VIBRANCE_MAX, DIGITAL_VIBRANCE_MIN, NVIDIA_MODESET_DEVICE_PATH, NVKMS_HEADER_VERSION,
 };
 use crate::error::NvkmsError;
 use crate::ffi;
 use crate::ioctl::{ioctl_typed, zeroed_box, DeviceGuard, NvkmsTransport, RealNvkmsDevice};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::path::Path;
 use std::sync::Mutex;
 use tracing::debug;
 
@@ -92,81 +93,99 @@ impl NvkmsClient {
     }
 
     /// Sonda de forma nao destrutiva (somente leitura) a ABI do driver ativo,
-    /// disponibilidade de `/dev/nvidia-modeset` e `AllocDevice`/`QueryDisp`/`FreeDevice`.
-    pub fn probe() -> NvkmsProbeResult {
+    /// disponibilidade de `/dev/nvidia-modeset` e `AllocDevice`/`QueryDisp`/`FreeDevice`,
+    /// retornando o `NvkmsClient` pronto em passagem unica quando a sonda tem sucesso.
+    pub fn probe_and_open() -> (NvkmsProbeResult, Option<Self>) {
         let expected_version = NVKMS_HEADER_VERSION.to_owned();
 
         let active_version = match read_active_driver_version() {
             Ok(ver) => ver,
             Err(err) => {
-                return NvkmsProbeResult {
-                    expected_version,
-                    active_version: String::new(),
-                    state: NvkmsAbiState::DeviceUnavailable,
-                    status_message: format!("device_unavailable: {err}"),
-                    display_count: 0,
-                };
+                return (
+                    NvkmsProbeResult {
+                        expected_version,
+                        active_version: String::new(),
+                        state: NvkmsAbiState::DeviceUnavailable,
+                        status_message: format!("device_unavailable: {err}"),
+                        display_count: 0,
+                    },
+                    None,
+                );
             }
         };
 
         if let Err(NvkmsError::AbiMismatch { expected, actual }) =
             verify_driver_abi(&active_version)
         {
-            return NvkmsProbeResult {
-                expected_version: expected.clone(),
-                active_version: actual.clone(),
-                state: NvkmsAbiState::AbiMismatch,
-                status_message: format!("abi_mismatch: expected {expected}, found {actual}"),
-                display_count: 0,
-            };
-        }
-
-        let device = match RealNvkmsDevice::open() {
-            Ok(dev) => dev,
-            Err(NvkmsError::AbiMismatch { expected, actual }) => {
-                return NvkmsProbeResult {
+            return (
+                NvkmsProbeResult {
                     expected_version: expected.clone(),
                     active_version: actual.clone(),
                     state: NvkmsAbiState::AbiMismatch,
                     status_message: format!("abi_mismatch: expected {expected}, found {actual}"),
                     display_count: 0,
-                };
-            }
-            Err(err) => {
-                return NvkmsProbeResult {
-                    expected_version,
-                    active_version,
-                    state: NvkmsAbiState::DeviceUnavailable,
-                    status_message: format!("device_unavailable: {err}"),
-                    display_count: 0,
-                };
-            }
-        };
+                },
+                None,
+            );
+        }
+
+        let device =
+            match RealNvkmsDevice::open_path_after_abi_check(Path::new(NVIDIA_MODESET_DEVICE_PATH))
+            {
+                Ok(dev) => dev,
+                Err(err) => {
+                    return (
+                        NvkmsProbeResult {
+                            expected_version,
+                            active_version,
+                            state: NvkmsAbiState::DeviceUnavailable,
+                            status_message: format!("device_unavailable: {err}"),
+                            display_count: 0,
+                        },
+                        None,
+                    );
+                }
+            };
 
         let client = Self::with_transport(Box::new(device), discover_rm_device_ids());
         match client.list_displays() {
-            Ok(displays) => NvkmsProbeResult {
-                expected_version,
-                active_version,
-                state: NvkmsAbiState::Ok,
-                status_message: String::from("ok"),
-                display_count: displays.len(),
-            },
-            Err(NvkmsError::AbiMismatch { expected, actual }) => NvkmsProbeResult {
-                expected_version: expected.clone(),
-                active_version,
-                state: NvkmsAbiState::AbiMismatch,
-                status_message: format!("abi_mismatch: expected {expected}, found {actual}"),
-                display_count: 0,
-            },
-            Err(err) => NvkmsProbeResult {
-                expected_version,
-                active_version,
-                state: NvkmsAbiState::AllocFailed,
-                status_message: format!("alloc_failed: {err}"),
-                display_count: 0,
-            },
+            Ok(displays) => (
+                NvkmsProbeResult {
+                    expected_version,
+                    active_version,
+                    state: NvkmsAbiState::Ok,
+                    status_message: String::from("ok"),
+                    display_count: displays.len(),
+                },
+                Some(client),
+            ),
+            Err(NvkmsError::AbiMismatch { expected, actual }) => (
+                NvkmsProbeResult {
+                    expected_version: expected.clone(),
+                    active_version,
+                    state: NvkmsAbiState::AbiMismatch,
+                    status_message: format!("abi_mismatch: expected {expected}, found {actual}"),
+                    display_count: 0,
+                },
+                None,
+            ),
+            Err(err) => (
+                NvkmsProbeResult {
+                    expected_version,
+                    active_version,
+                    state: NvkmsAbiState::AllocFailed,
+                    status_message: format!("alloc_failed: {err}"),
+                    display_count: 0,
+                },
+                None,
+            ),
         }
+    }
+
+    /// Sonda de forma nao destrutiva (somente leitura) a ABI do driver ativo,
+    /// disponibilidade de `/dev/nvidia-modeset` e `AllocDevice`/`QueryDisp`/`FreeDevice`.
+    pub fn probe() -> NvkmsProbeResult {
+        Self::probe_and_open().0
     }
 
     /// Abre o cliente real sobre `/dev/nvidia-modeset` apos verificacao estrita da ABI
@@ -198,6 +217,7 @@ impl NvkmsClient {
         let transport: &dyn NvkmsTransport = guard.as_ref();
 
         let mut all_displays = Vec::new();
+        let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
         let mut any_device_ok = false;
         let mut last_error: Option<NvkmsError> = None;
 
@@ -205,7 +225,12 @@ impl NvkmsClient {
             match DeviceGuard::alloc(transport, rm_device_id) {
                 Ok(dev) => {
                     any_device_ok = true;
-                    let displays = enumerate_device_displays(transport, &dev, rm_device_id)?;
+                    let displays = enumerate_device_displays(
+                        transport,
+                        &dev,
+                        rm_device_id,
+                        &mut drm_type_counters,
+                    )?;
                     all_displays.extend(displays);
                 }
                 Err(err @ NvkmsError::AbiMismatch { .. }) => return Err(err),
@@ -258,6 +283,7 @@ impl NvkmsClient {
         let guard = self.transport.lock().map_err(|_| NvkmsError::LockPoisoned)?;
         let transport: &dyn NvkmsTransport = guard.as_ref();
 
+        let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
         let mut any_device_ok = false;
         let mut last_error: Option<NvkmsError> = None;
 
@@ -274,7 +300,12 @@ impl NvkmsClient {
                 }
             };
 
-            let displays = enumerate_device_displays(transport, &dev, rm_device_id)?;
+            let displays = enumerate_device_displays(
+                transport,
+                &dev,
+                rm_device_id,
+                &mut drm_type_counters,
+            )?;
             if let Some(target) = displays.into_iter().find(|d| d.output_name == output_name) {
                 let valid = query_dpy_attribute_valid_values(
                     transport,
@@ -284,24 +315,22 @@ impl NvkmsClient {
                     ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE,
                 )?;
 
-                if valid.writable == 0 {
+                if valid.writable == 0 || valid.type_ != ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE {
                     return Err(NvkmsError::AttributeUnsupported {
                         output: output_name.to_owned(),
                         attribute: String::from("DIGITAL_VIBRANCE"),
                     });
                 }
 
-                if valid.type_ == ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE {
-                    // SAFETY: `valid.type_ == NV_KMS_ATTRIBUTE_TYPE_RANGE` ativa a variante `u.range`.
-                    let range = unsafe { valid.u.range };
-                    let val64 = i64::from(value);
-                    if val64 < range.min || val64 > range.max {
-                        return Err(NvkmsError::VibranceOutOfRange {
-                            value,
-                            min: i32::try_from(range.min).unwrap_or(DIGITAL_VIBRANCE_MIN),
-                            max: i32::try_from(range.max).unwrap_or(DIGITAL_VIBRANCE_MAX),
-                        });
-                    }
+                // SAFETY: `valid.type_ == NV_KMS_ATTRIBUTE_TYPE_RANGE` ativa a variante `u.range`.
+                let range = unsafe { valid.u.range };
+                let val64 = i64::from(value);
+                if val64 < range.min || val64 > range.max {
+                    return Err(NvkmsError::VibranceOutOfRange {
+                        value,
+                        min: i32::try_from(range.min).unwrap_or(DIGITAL_VIBRANCE_MIN),
+                        max: i32::try_from(range.max).unwrap_or(DIGITAL_VIBRANCE_MAX),
+                    });
                 }
 
                 let mut set_params = zeroed_box::<ffi::NvKmsSetDpyAttributeParams>();
@@ -353,13 +382,14 @@ fn enumerate_device_displays(
     transport: &dyn NvkmsTransport,
     dev: &DeviceGuard<'_>,
     rm_device_id: u32,
+    drm_type_counters: &mut HashMap<&'static str, u32>,
 ) -> Result<Vec<NvkmsDisplayInfo>, NvkmsError> {
     let mut results: Vec<NvkmsDisplayInfo> = Vec::new();
-    let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
     // Espelha `nv_drm_get_connector` em `nvidia-drm-connector.c`: conectores fisicos
     // compartilhados (ex: DP++ com protocolo DP + TMDS, ou DVI-I com VGA + TMDS)
-    // possuem o mesmo `(physicalIndex, type, mobileInternal, dpAddress)` e geram
-    // um unico nome DRM (`DP-1`, `DVI-I-1`, etc.).
+    // possuem o mesmo `(physicalIndex, type, mobileInternal, dpAddress)` na mesma GPU
+    // e geram um unico nome DRM (`DP-1`, `DVI-I-1`, etc.). Os contadores `drm_type_counters`
+    // sao compartilhados entre GPUs para evitar colisao de `output_name` em multi-GPU.
     let mut physical_dedup: HashMap<(u32, ffi::NvKmsConnectorType, bool, String), String> =
         HashMap::new();
 
@@ -424,8 +454,23 @@ fn enumerate_device_displays(
         // inclui os dynamic MST dpys do conector ordenados por `dpAddress`.
         let mut ordered_dpys: Vec<DpyStaticInfo> = Vec::new();
         for static_dpy_id in iter_dpy_id_list(disp_params.reply.validDpys.opaqueDpyIdList) {
-            let static_info =
-                query_dpy_static_data(transport, dev.device_handle(), disp_handle, static_dpy_id)?;
+            let static_info = match query_dpy_static_data(
+                transport,
+                dev.device_handle(),
+                disp_handle,
+                static_dpy_id,
+            ) {
+                Ok(info) => info,
+                Err(err) => {
+                    debug!(
+                        rm_device_id,
+                        disp_handle,
+                        static_dpy_id,
+                        "QueryDpyStaticData falhou para dpy individual; ignorando: {err}"
+                    );
+                    continue;
+                }
+            };
             let connector_handle = static_info.connector_handle;
             ordered_dpys.push(static_info);
 
@@ -489,11 +534,20 @@ fn enumerate_device_displays(
             dyn_params.request.dpyId = ffi::NVDpyId {
                 opaqueDpyId: dpy.dpy_id,
             };
-            ioctl_typed(
+            if let Err(err) = ioctl_typed(
                 transport,
                 ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA,
                 &mut *dyn_params,
-            )?;
+            ) {
+                debug!(
+                    rm_device_id,
+                    disp_handle,
+                    dpy_id = dpy.dpy_id,
+                    output = %output_name,
+                    "QueryDpyDynamicData falhou para dpy individual; ignorando: {err}"
+                );
+                continue;
+            }
             let connected = dyn_params.reply.connected != 0;
 
             let (vibrance_min, vibrance_max) = match query_dpy_attribute_valid_values(
@@ -514,35 +568,59 @@ fn enumerate_device_displays(
                 _ => (DIGITAL_VIBRANCE_MIN, DIGITAL_VIBRANCE_MAX),
             };
 
-            let vibrance = query_dpy_attribute_value(
+            let vibrance = match query_dpy_attribute_value(
                 transport,
                 dev.device_handle(),
                 disp_handle,
                 dpy.dpy_id,
                 ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE,
-            )
-            .ok()
-            .and_then(|v| i32::try_from(v).ok());
+            ) {
+                Ok(v) => i32::try_from(v).ok(),
+                Err(err) => {
+                    debug!(
+                        output = %output_name,
+                        dpy_id = dpy.dpy_id,
+                        "GetDpyAttribute(DIGITAL_VIBRANCE) indisponivel: {err}"
+                    );
+                    None
+                }
+            };
 
-            let color_range = query_dpy_attribute_value(
+            let color_range = match query_dpy_attribute_value(
                 transport,
                 dev.device_handle(),
                 disp_handle,
                 dpy.dpy_id,
                 ffi::NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE,
-            )
-            .ok()
-            .and_then(parse_color_range);
+            ) {
+                Ok(v) => parse_color_range(v),
+                Err(err) => {
+                    debug!(
+                        output = %output_name,
+                        dpy_id = dpy.dpy_id,
+                        "GetDpyAttribute(CURRENT_COLOR_RANGE) indisponivel: {err}"
+                    );
+                    None
+                }
+            };
 
-            let color_space = query_dpy_attribute_value(
+            let color_space = match query_dpy_attribute_value(
                 transport,
                 dev.device_handle(),
                 disp_handle,
                 dpy.dpy_id,
                 ffi::NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE,
-            )
-            .ok()
-            .and_then(parse_color_space);
+            ) {
+                Ok(v) => parse_color_space(v),
+                Err(err) => {
+                    debug!(
+                        output = %output_name,
+                        dpy_id = dpy.dpy_id,
+                        "GetDpyAttribute(CURRENT_COLOR_SPACE) indisponivel: {err}"
+                    );
+                    None
+                }
+            };
 
             let info = NvkmsDisplayInfo {
                 output_name: output_name.clone(),
@@ -734,6 +812,9 @@ mod tests {
         free_calls: usize,
         vibrance_by_dpy: HashMap<u32, i64>,
         vibrance_range: (i64, i64),
+        vibrance_attr_type: ffi::NvKmsAttributeType,
+        fail_static_dpy: Option<u32>,
+        fail_dynamic_dpy: Option<u32>,
         fail_set_dpy_attribute: bool,
     }
 
@@ -751,6 +832,9 @@ mod tests {
                 free_calls: 0,
                 vibrance_by_dpy,
                 vibrance_range: (-1024, 1023),
+                vibrance_attr_type: ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE,
+                fail_static_dpy: None,
+                fail_dynamic_dpy: None,
                 fail_set_dpy_attribute: false,
             }));
             (
@@ -836,6 +920,13 @@ mod tests {
                 }
                 ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
                     let params = as_mut_struct::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                    if state.fail_static_dpy == Some(params.request.dpyId.opaqueDpyId) {
+                        return Err(NvkmsError::IoctlFailed {
+                            cmd,
+                            errno: libc::EINVAL,
+                            message: String::from("falha simulada em QueryDpyStaticData"),
+                        });
+                    }
                     match params.request.dpyId.opaqueDpyId {
                         0x0000_0100 => {
                             params.reply.connectorHandle = 100;
@@ -853,6 +944,13 @@ mod tests {
                 }
                 ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
                     let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                    if state.fail_dynamic_dpy == Some(params.request.dpyId.opaqueDpyId) {
+                        return Err(NvkmsError::IoctlFailed {
+                            cmd,
+                            errno: libc::EIO,
+                            message: String::from("falha simulada em QueryDpyDynamicData"),
+                        });
+                    }
                     params.reply.connected =
                         u8::from(params.request.dpyId.opaqueDpyId == 0x0000_0100);
                     Ok(())
@@ -869,9 +967,11 @@ mod tests {
                     }
                     params.reply.common.readable = 1;
                     params.reply.common.writable = 1;
-                    params.reply.common.type_ = ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE;
-                    params.reply.common.u.range.min = state.vibrance_range.0;
-                    params.reply.common.u.range.max = state.vibrance_range.1;
+                    params.reply.common.type_ = state.vibrance_attr_type;
+                    if state.vibrance_attr_type == ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE {
+                        params.reply.common.u.range.min = state.vibrance_range.0;
+                        params.reply.common.u.range.max = state.vibrance_range.1;
+                    }
                     Ok(())
                 }
                 ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => {
@@ -1273,6 +1373,149 @@ mod tests {
         // DP-2 mapeia para 0x400
         assert_eq!(displays[1].dpy_id, 0x400);
         assert_eq!(displays[1].vibrance, Some(-100));
+    }
+
+    #[test]
+    fn enumerate_skips_failing_individual_dpy_without_aborting_valid_outputs() {
+        let (mock, state) = MockNvkmsTransport::new();
+        state.lock().unwrap().fail_static_dpy = Some(0x0000_0200);
+        let client = NvkmsClient::with_transport(Box::new(mock), vec![0]);
+
+        let displays = client.list_displays().unwrap();
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0].output_name, "DP-1");
+
+        // Tambem cobre falha parcial em QueryDpyDynamicData
+        let (mock2, state2) = MockNvkmsTransport::new();
+        state2.lock().unwrap().fail_dynamic_dpy = Some(0x0000_0200);
+        let client2 = NvkmsClient::with_transport(Box::new(mock2), vec![0]);
+        let displays2 = client2.list_displays().unwrap();
+        assert_eq!(displays2.len(), 1);
+        assert_eq!(displays2[0].output_name, "DP-1");
+    }
+
+    #[test]
+    fn multi_gpu_enumeration_shares_drm_counters_without_output_name_collision() {
+        struct MultiGpuMock {
+            vibrance_by_gpu: Arc<StdMutex<HashMap<u32, i64>>>,
+        }
+
+        impl NvkmsTransport for MultiGpuMock {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                match cmd {
+                    ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                        let params = as_mut_struct::<ffi::NvKmsAllocDeviceParams>(payload);
+                        let gpu_id = params.request.deviceId.rmDeviceId;
+                        params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                        params.reply.deviceHandle = gpu_id + 1;
+                        params.reply.numDisps = 1;
+                        params.reply.dispHandles[0] = (gpu_id + 1) * 10;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_FREE_DEVICE => Ok(()),
+                    ffi::NVKMS_IOCTL_QUERY_DISP => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDispParams>(payload);
+                        params.reply.validDpys.opaqueDpyIdList = 0x100;
+                        params.reply.numConnectors = 1;
+                        params.reply.connectorHandles[0] = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorStaticDataParams>(payload);
+                        params.reply.dpyId.opaqueDpyId = 0x100;
+                        params.reply.type_ = ffi::NVKMS_CONNECTOR_TYPE_DP;
+                        params.reply.typeIndex = 0;
+                        params.reply.physicalIndex = 0;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorDynamicDataParams>(payload);
+                        params.reply.detectComplete = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                        params.reply.connectorHandle = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                        params.reply.connected = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                        params.reply.common.readable = 1;
+                        params.reply.common.writable = 1;
+                        params.reply.common.type_ = ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE;
+                        params.reply.common.u.range.min = -1024;
+                        params.reply.common.u.range.max = 1023;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => {
+                        let params = as_mut_struct::<ffi::NvKmsGetDpyAttributeParams>(payload);
+                        let gpu_id = params.request.deviceHandle - 1;
+                        if params.request.attribute == ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE {
+                            params.reply.value =
+                                *self.vibrance_by_gpu.lock().unwrap().get(&gpu_id).unwrap_or(&0);
+                            Ok(())
+                        } else {
+                            Err(NvkmsError::IoctlFailed {
+                                cmd,
+                                errno: libc::EPERM,
+                                message: String::from("nao suportado"),
+                            })
+                        }
+                    }
+                    ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE => {
+                        let params = as_mut_struct::<ffi::NvKmsSetDpyAttributeParams>(payload);
+                        let gpu_id = params.request.deviceHandle - 1;
+                        self.vibrance_by_gpu
+                            .lock()
+                            .unwrap()
+                            .insert(gpu_id, params.request.value);
+                        Ok(())
+                    }
+                    other => panic!("cmd inesperado no multi-gpu mock: {other}"),
+                }
+            }
+        }
+
+        let store = Arc::new(StdMutex::new(HashMap::from([(0u32, 10i64), (1u32, 20i64)])));
+        let mock = MultiGpuMock {
+            vibrance_by_gpu: Arc::clone(&store),
+        };
+        let client = NvkmsClient::with_transport(Box::new(mock), vec![0, 1]);
+
+        let displays = client.list_displays().unwrap();
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].output_name, "DP-1");
+        assert_eq!(displays[0].rm_device_id, 0);
+        assert_eq!(displays[1].output_name, "DP-2");
+        assert_eq!(displays[1].rm_device_id, 1);
+
+        // Escrita em DP-2 deve atingir exclusivamente a GPU 1
+        client.set_digital_vibrance("DP-2", 333).unwrap();
+        assert_eq!(store.lock().unwrap().get(&0), Some(&10));
+        assert_eq!(store.lock().unwrap().get(&1), Some(&333));
+    }
+
+    #[test]
+    fn set_digital_vibrance_rejects_non_range_attribute_type_before_write() {
+        let (mock, state) = MockNvkmsTransport::new();
+        state.lock().unwrap().vibrance_attr_type = ffi::NV_KMS_ATTRIBUTE_TYPE_BOOLEAN;
+        let client = NvkmsClient::with_transport(Box::new(mock), vec![0]);
+
+        assert!(matches!(
+            client.set_digital_vibrance("DP-1", 100),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+        let snapshot = state.lock().unwrap();
+        assert!(!snapshot.calls.contains(&ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE));
+        assert_eq!(snapshot.free_calls, 1);
     }
 
     #[test]

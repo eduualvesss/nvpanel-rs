@@ -6,6 +6,7 @@ use crate::kscreen::{KScreenBridge, KScreenError};
 use nvpanel_core::{validate_output_name, validate_vibrance, CoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -38,6 +39,10 @@ pub enum ColorStateError {
     TomlDeserialize(String),
     #[error("falha ao consultar saidas conectadas durante reaplicacao: {0}")]
     KScreen(#[from] KScreenError),
+    #[error("nenhum diretorio privado de usuario disponivel (XDG_CONFIG_HOME, HOME e XDG_RUNTIME_DIR ausentes)")]
+    NoPrivateDir,
+    #[error("falha ao reaplicar Digital Vibrance em todas as {attempted} saida(s) conectada(s): {last_error}")]
+    ReapplyFailed { attempted: u32, last_error: String },
     #[error("mutex do ColorStateStore envenenado")]
     LockPoisoned,
 }
@@ -72,21 +77,11 @@ impl ColorStateStore {
         }
     }
 
-    pub fn default_path() -> PathBuf {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("nvpanel").join("kde-color.toml");
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("nvpanel")
-                    .join("kde-color.toml");
-            }
-        }
-        PathBuf::from("/tmp/nvpanel/kde-color.toml")
+    pub fn default_path() -> Result<PathBuf, ColorStateError> {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let home = std::env::var_os("HOME");
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        resolve_config_path_from_env(xdg.as_deref(), home.as_deref(), runtime.as_deref())
     }
 
     pub fn path(&self) -> &Path {
@@ -230,7 +225,9 @@ pub async fn reapply_saved_vibrance(
         .map(|out| out.name.as_str())
         .collect();
 
+    let mut attempted = 0u32;
     let mut reapplied = 0u32;
+    let mut last_error: Option<String> = None;
     for (output_name, value) in &saved.vibrance {
         if !connected_names.contains(output_name.as_str()) {
             debug!(
@@ -240,6 +237,7 @@ pub async fn reapply_saved_vibrance(
             continue;
         }
 
+        attempted += 1;
         match color.set_vibrance(output_name, *value) {
             Ok(()) => {
                 reapplied += 1;
@@ -250,11 +248,39 @@ pub async fn reapply_saved_vibrance(
                     value,
                     "falha ao reaplicar Digital Vibrance salvo: {err}"
                 );
+                last_error = Some(err.to_string());
             }
         }
     }
 
+    if attempted > 0 && reapplied == 0 {
+        return Err(ColorStateError::ReapplyFailed {
+            attempted,
+            last_error: last_error.unwrap_or_else(|| String::from("erro desconhecido")),
+        });
+    }
+
     Ok(reapplied)
+}
+
+pub fn resolve_config_path_from_env(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Result<PathBuf, ColorStateError> {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("nvpanel").join("kde-color.toml"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home)
+            .join(".config")
+            .join("nvpanel")
+            .join("kde-color.toml"));
+    }
+    if let Some(runtime) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(runtime).join("nvpanel").join("kde-color.toml"));
+    }
+    Err(ColorStateError::NoPrivateDir)
 }
 
 type ReapplyAction =
@@ -534,5 +560,84 @@ mod tests {
         std::thread::sleep(Duration::from_millis(180));
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         reapplier.cancel();
+    }
+
+    #[test]
+    fn resolve_config_path_from_env_uses_private_dirs_and_never_falls_back_to_tmp() {
+        assert_eq!(
+            resolve_config_path_from_env(
+                Some(OsStr::new("/xdg/cfg")),
+                Some(OsStr::new("/home/u")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/xdg/cfg/nvpanel/kde-color.toml")
+        );
+        assert_eq!(
+            resolve_config_path_from_env(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/u")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/home/u/.config/nvpanel/kde-color.toml")
+        );
+        assert_eq!(
+            resolve_config_path_from_env(None, None, Some(OsStr::new("/run/user/1000"))).unwrap(),
+            PathBuf::from("/run/user/1000/nvpanel/kde-color.toml")
+        );
+        assert!(matches!(
+            resolve_config_path_from_env(None, Some(OsStr::new("")), None),
+            Err(ColorStateError::NoPrivateDir)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reapply_saved_vibrance_returns_error_when_all_connected_outputs_fail() {
+        struct FailingVibranceBackend;
+        impl VibranceBackend for FailingVibranceBackend {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn abi_status(&self) -> &str {
+                "ok"
+            }
+            fn driver_version(&self) -> &str {
+                "580.196.11"
+            }
+            fn get_vibrance(&self, _output_name: &str) -> Result<i32, crate::color::ColorError> {
+                Ok(0)
+            }
+            fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, crate::color::ColorError> {
+                Ok(BTreeMap::new())
+            }
+            fn set_vibrance(
+                &self,
+                _output_name: &str,
+                _value: i32,
+            ) -> Result<(), crate::color::ColorError> {
+                Err(crate::color::ColorError::BackendFailed(String::from(
+                    "ioctl falhou",
+                )))
+            }
+        }
+
+        let path = temp_store_path("reapply_all_fail");
+        let store = ColorStateStore::new(path.clone());
+        store.set_output_vibrance("DP-1", 300).unwrap();
+
+        let runner = MockKScreenRunner::new(two_outputs_json_one_connected());
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+        let color = ColorController::new(Arc::new(FailingVibranceBackend));
+
+        let err = reapply_saved_vibrance(&store, &bridge, &color)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ColorStateError::ReapplyFailed { attempted: 1, .. }
+        ));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -220,6 +220,39 @@ GCC version:  gcc version 15.1.1 20250425 (GCC)
         let two_part =
             "NVRM version: NVIDIA UNIX x86_64 Kernel Module  565.77  Thu Nov 14 01:00:00 UTC 2024\n";
         assert_eq!(parse_nvidia_version_file(two_part).unwrap(), "565.77");
+
+        let two_part_580 =
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.142  Release Build\r\nGCC version: gcc 15.2.1\r\n";
+        assert_eq!(parse_nvidia_version_file(two_part_580).unwrap(), "580.142");
+
+        let crlf_with_extra_lines = "\
+# comentario ou linha extra inicial\r\n\
+Driver Info: CachyOS\r\n\
+  NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.196.11  Sat Nov 14 01:55:18 UTC 2026  \r\n\
+GCC version:  gcc version 16.2.1 20261122 (GCC)\r\n\
+Extra line: 999.999.999\r\n";
+        assert_eq!(
+            parse_nvidia_version_file(crlf_with_extra_lines).unwrap(),
+            "580.196.11"
+        );
+    }
+
+    #[test]
+    fn vendorized_version_txt_matches_compiled_nvkms_header_version() {
+        let version_txt_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../headers/nvidia-580.196.11/VERSION.txt");
+        let content = fs::read_to_string(&version_txt_path).unwrap_or_else(|err| {
+            panic!(
+                "falha ao ler {}: {err}",
+                version_txt_path.display()
+            )
+        });
+        let declared = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("NVIDIA_VERSION="))
+            .map(str::trim)
+            .expect("chave NVIDIA_VERSION= deve existir em headers/nvidia-580.196.11/VERSION.txt");
+        assert_eq!(declared, NVKMS_HEADER_VERSION);
     }
 
     #[test]

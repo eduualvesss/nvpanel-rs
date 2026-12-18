@@ -1,1 +1,56 @@
+//! Interface grafica desktop desprivilegiada (`iced 0.13`) do `nvpanel-rs`.
+//! Comunica-se exclusivamente via D-Bus com `org.nvpanel.Daemon` e `org.nvpanel.Kde`.
 
+pub mod app;
+pub mod ipc;
+pub mod theme;
+pub mod views;
+
+use std::fs;
+
+/// Verifica no conteudo de `/proc/self/status` se o UID real ou efetivo e `0` (root).
+pub fn is_effective_root_status(status: &str) -> bool {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        let mut uids = rest.split_whitespace();
+        let real_uid = uids.next();
+        let effective_uid = uids.next();
+        return matches!(real_uid, Some("0")) || matches!(effective_uid, Some("0"));
+    }
+    false
+}
+
+/// Garante que `nvpanel-ui` nunca execute com privilegios de root.
+pub fn ensure_not_root() -> Result<(), String> {
+    let status = fs::read_to_string("/proc/self/status")
+        .map_err(|err| format!("falha ao ler /proc/self/status para verificacao de UID: {err}"))?;
+    if is_effective_root_status(&status) {
+        return Err(String::from(
+            "nvpanel-ui nao pode ser executado como root (UID/EUID 0). Execute como usuario comum.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod root_guard_tests {
+    use super::is_effective_root_status;
+
+    #[test]
+    fn detects_real_and_effective_root_uids() {
+        let full_root = "Name:\tnvpanel-ui\nState:\tR (running)\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        assert!(is_effective_root_status(full_root));
+
+        let setuid_root = "Name:\tnvpanel-ui\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        assert!(is_effective_root_status(setuid_root));
+
+        let real_root_only = "Name:\tnvpanel-ui\nUid:\t0\t1000\t1000\t1000\n";
+        assert!(is_effective_root_status(real_root_only));
+
+        let normal_user =
+            "Name:\tnvpanel-ui\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert!(!is_effective_root_status(normal_user));
+    }
+}

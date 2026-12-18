@@ -27,6 +27,8 @@ pub enum HwError {
     VfWriteNotValidated,
     #[error("locked clocks nao suportado nesta GPU")]
     LockedClocksUnsupported,
+    #[error("fila da thread dedicada de hardware lotada (capacidade {capacity})")]
+    WorkerQueueFull { capacity: usize },
     #[error("canal da thread dedicada de hardware encerrado")]
     WorkerChannelClosed,
 }

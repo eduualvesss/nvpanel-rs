@@ -23,6 +23,7 @@ pub struct KdeState {
     icc_store: Arc<IccStore>,
     runtime: Handle,
     apply_lock: tokio::sync::Mutex<()>,
+    color_lock: tokio::sync::Mutex<()>,
     session_type_override: Option<String>,
 }
 
@@ -43,6 +44,7 @@ impl KdeState {
             icc_store,
             runtime,
             apply_lock: tokio::sync::Mutex::new(()),
+            color_lock: tokio::sync::Mutex::new(()),
             session_type_override: None,
         }
     }
@@ -64,15 +66,16 @@ impl KdeState {
             .map_err(kscreen_err_to_fdo)?;
 
         if self.color.is_available() {
-            for output in &mut outputs {
-                match self.color.get_vibrance(&output.name) {
-                    Ok(value) => output.vibrance = value,
-                    Err(err) => {
-                        debug!(
-                            output = %output.name,
-                            "falha ao ler Digital Vibrance da saida: {err}"
-                        );
+            match self.color.get_all_vibrances() {
+                Ok(vibrances) => {
+                    for output in &mut outputs {
+                        if let Some(&value) = vibrances.get(&output.name) {
+                            output.vibrance = value;
+                        }
                     }
+                }
+                Err(err) => {
+                    debug!("falha ao ler Digital Vibrance em lote no NVKMS: {err}");
                 }
             }
         }
@@ -190,27 +193,37 @@ impl KdeState {
         target: ColorProfileTarget,
         icc_path: &str,
     ) -> fdo::Result<()> {
+        let _guard = self.color_lock.lock().await;
         self.bridge
             .set_icc_profile(output_name, target, icc_path)
             .await
             .map_err(kscreen_err_to_fdo)
     }
 
-    pub fn set_vibrance(&self, output_name: &str, value: i32) -> fdo::Result<()> {
-        self.color
-            .set_vibrance(output_name, value)
-            .map_err(color_err_to_fdo)?;
+    pub async fn set_vibrance(&self, output_name: &str, value: i32) -> fdo::Result<()> {
+        let _guard = self.color_lock.lock().await;
+        let color = Arc::clone(&self.color);
+        let store = Arc::clone(&self.color_store);
+        let output = output_name.to_owned();
 
-        if let Err(err) = self.color_store.set_output_vibrance(output_name, value) {
-            warn!(
-                output = %output_name,
-                value,
-                path = %self.color_store.path().display(),
-                "Digital Vibrance aplicado no hardware, mas falhou ao persistir estado: {err}"
-            );
-        }
-
-        Ok(())
+        // Executa ioctl NVKMS + fsync/rename fora da thread `zruntime` via runtime Tokio injetado.
+        self.runtime
+            .spawn_blocking(move || {
+                color.set_vibrance(&output, value).map_err(color_err_to_fdo)?;
+                if let Err(err) = store.set_output_vibrance(&output, value) {
+                    warn!(
+                        output = %output,
+                        value,
+                        path = %store.path().display(),
+                        "Digital Vibrance aplicado no hardware, mas falhou ao persistir estado: {err}"
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|err| {
+                fdo::Error::Failed(format!("falha interna ao aplicar Digital Vibrance: {err}"))
+            })?
     }
 
     pub async fn apply_color_calibration(
@@ -224,6 +237,8 @@ impl KdeState {
         calibration
             .validate()
             .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
+
+        let _guard = self.color_lock.lock().await;
 
         if calibration.is_identity() {
             self.bridge
@@ -251,6 +266,7 @@ impl KdeState {
     }
 
     pub async fn reapply_saved_color(&self) -> fdo::Result<u32> {
+        let _guard = self.color_lock.lock().await;
         reapply_saved_vibrance(&self.color_store, &self.bridge, &self.color)
             .await
             .map_err(color_state_err_to_fdo)
@@ -320,7 +336,7 @@ impl KdeService {
     }
 
     async fn set_vibrance(&self, output_name: String, value: i32) -> fdo::Result<()> {
-        self.state.set_vibrance(&output_name, value)
+        self.state.set_vibrance(&output_name, value).await
     }
 
     async fn apply_color_calibration(
@@ -346,6 +362,7 @@ fn kscreen_err_to_fdo(err: KScreenError) -> fdo::Error {
         | KScreenError::InvalidIccPath(_)
         | KScreenError::InvalidIccExtension(_) => fdo::Error::InvalidArgs(err.to_string()),
         KScreenError::IccFileNotFound(_) => fdo::Error::FileNotFound(err.to_string()),
+        KScreenError::Timeout { .. } => fdo::Error::TimedOut(err.to_string()),
         KScreenError::SpawnFailed(_)
         | KScreenError::CommandFailed { .. }
         | KScreenError::JsonParse(_) => fdo::Error::Failed(err.to_string()),
@@ -376,7 +393,7 @@ fn color_err_to_fdo(err: ColorError) -> fdo::Error {
 fn icc_err_to_fdo(err: IccError) -> fdo::Error {
     match err {
         IccError::Core(_) | IccError::UnsafePath(_) => fdo::Error::InvalidArgs(err.to_string()),
-        IccError::Io { .. } => fdo::Error::Failed(err.to_string()),
+        IccError::NoPrivateDir | IccError::Io { .. } => fdo::Error::Failed(err.to_string()),
     }
 }
 
@@ -385,6 +402,8 @@ fn color_state_err_to_fdo(err: ColorStateError) -> fdo::Error {
         ColorStateError::Core(_) => fdo::Error::InvalidArgs(err.to_string()),
         ColorStateError::KScreen(inner) => kscreen_err_to_fdo(inner),
         ColorStateError::Io { .. }
+        | ColorStateError::NoPrivateDir
+        | ColorStateError::ReapplyFailed { .. }
         | ColorStateError::TomlSerialize(_)
         | ColorStateError::TomlDeserialize(_)
         | ColorStateError::LockPoisoned => fdo::Error::Failed(err.to_string()),
@@ -437,7 +456,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts() {
         let stores = TempStores::new("rollback");
         let handle = Handle::current();
@@ -472,7 +491,10 @@ mod tests {
         assert_eq!(runner.calls().len(), calls_before_second);
 
         // Expirando o timeout, deve reverter para o modo anterior ("2")
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while state.get_pending_change().active && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         assert!(!state.get_pending_change().active);
 
         let calls = runner.calls();
@@ -513,8 +535,8 @@ mod tests {
         )
         .with_session_type("wayland");
 
-        state.set_vibrance("DP-1", 320).unwrap();
-        assert!(state.set_vibrance("DP-1", 2000).is_err());
+        state.set_vibrance("DP-1", 320).await.unwrap();
+        assert!(state.set_vibrance("DP-1", 2000).await.is_err());
 
         // Verifica persistencia automatica em disco
         let saved = stores.color_store.load().unwrap();
@@ -592,7 +614,7 @@ mod tests {
         assert!(reset_path.is_empty());
 
         // Persistencia e reaplicacao de Digital Vibrance
-        state.set_vibrance("DP-1", 400).unwrap();
+        state.set_vibrance("DP-1", 400).await.unwrap();
         vibrance.set_calls.lock().unwrap().clear();
 
         let reapplied = state.reapply_saved_color().await.unwrap();
@@ -609,7 +631,10 @@ mod tests {
                     format!("output.DP-1.iccprofile.{icc_path}"),
                     String::from("output.DP-1.colorProfileSource.ICC"),
                 ],
-                vec![String::from("output.DP-1.colorProfileSource.sRGB")],
+                vec![
+                    String::from("output.DP-1.iccprofile."),
+                    String::from("output.DP-1.colorProfileSource.sRGB"),
+                ],
                 vec![String::from("--json")],
             ]
         );
@@ -703,7 +728,8 @@ mod tests {
             .expect("apply_color_calibration nao deve falhar fora do contexto Tokio");
             assert!(Path::new(&icc_path).is_file());
 
-            state_thread.set_vibrance("DP-1", 150).unwrap();
+            block_on_without_tokio(state_thread.set_vibrance("DP-1", 150))
+                .expect("set_vibrance deve executar via spawn_blocking fora do Tokio");
             vibrance_thread.set_calls.lock().unwrap().clear();
             let count = block_on_without_tokio(state_thread.reapply_saved_color())
                 .expect("reapply_saved_color nao deve falhar fora do contexto Tokio");

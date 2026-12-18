@@ -17,6 +17,8 @@ pub mod dbus {
 pub enum CoreError {
     #[error("curva de ventoinha vazia")]
     EmptyFanCurve,
+    #[error("curva de ventoinha excede o limite de pontos ({count} > {max})")]
+    TooManyFanCurvePoints { count: usize, max: usize },
     #[error("curva de ventoinha fora de ordem crescente de temperatura")]
     NonMonotonicFanCurve,
     #[error("velocidade de ventoinha fora da faixa 0..=100: {0}")]
@@ -25,6 +27,14 @@ pub enum CoreError {
         "temperatura critica ({critical} C) menor ou igual ao maior ponto da curva ({max_point} C)"
     )]
     InvalidCriticalTemp { critical: u8, max_point: u8 },
+    #[error("nome de perfil invalido '{0}': permitido apenas [a-zA-Z0-9_-] com 1..=64 caracteres")]
+    InvalidProfileName(String),
+    #[error("mapa de offsets V/F excede o limite de pontos ({count} > {max})")]
+    TooManyVfPointOffsets { count: usize, max: usize },
+    #[error("offset de nucleo fora da faixa conservadora {min}..={max} MHz: {value} MHz")]
+    InvalidCoreOffsetMhz { value: i32, min: i32, max: i32 },
+    #[error("offset de VRAM fora da faixa conservadora {min}..={max} MHz: {value} MHz")]
+    InvalidMemOffsetMhz { value: i32, min: i32, max: i32 },
     #[error("falha ao serializar perfil TOML: {0}")]
     TomlSerialize(String),
     #[error("falha ao desserializar perfil TOML: {0}")]
@@ -43,11 +53,81 @@ pub enum CoreError {
     InvalidColorCalibration(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[repr(u8)]
 pub enum CoreMode {
     NvmlOffset = 0,
     NvApiVfCurve = 1,
+}
+
+impl Serialize for CoreMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if serializer.is_human_readable() {
+            let label = match self {
+                Self::NvmlOffset => "NvmlOffset",
+                Self::NvApiVfCurve => "NvApiVfCurve",
+            };
+            serializer.serialize_str(label)
+        } else {
+            serializer.serialize_u8(*self as u8)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CoreMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            struct CoreModeVisitor;
+
+            impl serde::de::Visitor<'_> for CoreModeVisitor {
+                type Value = CoreMode;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("string ('NvmlOffset' | 'NvApiVfCurve') ou inteiro u8 (0 | 1)")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    match v {
+                        "NvmlOffset" => Ok(CoreMode::NvmlOffset),
+                        "NvApiVfCurve" => Ok(CoreMode::NvApiVfCurve),
+                        other => Err(E::custom(format!("CoreMode invalido: {other}"))),
+                    }
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    match v {
+                        0 => Ok(CoreMode::NvmlOffset),
+                        1 => Ok(CoreMode::NvApiVfCurve),
+                        other => Err(E::custom(format!("CoreMode invalido: {other}"))),
+                    }
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    match v {
+                        0 => Ok(CoreMode::NvmlOffset),
+                        1 => Ok(CoreMode::NvApiVfCurve),
+                        other => Err(E::custom(format!("CoreMode invalido: {other}"))),
+                    }
+                }
+            }
+
+            deserializer.deserialize_any(CoreModeVisitor)
+        } else {
+            match u8::deserialize(deserializer)? {
+                0 => Ok(Self::NvmlOffset),
+                1 => Ok(Self::NvApiVfCurve),
+                other => Err(serde::de::Error::custom(format!(
+                    "CoreMode invalido no D-Bus: {other}"
+                ))),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -70,12 +150,87 @@ impl Default for CoreTuning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[repr(u8)]
 pub enum FanMode {
     Auto = 0,
     Manual = 1,
     Curve = 2,
+}
+
+impl Serialize for FanMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if serializer.is_human_readable() {
+            let label = match self {
+                Self::Auto => "Auto",
+                Self::Manual => "Manual",
+                Self::Curve => "Curve",
+            };
+            serializer.serialize_str(label)
+        } else {
+            serializer.serialize_u8(*self as u8)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FanMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            struct FanModeVisitor;
+
+            impl serde::de::Visitor<'_> for FanModeVisitor {
+                type Value = FanMode;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("string ('Auto' | 'Manual' | 'Curve') ou inteiro u8 (0 | 1 | 2)")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    match v {
+                        "Auto" => Ok(FanMode::Auto),
+                        "Manual" => Ok(FanMode::Manual),
+                        "Curve" => Ok(FanMode::Curve),
+                        other => Err(E::custom(format!("FanMode invalido: {other}"))),
+                    }
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    match v {
+                        0 => Ok(FanMode::Auto),
+                        1 => Ok(FanMode::Manual),
+                        2 => Ok(FanMode::Curve),
+                        other => Err(E::custom(format!("FanMode invalido: {other}"))),
+                    }
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    match v {
+                        0 => Ok(FanMode::Auto),
+                        1 => Ok(FanMode::Manual),
+                        2 => Ok(FanMode::Curve),
+                        other => Err(E::custom(format!("FanMode invalido: {other}"))),
+                    }
+                }
+            }
+
+            deserializer.deserialize_any(FanModeVisitor)
+        } else {
+            match u8::deserialize(deserializer)? {
+                0 => Ok(Self::Auto),
+                1 => Ok(Self::Manual),
+                2 => Ok(Self::Curve),
+                other => Err(serde::de::Error::custom(format!(
+                    "FanMode invalido no D-Bus: {other}"
+                ))),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -133,10 +288,36 @@ impl Default for FanCurveConfig {
     }
 }
 
+pub const MAX_PROFILE_NAME_LEN: usize = 64;
+pub const MAX_FAN_CURVE_POINTS: usize = 32;
+pub const MAX_VF_POINT_OFFSETS: usize = 255;
+pub const CORE_OFFSET_MIN_MHZ: i32 = -1000;
+pub const CORE_OFFSET_MAX_MHZ: i32 = 1000;
+pub const MEM_OFFSET_MIN_MHZ: i32 = -2000;
+pub const MEM_OFFSET_MAX_MHZ: i32 = 4000;
+
+pub fn validate_profile_name(name: &str) -> Result<(), CoreError> {
+    if name.is_empty()
+        || name.len() > MAX_PROFILE_NAME_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CoreError::InvalidProfileName(name.to_owned()));
+    }
+    Ok(())
+}
+
 impl FanCurveConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.points.is_empty() {
             return Err(CoreError::EmptyFanCurve);
+        }
+        if self.points.len() > MAX_FAN_CURVE_POINTS {
+            return Err(CoreError::TooManyFanCurvePoints {
+                count: self.points.len(),
+                max: MAX_FAN_CURVE_POINTS,
+            });
         }
 
         let mut prev_temp = 0u8;
@@ -251,16 +432,47 @@ impl GpuProfile {
         }
     }
 
+    /// Valida invariantes estruturais e faixas conservadoras do perfil
+    /// (nome, ventoinha, curva, limites de pontos V/F e offsets de nucleo/VRAM).
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_profile_name(&self.name)?;
+        if self.fan.speed_percent > 100 {
+            return Err(CoreError::InvalidFanSpeed(self.fan.speed_percent));
+        }
+        self.fan_curve.validate()?;
+        if self.core.point_offsets_khz.len() > MAX_VF_POINT_OFFSETS {
+            return Err(CoreError::TooManyVfPointOffsets {
+                count: self.core.point_offsets_khz.len(),
+                max: MAX_VF_POINT_OFFSETS,
+            });
+        }
+        if !(CORE_OFFSET_MIN_MHZ..=CORE_OFFSET_MAX_MHZ).contains(&self.core.offset_mhz) {
+            return Err(CoreError::InvalidCoreOffsetMhz {
+                value: self.core.offset_mhz,
+                min: CORE_OFFSET_MIN_MHZ,
+                max: CORE_OFFSET_MAX_MHZ,
+            });
+        }
+        if !(MEM_OFFSET_MIN_MHZ..=MEM_OFFSET_MAX_MHZ).contains(&self.mem_offset_mhz) {
+            return Err(CoreError::InvalidMemOffsetMhz {
+                value: self.mem_offset_mhz,
+                min: MEM_OFFSET_MIN_MHZ,
+                max: MEM_OFFSET_MAX_MHZ,
+            });
+        }
+        Ok(())
+    }
+
     /// Serializa o perfil em TOML legivel.
     pub fn to_toml_string(&self) -> Result<String, CoreError> {
         toml::to_string_pretty(self).map_err(|err| CoreError::TomlSerialize(err.to_string()))
     }
 
-    /// Desserializa um perfil TOML e valida sua curva de ventoinha antes de retornar.
+    /// Desserializa um perfil TOML e valida o perfil completo antes de retornar.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
         let profile: Self =
             toml::from_str(input).map_err(|err| CoreError::TomlDeserialize(err.to_string()))?;
-        profile.fan_curve.validate()?;
+        profile.validate()?;
         Ok(profile)
     }
 }
@@ -331,11 +543,13 @@ pub const COLOR_GAMMA_MIN_MILLI: u32 = 500;
 pub const COLOR_GAMMA_MAX_MILLI: u32 = 3000;
 
 pub fn validate_output_name(output_name: &str) -> Result<(), CoreError> {
-    if output_name.is_empty()
-        || output_name.len() > 32
-        || !output_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    let bytes = output_name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 32
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err(CoreError::InvalidOutputName(output_name.to_owned()));
     }
@@ -562,7 +776,7 @@ pub fn enforce_monotonic_vf(points: &mut [VfPoint]) {
     let mut floor_freq = 0u32;
     for p in points.iter_mut() {
         if p.effective_freq_khz < floor_freq {
-            let diff = (floor_freq - p.effective_freq_khz) as i32;
+            let diff = i32::try_from(floor_freq - p.effective_freq_khz).unwrap_or(i32::MAX);
             p.effective_freq_khz = floor_freq;
             p.offset_khz = p.offset_khz.saturating_add(diff);
         } else {
@@ -945,6 +1159,48 @@ mod tests {
     }
 
     #[test]
+    fn gpu_profile_dbus_wire_roundtrip_matches_u8_enum_signatures() {
+        assert_eq!(CoreMode::SIGNATURE.to_string(), "y");
+        assert_eq!(FanMode::SIGNATURE.to_string(), "y");
+
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+        let mut offsets = BTreeMap::new();
+        offsets.insert(10, 45_000);
+        offsets.insert(30, -15_000);
+
+        for (core_mode, fan_mode) in [
+            (CoreMode::NvmlOffset, FanMode::Auto),
+            (CoreMode::NvmlOffset, FanMode::Manual),
+            (CoreMode::NvApiVfCurve, FanMode::Curve),
+        ] {
+            let profile = GpuProfile {
+                name: String::from("wire-check"),
+                power_limit_mw: 132_000,
+                mem_offset_mhz: 150,
+                core: CoreTuning {
+                    mode: core_mode,
+                    offset_mhz: 60,
+                    locked_max_clock_mhz: 0,
+                    point_offsets_khz: offsets.clone(),
+                },
+                fan: FanTarget {
+                    mode: fan_mode,
+                    speed_percent: 55,
+                },
+                fan_curve: FanCurveConfig::default(),
+            };
+
+            let encoded = zbus::wire::to_bytes(ctxt, &profile).unwrap();
+            let (decoded, _): (GpuProfile, _) = encoded.deserialize().unwrap();
+            assert_eq!(decoded, profile);
+
+            // TOML continua legivel por humanos com nomes de variantes e suporta roundtrip.
+            let toml_text = profile.to_toml_string().unwrap();
+            assert_eq!(GpuProfile::from_toml_str(&toml_text).unwrap(), profile);
+        }
+    }
+
+    #[test]
     fn enforce_monotonic_vf_handles_empty_slice() {
         let mut points: Vec<VfPoint> = Vec::new();
         enforce_monotonic_vf(&mut points);
@@ -1109,6 +1365,9 @@ mod tests {
 
         for bad_name in [
             "",
+            "-DP1",
+            "--help",
+            "_DP1",
             "DP 1",
             "DP.1",
             "../DP-1",
@@ -1265,5 +1524,115 @@ mod tests {
                 "esperado erro InvalidColorCalibration para {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_output_name_rejects_leading_hyphen_and_underscore() {
+        assert!(validate_output_name("DP-1").is_ok());
+        assert!(validate_output_name("HDMI-A-1").is_ok());
+        assert!(validate_output_name("0_out").is_ok());
+        for bad in ["-", "--help", "-DP1", "_DP1", "_"] {
+            assert!(
+                matches!(validate_output_name(bad), Err(CoreError::InvalidOutputName(_))),
+                "esperado erro para {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_profile_validate_rejects_all_invalid_bounds_and_from_toml_enforces_it() {
+        // Nome invalido
+        let mut p = GpuProfile::stock_default();
+        p.name = String::from("../evil");
+        assert!(matches!(p.validate(), Err(CoreError::InvalidProfileName(_))));
+        let toml_bad_name = p.to_toml_string().unwrap();
+        assert!(matches!(
+            GpuProfile::from_toml_str(&toml_bad_name),
+            Err(CoreError::InvalidProfileName(_))
+        ));
+
+        // Fan speed > 100
+        let mut p = GpuProfile::stock_default();
+        p.fan.speed_percent = 101;
+        assert!(matches!(p.validate(), Err(CoreError::InvalidFanSpeed(101))));
+        let toml_bad_fan = p.to_toml_string().unwrap();
+        assert!(matches!(
+            GpuProfile::from_toml_str(&toml_bad_fan),
+            Err(CoreError::InvalidFanSpeed(101))
+        ));
+
+        // Curva com mais de 32 pontos
+        let mut p = GpuProfile::stock_default();
+        p.fan_curve.points = (0..33u8)
+            .map(|i| FanCurvePoint {
+                temp_c: 20 + i,
+                speed_percent: 50,
+            })
+            .collect();
+        p.fan_curve.critical_temp_c = 90;
+        assert!(matches!(
+            p.validate(),
+            Err(CoreError::TooManyFanCurvePoints { count: 33, max: 32 })
+        ));
+
+        // Mapa V/F com mais de 255 entradas (256 chaves u8: 0..=255)
+        let mut p = GpuProfile::stock_default();
+        for idx in 0..=255u8 {
+            p.core.point_offsets_khz.insert(idx, 15_000);
+        }
+        assert!(matches!(
+            p.validate(),
+            Err(CoreError::TooManyVfPointOffsets { count: 256, max: 255 })
+        ));
+
+        // Core offset fora de -1000..=1000 MHz
+        for bad_core in [-1001, 1001] {
+            let mut p = GpuProfile::stock_default();
+            p.core.offset_mhz = bad_core;
+            assert!(matches!(
+                p.validate(),
+                Err(CoreError::InvalidCoreOffsetMhz { value, .. }) if value == bad_core
+            ));
+        }
+
+        // Mem offset fora de -2000..=4000 MHz
+        for bad_mem in [-2001, 4001] {
+            let mut p = GpuProfile::stock_default();
+            p.mem_offset_mhz = bad_mem;
+            assert!(matches!(
+                p.validate(),
+                Err(CoreError::InvalidMemOffsetMhz { value, .. }) if value == bad_mem
+            ));
+        }
+
+        // Extremos validos passam
+        let mut ok_profile = GpuProfile::stock_default();
+        ok_profile.core.offset_mhz = CORE_OFFSET_MAX_MHZ;
+        ok_profile.mem_offset_mhz = MEM_OFFSET_MAX_MHZ;
+        ok_profile.fan.speed_percent = 100;
+        assert!(ok_profile.validate().is_ok());
+    }
+
+    #[test]
+    fn enforce_monotonic_vf_saturates_huge_diff_without_wrap() {
+        let mut points = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 800_000,
+                base_freq_khz: u32::MAX,
+                effective_freq_khz: u32::MAX,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 825_000,
+                base_freq_khz: 0,
+                effective_freq_khz: 0,
+                offset_khz: 0,
+            },
+        ];
+        enforce_monotonic_vf(&mut points);
+        assert_eq!(points[1].effective_freq_khz, u32::MAX);
+        assert_eq!(points[1].offset_khz, i32::MAX);
     }
 }

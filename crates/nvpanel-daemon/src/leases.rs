@@ -5,6 +5,9 @@
 use nvpanel_core::{GpuProfile, LeaseInfo};
 use thiserror::Error;
 
+pub const DEFAULT_MAX_LEASES_PER_OWNER: usize = 16;
+pub const DEFAULT_MAX_TOTAL_LEASES: usize = 64;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LeaseError {
     #[error("lease '{0}' nao encontrado")]
@@ -15,6 +18,10 @@ pub enum LeaseError {
         owner: String,
         caller: String,
     },
+    #[error("limite de leases por cliente ({limit}) excedido para '{owner}'")]
+    OwnerLimitExceeded { owner: String, limit: usize },
+    #[error("limite global de leases ({limit}) excedido")]
+    TotalLimitExceeded { limit: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -23,20 +30,52 @@ struct LeaseRecord {
     profile: GpuProfile,
 }
 
+/// Registro removido temporariamente da pilha de leases para suportar rollback
+/// transacional caso a reaplicacao no hardware falhe durante `release_lease_as`.
+#[derive(Debug, Clone)]
+pub struct RemovedLease {
+    index: usize,
+    record: LeaseRecord,
+}
+
 #[derive(Debug, Clone)]
 pub struct LeaseManager {
     base_profile: GpuProfile,
     leases: Vec<LeaseRecord>,
     next_seq: u64,
+    max_leases_per_owner: usize,
+    max_total_leases: usize,
 }
 
 impl LeaseManager {
     pub fn new(base_profile: GpuProfile) -> Self {
+        Self::with_limits(
+            base_profile,
+            DEFAULT_MAX_LEASES_PER_OWNER,
+            DEFAULT_MAX_TOTAL_LEASES,
+        )
+    }
+
+    pub fn with_limits(
+        base_profile: GpuProfile,
+        max_leases_per_owner: usize,
+        max_total_leases: usize,
+    ) -> Self {
         Self {
             base_profile,
             leases: Vec::new(),
             next_seq: 1,
+            max_leases_per_owner: max_leases_per_owner.max(1),
+            max_total_leases: max_total_leases.max(1),
         }
+    }
+
+    pub fn max_leases_per_owner(&self) -> usize {
+        self.max_leases_per_owner
+    }
+
+    pub fn max_total_leases(&self) -> usize {
+        self.max_total_leases
     }
 
     /// Atualiza o perfil base do usuario/boot. Retorna `true` se nao houver leases
@@ -56,21 +95,41 @@ impl LeaseManager {
         &self.base_profile
     }
 
-    /// Empilha um novo lease e retorna o `LeaseInfo` criado junto com o perfil
-    /// efetivo ativo (topo da pilha).
+    /// Empilha um novo lease respeitando os limites defensivos por dono e global,
+    /// retornando o `LeaseInfo` criado junto com o perfil efetivo ativo (topo da pilha).
     pub fn acquire(
         &mut self,
         owner_bus_name: impl Into<String>,
         profile: GpuProfile,
         pid: u32,
         now_unix_secs: u64,
-    ) -> (LeaseInfo, &GpuProfile) {
+    ) -> Result<(LeaseInfo, &GpuProfile), LeaseError> {
+        let owner = owner_bus_name.into();
+
+        if self.leases.len() >= self.max_total_leases {
+            return Err(LeaseError::TotalLimitExceeded {
+                limit: self.max_total_leases,
+            });
+        }
+
+        let owner_count = self
+            .leases
+            .iter()
+            .filter(|rec| rec.info.owner_bus_name == owner)
+            .count();
+        if owner_count >= self.max_leases_per_owner {
+            return Err(LeaseError::OwnerLimitExceeded {
+                owner,
+                limit: self.max_leases_per_owner,
+            });
+        }
+
         let lease_id = format!("lease-{}-{pid}", self.next_seq);
         self.next_seq += 1;
 
         let info = LeaseInfo {
             lease_id,
-            owner_bus_name: owner_bus_name.into(),
+            owner_bus_name: owner,
             profile_name: profile.name.clone(),
             pid,
             acquired_unix_secs: now_unix_secs,
@@ -81,7 +140,7 @@ impl LeaseManager {
             profile,
         });
 
-        (info, self.effective_profile())
+        Ok((info, self.effective_profile()))
     }
 
     /// Remove um lease pelo ID verificando se pertence ao `caller_bus_name`.
@@ -114,6 +173,45 @@ impl LeaseManager {
         } else {
             Ok(None)
         }
+    }
+
+    /// Remove temporariamente um lease pelo ID verificando o dono e devolve o
+    /// `RemovedLease` junto com o novo perfil efetivo (se o topo mudou), permitindo
+    /// restauracao exata com `restore_removed` caso a aplicacao no hardware falhe.
+    pub fn take_by_id(
+        &mut self,
+        lease_id: &str,
+        caller_bus_name: &str,
+    ) -> Result<(RemovedLease, Option<GpuProfile>), LeaseError> {
+        let idx = self
+            .leases
+            .iter()
+            .position(|rec| rec.info.lease_id == lease_id)
+            .ok_or_else(|| LeaseError::NotFound(lease_id.to_owned()))?;
+
+        if self.leases[idx].info.owner_bus_name != caller_bus_name {
+            return Err(LeaseError::Unauthorized {
+                lease_id: lease_id.to_owned(),
+                owner: self.leases[idx].info.owner_bus_name.clone(),
+                caller: caller_bus_name.to_owned(),
+            });
+        }
+
+        let was_top = idx + 1 == self.leases.len();
+        let record = self.leases.remove(idx);
+        let next_profile = if was_top {
+            Some(self.effective_profile().clone())
+        } else {
+            None
+        };
+
+        Ok((RemovedLease { index: idx, record }, next_profile))
+    }
+
+    /// Reinsere um lease previamente retirado via `take_by_id` na sua posicao original.
+    pub fn restore_removed(&mut self, removed: RemovedLease) {
+        let pos = removed.index.min(self.leases.len());
+        self.leases.insert(pos, removed.record);
     }
 
     /// Remove um lease arbitrario pelo ID (para revogacao administrativa autorizada
@@ -203,13 +301,13 @@ mod tests {
         assert!(mgr.is_empty());
 
         // Adquire A -> B -> C
-        let (lease_a, active) = mgr.acquire(":1.10", prof_a.clone(), 1001, 100);
+        let (lease_a, active) = mgr.acquire(":1.10", prof_a.clone(), 1001, 100).unwrap();
         assert_eq!(active, &prof_a);
 
-        let (lease_b, active) = mgr.acquire(":1.20", prof_b.clone(), 1002, 101);
+        let (lease_b, active) = mgr.acquire(":1.20", prof_b.clone(), 1002, 101).unwrap();
         assert_eq!(active, &prof_b);
 
-        let (lease_c, active) = mgr.acquire(":1.30", prof_c.clone(), 1003, 102);
+        let (lease_c, active) = mgr.acquire(":1.30", prof_c.clone(), 1003, 102).unwrap();
         assert_eq!(active, &prof_c);
         assert_eq!(mgr.len(), 3);
 
@@ -259,11 +357,56 @@ mod tests {
         let prof_b = named_profile("game-b", 140_000);
 
         let mut mgr = LeaseManager::new(base);
-        let _ = mgr.acquire(":1.10", prof_a, 2001, 200);
-        let _ = mgr.acquire(":1.20", prof_b.clone(), 2002, 201);
+        let _ = mgr.acquire(":1.10", prof_a, 2001, 200).unwrap();
+        let _ = mgr.acquire(":1.20", prof_b.clone(), 2002, 201).unwrap();
 
         assert_eq!(mgr.release_all_for_owner(":1.10"), None);
         assert_eq!(mgr.effective_profile(), &prof_b);
         assert_eq!(mgr.len(), 1);
+    }
+
+    #[test]
+    fn enforces_per_owner_and_total_lease_limits_against_dos() {
+        let base = named_profile("base", 120_000);
+        let prof = named_profile("game", 130_000);
+        let mut mgr = LeaseManager::new(base);
+
+        assert_eq!(mgr.max_leases_per_owner(), DEFAULT_MAX_LEASES_PER_OWNER);
+        assert_eq!(mgr.max_total_leases(), DEFAULT_MAX_TOTAL_LEASES);
+
+        // Um mesmo cliente consegue adquirir exatamente DEFAULT_MAX_LEASES_PER_OWNER leases
+        for i in 0..DEFAULT_MAX_LEASES_PER_OWNER {
+            mgr.acquire(":1.owner0", prof.clone(), 1000 + i as u32, i as u64)
+                .unwrap();
+        }
+        assert_eq!(
+            mgr.acquire(":1.owner0", prof.clone(), 9999, 999),
+            Err(LeaseError::OwnerLimitExceeded {
+                owner: String::from(":1.owner0"),
+                limit: DEFAULT_MAX_LEASES_PER_OWNER,
+            })
+        );
+
+        // Preenche ate o limite global usando outros clientes
+        let remaining = DEFAULT_MAX_TOTAL_LEASES - DEFAULT_MAX_LEASES_PER_OWNER;
+        for i in 0..remaining {
+            let owner = format!(":1.owner{}", 1 + (i / DEFAULT_MAX_LEASES_PER_OWNER));
+            mgr.acquire(owner, prof.clone(), 2000 + i as u32, i as u64)
+                .unwrap();
+        }
+        assert_eq!(mgr.len(), DEFAULT_MAX_TOTAL_LEASES);
+
+        // Novo cliente nao pode ultrapassar o limite global
+        assert_eq!(
+            mgr.acquire(":1.overflow", prof.clone(), 8888, 888),
+            Err(LeaseError::TotalLimitExceeded {
+                limit: DEFAULT_MAX_TOTAL_LEASES,
+            })
+        );
+
+        // Desconexao de um cliente libera espaco imediatamente
+        let _ = mgr.release_all_for_owner(":1.owner0");
+        assert_eq!(mgr.len(), DEFAULT_MAX_TOTAL_LEASES - DEFAULT_MAX_LEASES_PER_OWNER);
+        assert!(mgr.acquire(":1.overflow", prof, 8889, 889).is_ok());
     }
 }

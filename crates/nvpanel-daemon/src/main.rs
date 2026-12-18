@@ -3,15 +3,18 @@
 use anyhow::{bail, Context, Result};
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH};
 use nvpanel_core::GpuProfile;
-use nvpanel_daemon::dbus_service::{spawn_name_owner_watcher, DaemonService, DaemonState};
+use nvpanel_daemon::dbus_service::{
+    spawn_login1_resume_watcher, spawn_name_owner_watcher_with_shutdown, DaemonService, DaemonState,
+};
 use nvpanel_daemon::hw::backend::GpuBackend;
 use nvpanel_daemon::hw::nvml::RealGpuBackend;
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::polkit::RealPolkitAuthorizer;
 use nvpanel_daemon::profiles::ProfileStore;
-use nvpanel_daemon::watchdog::{self, BootDecision, WatchdogConfig};
+use nvpanel_daemon::watchdog::{self, WatchdogConfig};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use zbus::Connection;
@@ -54,15 +57,24 @@ fn run_reset_mode() {
         }
     }
 
-    if let Err(err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
-        error!(
-            "falha ao remover lock {} em --reset: {err}",
-            watchdog_cfg.lock_path.display()
-        );
+    let service_result = std::env::var("SERVICE_RESULT").ok();
+    if watchdog::should_clear_lock_on_reset(service_result.as_deref()) {
+        if let Err(err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
+            error!(
+                "falha ao remover lock {} em --reset: {err}",
+                watchdog_cfg.lock_path.display()
+            );
+        } else {
+            info!(
+                "lock {} verificado/removido em --reset",
+                watchdog_cfg.lock_path.display()
+            );
+        }
     } else {
-        info!(
-            "lock {} verificado/removido em --reset",
-            watchdog_cfg.lock_path.display()
+        warn!(
+            service_result = ?service_result,
+            lock = %watchdog_cfg.lock_path.display(),
+            "preservando applying.lock apos encerramento anormal para ativar modo seguro no proximo start"
         );
     }
 }
@@ -72,14 +84,9 @@ async fn run_daemon() -> Result<()> {
     let watchdog_cfg = WatchdogConfig::default();
     let profiles = ProfileStore::default();
 
-    let boot_decision = watchdog::evaluate_boot_safety(&watchdog_cfg);
-    let (safe_mode_active, safe_mode_reason) = match &boot_decision {
-        BootDecision::Normal => (false, String::new()),
-        BootDecision::SafeMode { reason } => {
-            warn!("modo seguro ativado no boot: {reason}");
-            (true, reason.clone())
-        }
-    };
+    let boot_plan = watchdog::resolve_boot_startup(&watchdog_cfg, &profiles);
+    let safe_mode_active = boot_plan.safe_mode_active;
+    let safe_mode_reason = boot_plan.safe_mode_reason;
 
     let backend = RealGpuBackend::new(0).context("falha ao inicializar RealGpuBackend na GPU 0")?;
     let worker = HardwareWorkerHandle::spawn(backend);
@@ -93,52 +100,33 @@ async fn run_daemon() -> Result<()> {
     };
 
     let mut initial_base_profile = GpuProfile::stock_default();
+    let mut boot_lock_active = false;
 
-    if matches!(boot_decision, BootDecision::Normal) {
-        match profiles.load_boot_profile() {
-            Ok(Some(boot_profile)) => {
-                info!("aplicando perfil de boot '{}'", boot_profile.name);
-                match watchdog::acquire_apply_lock(&watchdog_cfg.lock_path) {
-                    Ok(()) => {
-                        match worker.apply_profile(boot_profile.clone()).await {
-                            Ok(()) => {
-                                initial_base_profile = boot_profile;
-                                drop(watchdog::schedule_lock_release_on(
-                                    &runtime,
-                                    watchdog_cfg.lock_path.clone(),
-                                    watchdog_cfg.stabilization_window,
-                                ));
-                                info!("perfil de boot aplicado; lock sera liberado apos estabilizacao");
-                            }
-                            Err(err) => {
-                                error!(
-                                    "falha ao aplicar perfil de boot '{}': {err}; mantendo stock",
-                                    boot_profile.name
-                                );
-                                if let Err(lock_err) =
-                                    watchdog::release_apply_lock(&watchdog_cfg.lock_path)
-                                {
-                                    warn!("falha ao liberar applying.lock apos erro no boot: {lock_err}");
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error!(
-                            "falha ao criar applying.lock antes do perfil de boot: {err}; mantendo stock"
-                        );
+    if let Some(boot_profile) = boot_plan.boot_profile_to_apply {
+        info!("aplicando perfil de boot '{}'", boot_profile.name);
+        match watchdog::acquire_apply_lock(&watchdog_cfg.lock_path) {
+            Ok(()) => match worker.apply_profile(boot_profile.clone()).await {
+                Ok(()) => {
+                    initial_base_profile = boot_profile;
+                    boot_lock_active = true;
+                    info!("perfil de boot aplicado; lock sera liberado apos estabilizacao");
+                }
+                Err(err) => {
+                    error!(
+                        "falha ao aplicar perfil de boot '{}': {err}; mantendo stock",
+                        boot_profile.name
+                    );
+                    if let Err(lock_err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
+                        warn!("falha ao liberar applying.lock apos erro no boot: {lock_err}");
                     }
                 }
-            }
-            Ok(None) => {
-                info!("nenhum perfil de boot configurado; iniciando em stock");
-            }
+            },
             Err(err) => {
-                error!("falha ao carregar boot.toml: {err}; mantendo stock");
+                error!(
+                    "falha ao criar applying.lock antes do perfil de boot: {err}; mantendo stock"
+                );
             }
         }
-    } else {
-        info!("boot.toml ignorado devido ao modo seguro ativo; mantendo stock");
     }
 
     let connection = Connection::system()
@@ -158,6 +146,10 @@ async fn run_daemon() -> Result<()> {
         vf_clock_divisor,
     ));
 
+    if boot_lock_active {
+        state.schedule_boot_lock_release();
+    }
+
     let service = DaemonService::new(Arc::clone(&state));
     connection
         .object_server()
@@ -165,7 +157,13 @@ async fn run_daemon() -> Result<()> {
         .await
         .with_context(|| format!("falha ao registrar objeto D-Bus em {DAEMON_OBJECT_PATH}"))?;
 
-    let watcher_handle = spawn_name_owner_watcher(connection.clone(), Arc::clone(&state));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let watcher_handle = spawn_name_owner_watcher_with_shutdown(
+        connection.clone(),
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    );
+    let resume_watcher_handle = spawn_login1_resume_watcher(Arc::clone(&state), shutdown_rx);
 
     connection
         .request_name(DAEMON_BUS_NAME)
@@ -179,7 +177,9 @@ async fn run_daemon() -> Result<()> {
     wait_for_shutdown_signal().await?;
     info!("sinal de encerramento recebido; finalizando nvpanel-daemon");
 
+    let _ = shutdown_tx.send(true);
     watcher_handle.abort();
+    resume_watcher_handle.abort();
     if let Err(err) = worker.shutdown().await {
         error!("erro ao encerrar thread dedicada de hardware: {err}");
     }

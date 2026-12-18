@@ -4,3 +4,4 @@ pub mod leases;
 pub mod polkit;
 pub mod profiles;
 pub mod watchdog;
+pub mod watchers;

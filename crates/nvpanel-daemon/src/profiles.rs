@@ -2,20 +2,24 @@
 //! escrita atomica via arquivo temporario + rename no mesmo diretorio.
 
 use nvpanel_core::{CoreError, GpuProfile};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const DEFAULT_PROFILES_DIR: &str = "/etc/nvpanel/profiles";
 pub const DEFAULT_BOOT_PROFILE_PATH: &str = "/etc/nvpanel/boot.toml";
-const MAX_PROFILE_NAME_LEN: usize = 64;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum ProfileStoreError {
     #[error("nome de perfil invalido '{0}': permitido apenas [a-zA-Z0-9_-] com 1..=64 caracteres")]
     InvalidName(String),
+    #[error("nome interno do perfil '{actual}' diverge do arquivo esperado '{expected}'")]
+    NameMismatch { expected: String, actual: String },
     #[error("perfil '{0}' nao encontrado")]
     NotFound(String),
     #[error("erro de validacao/TOML do perfil: {0}")]
@@ -30,15 +34,8 @@ pub enum ProfileStoreError {
 
 /// Valida o nome de um perfil contra path traversal e caracteres invalidos.
 pub fn validate_profile_name(name: &str) -> Result<(), ProfileStoreError> {
-    if name.is_empty()
-        || name.len() > MAX_PROFILE_NAME_LEN
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(ProfileStoreError::InvalidName(name.to_owned()));
-    }
-    Ok(())
+    nvpanel_core::validate_profile_name(name)
+        .map_err(|_| ProfileStoreError::InvalidName(name.to_owned()))
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +100,8 @@ impl ProfileStore {
         Ok(names)
     }
 
-    /// Carrega e valida um perfil pelo nome.
+    /// Carrega e valida um perfil pelo nome, garantindo que o campo `name` interno
+    /// corresponda exatamente ao nome do arquivo solicitado.
     pub fn load(&self, name: &str) -> Result<GpuProfile, ProfileStoreError> {
         let path = self.profile_path(name)?;
         let content = match fs::read_to_string(&path) {
@@ -113,13 +111,20 @@ impl ProfileStore {
             }
             Err(source) => return Err(ProfileStoreError::Io { path, source }),
         };
-        Ok(GpuProfile::from_toml_str(&content)?)
+        let profile = GpuProfile::from_toml_str(&content)?;
+        if profile.name != name {
+            return Err(ProfileStoreError::NameMismatch {
+                expected: name.to_owned(),
+                actual: profile.name,
+            });
+        }
+        Ok(profile)
     }
 
     /// Valida e salva um perfil atomicamente em `<profiles_dir>/<name>.toml`.
     pub fn save(&self, profile: &GpuProfile) -> Result<(), ProfileStoreError> {
         let path = self.profile_path(&profile.name)?;
-        profile.fan_curve.validate()?;
+        profile.validate()?;
         let toml_body = profile.to_toml_string()?;
         atomic_write_string(&path, &toml_body)
     }
@@ -154,7 +159,7 @@ impl ProfileStore {
     /// Salva atomicamente o perfil exclusivo de boot.
     pub fn save_boot_profile(&self, profile: &GpuProfile) -> Result<(), ProfileStoreError> {
         validate_profile_name(&profile.name)?;
-        profile.fan_curve.validate()?;
+        profile.validate()?;
         let toml_body = profile.to_toml_string()?;
         atomic_write_string(&self.boot_profile_path, &toml_body)
     }
@@ -175,18 +180,23 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<(), ProfileStoreErr
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{pid}.{nanos}",
+        ".{}.tmp.{pid}.{seq}.{nanos}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("profile.toml")
     );
     let tmp_path = path.with_file_name(tmp_name);
 
-    let mut file = File::create(&tmp_path).map_err(|source| ProfileStoreError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|source| ProfileStoreError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
     file.write_all(content.as_bytes())
         .map_err(|source| ProfileStoreError::Io {
             path: tmp_path.clone(),
@@ -311,6 +321,36 @@ mod tests {
         assert!(matches!(
             store.delete("gaming_01"),
             Err(ProfileStoreError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_rejects_internal_name_mismatch_and_save_enforces_full_profile_validation() {
+        let (store, root) = temp_store("mismatch");
+
+        let mut mismatch = GpuProfile::stock_default();
+        mismatch.name = String::from("other-name");
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        fs::write(
+            root.join("profiles").join("expected-name.toml"),
+            mismatch.to_toml_string().unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.load("expected-name"),
+            Err(ProfileStoreError::NameMismatch { expected, actual })
+                if expected == "expected-name" && actual == "other-name"
+        ));
+
+        let mut bad_fan = GpuProfile::stock_default();
+        bad_fan.name = String::from("bad-fan");
+        bad_fan.fan.speed_percent = 105;
+        assert!(matches!(
+            store.save(&bad_fan),
+            Err(ProfileStoreError::Core(CoreError::InvalidFanSpeed(105)))
         ));
 
         let _ = fs::remove_dir_all(&root);

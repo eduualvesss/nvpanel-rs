@@ -3,6 +3,7 @@
 
 use nvpanel_core::{validate_output_name, validate_vibrance, CoreError};
 use nvpanel_nvkms::{NvkmsClient, NvkmsError, NvkmsProbeResult};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::warn;
@@ -26,6 +27,7 @@ pub trait VibranceBackend: Send + Sync {
     fn abi_status(&self) -> &str;
     fn driver_version(&self) -> &str;
     fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError>;
+    fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError>;
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError>;
 }
 
@@ -39,35 +41,13 @@ pub struct RealNvkmsBackend {
 }
 
 impl RealNvkmsBackend {
-    /// Sonda a ABI do driver e a abertura/enumeracao somente leitura de
-    /// `/dev/nvidia-modeset` sem nunca entrar em panico.
+    /// Sonda a ABI do driver e abre `/dev/nvidia-modeset` em passagem unica sem panico.
     pub fn probe_or_fallback() -> Self {
-        let probe = NvkmsClient::probe();
-        if !probe.is_ok() {
-            return Self::from_probe_failure(probe);
-        }
-
-        match NvkmsClient::open() {
-            Ok(client) => Self {
-                client: Some(client),
-                abi_status: probe.status_message,
-                driver_version: probe.active_version,
-            },
-            Err(NvkmsError::AbiMismatch { expected, actual }) => Self {
-                client: None,
-                abi_status: format!("abi_mismatch: expected {expected}, found {actual}"),
-                driver_version: actual,
-            },
-            Err(NvkmsError::DeviceOpenFailed { path, source }) => Self {
-                client: None,
-                abi_status: format!("device_unavailable: {}: {source}", path.display()),
-                driver_version: probe.active_version,
-            },
-            Err(err) => Self {
-                client: None,
-                abi_status: format!("alloc_failed: {err}"),
-                driver_version: probe.active_version,
-            },
+        let (probe, client) = NvkmsClient::probe_and_open();
+        Self {
+            client,
+            abi_status: probe.status_message,
+            driver_version: probe.active_version,
         }
     }
 
@@ -126,14 +106,28 @@ impl VibranceBackend for RealNvkmsBackend {
                 );
                 Ok(0)
             }
-            Err(err) => {
-                warn!(
-                    output = %output_name,
-                    "falha ao consultar Digital Vibrance no NVKMS; retornando 0: {err}"
-                );
-                Ok(0)
+            Err(NvkmsError::AbiMismatch { .. }) => Err(ColorError::BackendUnavailable),
+            Err(err) => Err(ColorError::BackendFailed(err.to_string())),
+        }
+    }
+
+    fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
+        let Some(client) = &self.client else {
+            return Ok(BTreeMap::new());
+        };
+
+        let displays = client.list_displays().map_err(|err| match err {
+            NvkmsError::AbiMismatch { .. } => ColorError::BackendUnavailable,
+            other => ColorError::BackendFailed(other.to_string()),
+        })?;
+
+        let mut map = BTreeMap::new();
+        for disp in displays {
+            if let Some(value) = disp.vibrance {
+                map.insert(disp.output_name, value);
             }
         }
+        Ok(map)
     }
 
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
@@ -184,6 +178,10 @@ impl VibranceBackend for StubNvkmsBackend {
         Ok(0)
     }
 
+    fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
+        Ok(BTreeMap::new())
+    }
+
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
         validate_output_name(output_name)?;
         validate_vibrance(value)?;
@@ -217,6 +215,10 @@ impl ColorController {
     pub fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError> {
         validate_output_name(output_name)?;
         self.backend.get_vibrance(output_name)
+    }
+
+    pub fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
+        self.backend.get_all_vibrances()
     }
 
     pub fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
@@ -269,6 +271,16 @@ pub(crate) mod tests {
 
         fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError> {
             Ok(*self.values.lock().unwrap().get(output_name).unwrap_or(&0))
+        }
+
+        fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect())
         }
 
         fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
@@ -510,5 +522,64 @@ pub(crate) mod tests {
             *mock.set_calls.lock().unwrap(),
             vec![(String::from("DP-1"), -1024), (String::from("DP-1"), 1023)]
         );
+    }
+
+    #[test]
+    fn real_nvkms_backend_propagates_ioctl_and_abi_errors_and_batches_get_all_vibrances() {
+        struct ErrorTransport {
+            abi_mismatch: bool,
+        }
+
+        impl NvkmsTransport for ErrorTransport {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                if self.abi_mismatch && cmd == ffi::NVKMS_IOCTL_ALLOC_DEVICE {
+                    let params = cast_payload::<ffi::NvKmsAllocDeviceParams>(payload);
+                    params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH;
+                    return Err(NvkmsError::IoctlFailed {
+                        cmd,
+                        errno: libc::EPERM,
+                        message: String::from("version mismatch"),
+                    });
+                }
+                Err(NvkmsError::IoctlFailed {
+                    cmd,
+                    errno: libc::EIO,
+                    message: String::from("io error"),
+                })
+            }
+        }
+
+        let io_client = NvkmsClient::with_transport(
+            Box::new(ErrorTransport {
+                abi_mismatch: false,
+            }),
+            vec![0],
+        );
+        let io_backend = RealNvkmsBackend::from_client(io_client, NVKMS_HEADER_VERSION);
+        assert!(matches!(
+            io_backend.get_vibrance("DP-1"),
+            Err(ColorError::BackendFailed(_))
+        ));
+        assert!(matches!(
+            io_backend.get_all_vibrances(),
+            Err(ColorError::BackendFailed(_))
+        ));
+
+        let abi_client = NvkmsClient::with_transport(
+            Box::new(ErrorTransport { abi_mismatch: true }),
+            vec![0],
+        );
+        let abi_backend = RealNvkmsBackend::from_client(abi_client, NVKMS_HEADER_VERSION);
+        assert!(matches!(
+            abi_backend.get_vibrance("DP-1"),
+            Err(ColorError::BackendUnavailable)
+        ));
+
+        // get_all_vibrances retorna todos os valores em chamada unica
+        let client =
+            NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(192)), vec![0]);
+        let ok_backend = RealNvkmsBackend::from_client(client, NVKMS_HEADER_VERSION);
+        let all = ok_backend.get_all_vibrances().unwrap();
+        assert_eq!(all.get("DP-1"), Some(&192));
     }
 }

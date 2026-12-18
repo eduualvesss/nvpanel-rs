@@ -203,7 +203,9 @@ impl GpuBackend for RealGpuBackend {
         let core_offset_mhz = dev.gpc_clock_vf_offset().unwrap_or(0);
         let mem_offset_mhz = dev.mem_clock_vf_offset().unwrap_or(0);
 
-        let fan_count = dev.num_fans().unwrap_or(0);
+        let fan_count = dev
+            .num_fans()
+            .map_err(|err| HwError::Nvml(err.to_string()))?;
         let mut fans = Vec::with_capacity(fan_count as usize);
         for fan_index in 0..fan_count {
             let manual = matches!(
@@ -252,7 +254,9 @@ impl GpuBackend for RealGpuBackend {
         }
 
         let mut dev = self.device()?;
-        let fan_count = dev.num_fans().unwrap_or(0);
+        let fan_count = dev
+            .num_fans()
+            .map_err(|err| HwError::Nvml(err.to_string()))?;
         for fan_index in 0..fan_count {
             dev.set_fan_speed(fan_index, u32::from(speed_percent))
                 .map_err(|err| HwError::Nvml(err.to_string()))?;
@@ -262,7 +266,9 @@ impl GpuBackend for RealGpuBackend {
 
     fn set_fan_auto(&mut self) -> Result<(), HwError> {
         let mut dev = self.device()?;
-        let fan_count = dev.num_fans().unwrap_or(0);
+        let fan_count = dev
+            .num_fans()
+            .map_err(|err| HwError::Nvml(err.to_string()))?;
         for fan_index in 0..fan_count {
             dev.set_default_fan_speed(fan_index)
                 .map_err(|err| HwError::Nvml(err.to_string()))?;

@@ -18,6 +18,27 @@ use zbus::Connection;
 
 const UEVENT_RECV_BUF_LEN: usize = 8192;
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const LOGIN1_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const LOGIN1_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Retorna `true` quando um `io::Error` de leitura netlink representa `ENOBUFS`
+/// (overflow do buffer de socket durante rajada de uevents, recuperavel sem reiniciar o socket).
+pub fn is_netlink_enobufs(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(LOGIN1_MAX_BACKOFF)
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        changed = shutdown_rx.changed() => {
+            changed.is_err() || *shutdown_rx.borrow()
+        }
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
 
 /// Parser puro de payload netlink `NETLINK_KOBJECT_UEVENT` (campos separados por `\0`).
 /// Retorna `true` apenas quando `SUBSYSTEM=drm` e (`ACTION=change` ou `HOTPLUG=1`).
@@ -143,6 +164,13 @@ fn spawn_drm_uevent_watcher(
                                 }
                             }
                             Ok(Ok(_)) => break,
+                            Ok(Err(err)) if is_netlink_enobufs(&err) => {
+                                warn!(
+                                    "overflow de buffer no socket DRM netlink (ENOBUFS); disparando reaplicacao e continuando"
+                                );
+                                reapplier.trigger("drm_uevent_enobufs");
+                                continue;
+                            }
                             Ok(Err(err)) => {
                                 warn!("erro de leitura no socket DRM netlink: {err}");
                                 return;
@@ -215,58 +243,104 @@ fn spawn_login1_sleep_watcher(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     runtime.spawn(async move {
-        let system_conn = match Connection::system().await {
-            Ok(conn) => conn,
-            Err(err) => {
-                warn!("watcher login1 indisponivel (falha no System D-Bus): {err}");
-                return;
-            }
-        };
-
-        let proxy = match Login1ManagerProxy::new(&system_conn).await {
-            Ok(p) => p,
-            Err(err) => {
-                warn!("watcher login1 indisponivel (falha ao criar proxy): {err}");
-                return;
-            }
-        };
-
-        let mut stream = match proxy.receive_prepare_for_sleep().await {
-            Ok(s) => s,
-            Err(err) => {
-                warn!("watcher login1 indisponivel (falha ao assinar PrepareForSleep): {err}");
-                return;
-            }
-        };
-
-        info!("watcher login1 (PrepareForSleep) ativo");
+        let mut backoff = LOGIN1_INITIAL_BACKOFF;
 
         loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        debug!("encerrando watcher login1");
+            if *shutdown_rx.borrow() {
+                debug!("encerrando watcher login1");
+                break;
+            }
+
+            let system_conn = match Connection::system().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    warn!(
+                        backoff_secs = backoff.as_secs(),
+                        "watcher login1 indisponivel (falha no System D-Bus): {err}"
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
                         break;
                     }
+                    backoff = next_backoff(backoff);
+                    continue;
                 }
-                maybe_signal = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)) => {
-                    let Some(signal) = maybe_signal else {
-                        debug!("stream PrepareForSleep do login1 encerrado");
-                        break;
-                    };
+            };
 
-                    match signal.args() {
-                        Ok(args) => {
-                            if should_reapply_on_prepare_for_sleep(*args.start()) {
-                                reapplier.trigger("login1_resume");
-                            }
+            let proxy = match Login1ManagerProxy::new(&system_conn).await {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(
+                        backoff_secs = backoff.as_secs(),
+                        "watcher login1 indisponivel (falha ao criar proxy): {err}"
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        break;
+                    }
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+            };
+
+            let mut stream = match proxy.receive_prepare_for_sleep().await {
+                Ok(s) => {
+                    backoff = LOGIN1_INITIAL_BACKOFF;
+                    info!("watcher login1 (PrepareForSleep) ativo");
+                    s
+                }
+                Err(err) => {
+                    warn!(
+                        backoff_secs = backoff.as_secs(),
+                        "watcher login1 indisponivel (falha ao assinar PrepareForSleep): {err}"
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        break;
+                    }
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+            };
+
+            let mut shutdown_requested = false;
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            debug!("encerrando watcher login1");
+                            shutdown_requested = true;
+                            break;
                         }
-                        Err(err) => {
-                            warn!("erro ao decodificar sinal PrepareForSleep do login1: {err}");
+                    }
+                    maybe_signal = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
+                        let Some(signal) = maybe_signal else {
+                            warn!(
+                                backoff_secs = backoff.as_secs(),
+                                "stream PrepareForSleep do login1 encerrado; tentando reconectar"
+                            );
+                            break;
+                        };
+
+                        match signal.args() {
+                            Ok(args) => {
+                                if should_reapply_on_prepare_for_sleep(*args.start()) {
+                                    reapplier.trigger("login1_resume");
+                                }
+                            }
+                            Err(err) => {
+                                warn!("erro ao decodificar sinal PrepareForSleep do login1: {err}");
+                            }
                         }
                     }
                 }
             }
+
+            if shutdown_requested {
+                break;
+            }
+
+            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                break;
+            }
+            backoff = next_backoff(backoff);
         }
     })
 }
@@ -313,5 +387,34 @@ HOTPLUG=1\0";
     fn prepare_for_sleep_only_triggers_on_resume() {
         assert!(!should_reapply_on_prepare_for_sleep(true));
         assert!(should_reapply_on_prepare_for_sleep(false));
+    }
+
+    #[test]
+    fn is_netlink_enobufs_classifies_only_enobufs_errors() {
+        let enobufs = io::Error::from_raw_os_error(libc::ENOBUFS);
+        let eagain = io::Error::from_raw_os_error(libc::EAGAIN);
+        let ebadf = io::Error::from_raw_os_error(libc::EBADF);
+        let custom = io::Error::other("custom");
+
+        assert!(is_netlink_enobufs(&enobufs));
+        assert!(!is_netlink_enobufs(&eagain));
+        assert!(!is_netlink_enobufs(&ebadf));
+        assert!(!is_netlink_enobufs(&custom));
+    }
+
+    #[tokio::test]
+    async fn watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal() {
+        let (tx, mut rx) = watch::channel(false);
+        let waiter = tokio::spawn(async move {
+            sleep_or_shutdown(Duration::from_secs(30), &mut rx).await
+        });
+        tx.send(true).unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("shutdown nao deve aguardar o backoff de 30s")
+            .unwrap();
+        assert!(stopped);
+        assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
+        assert_eq!(next_backoff(Duration::from_secs(20)), Duration::from_secs(30));
     }
 }

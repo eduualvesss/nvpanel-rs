@@ -4,7 +4,7 @@
 use crate::hw::backend::{GpuBackend, GpuLimits, HwError};
 use crate::hw::nvapi::{VfCurveReading, VF_WRITE_VALIDATED};
 use nvpanel_core::{CoreMode, FanCurveConfig, FanMode, GpuProfile, GpuTelemetry};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,13 @@ use tracing::{error, warn};
 
 /// Intervalo padrao do loop de controle da curva de ventoinha.
 pub const DEFAULT_FAN_LOOP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Capacidade maxima da fila limitada de comandos para a thread de hardware.
+pub const WORKER_QUEUE_CAPACITY: usize = 64;
+
+/// Numero consecutivo de erros na leitura de temperatura antes de acionar
+/// fail-safe de ventoinha (100% ou devolucao ao automatico do driver).
+pub const FAN_LOOP_TEMP_ERROR_THRESHOLD: u8 = 3;
 
 enum WorkerCommand {
     ReadTelemetry {
@@ -30,6 +37,10 @@ enum WorkerCommand {
         profile: Box<GpuProfile>,
         reply: oneshot::Sender<Result<(), HwError>>,
     },
+    ReapplyAfterResume {
+        profile: Box<GpuProfile>,
+        reply: oneshot::Sender<Result<(), HwError>>,
+    },
     ResetToStock {
         reply: oneshot::Sender<Result<(), HwError>>,
     },
@@ -42,13 +53,16 @@ struct ActiveFanCurve {
     config: FanCurveConfig,
     last_applied_temp_c: u8,
     last_speed_percent: u8,
+    consecutive_temp_errors: u8,
+    failsafe_active: bool,
+    failsafe_auto_fallback: bool,
 }
 
 /// Handle clonavel e `Send + Sync` para conversar com a thread dedicada de hardware
 /// sem bloquear o runtime Tokio.
 #[derive(Clone)]
 pub struct HardwareWorkerHandle {
-    tx: Arc<Mutex<mpsc::Sender<WorkerCommand>>>,
+    tx: Arc<Mutex<mpsc::SyncSender<WorkerCommand>>>,
 }
 
 impl HardwareWorkerHandle {
@@ -63,7 +77,7 @@ impl HardwareWorkerHandle {
         backend: B,
         tick_interval: Duration,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
         let tick = tick_interval.max(Duration::from_millis(1));
 
         thread::Builder::new()
@@ -76,7 +90,17 @@ impl HardwareWorkerHandle {
         }
     }
 
-    fn send_command(&self, cmd: WorkerCommand) -> Result<(), HwError> {
+    fn send_read_command(&self, cmd: WorkerCommand) -> Result<(), HwError> {
+        let guard = self.tx.lock().map_err(|_| HwError::WorkerChannelClosed)?;
+        guard.try_send(cmd).map_err(|err| match err {
+            TrySendError::Full(_) => HwError::WorkerQueueFull {
+                capacity: WORKER_QUEUE_CAPACITY,
+            },
+            TrySendError::Disconnected(_) => HwError::WorkerChannelClosed,
+        })
+    }
+
+    fn send_control_command(&self, cmd: WorkerCommand) -> Result<(), HwError> {
         let guard = self.tx.lock().map_err(|_| HwError::WorkerChannelClosed)?;
         guard.send(cmd).map_err(|_| HwError::WorkerChannelClosed)
     }
@@ -87,7 +111,7 @@ impl HardwareWorkerHandle {
         active_lease_count: u32,
     ) -> Result<GpuTelemetry, HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::ReadTelemetry {
+        self.send_read_command(WorkerCommand::ReadTelemetry {
             active_profile: active_profile.into(),
             active_lease_count,
             reply,
@@ -97,19 +121,28 @@ impl HardwareWorkerHandle {
 
     pub async fn read_limits(&self) -> Result<GpuLimits, HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::ReadLimits { reply })?;
+        self.send_read_command(WorkerCommand::ReadLimits { reply })?;
         rx.await.map_err(|_| HwError::WorkerChannelClosed)?
     }
 
     pub async fn read_vf_curve(&self) -> Result<VfCurveReading, HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::ReadVfCurve { reply })?;
+        self.send_read_command(WorkerCommand::ReadVfCurve { reply })?;
         rx.await.map_err(|_| HwError::WorkerChannelClosed)?
     }
 
     pub async fn apply_profile(&self, profile: GpuProfile) -> Result<(), HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::ApplyProfile {
+        self.send_control_command(WorkerCommand::ApplyProfile {
+            profile: Box::new(profile),
+            reply,
+        })?;
+        rx.await.map_err(|_| HwError::WorkerChannelClosed)?
+    }
+
+    pub async fn reapply_after_resume(&self, profile: GpuProfile) -> Result<(), HwError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_control_command(WorkerCommand::ReapplyAfterResume {
             profile: Box::new(profile),
             reply,
         })?;
@@ -118,13 +151,13 @@ impl HardwareWorkerHandle {
 
     pub async fn reset_to_stock(&self) -> Result<(), HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::ResetToStock { reply })?;
+        self.send_control_command(WorkerCommand::ResetToStock { reply })?;
         rx.await.map_err(|_| HwError::WorkerChannelClosed)?
     }
 
     pub async fn shutdown(&self) -> Result<(), HwError> {
         let (reply, rx) = oneshot::channel();
-        self.send_command(WorkerCommand::Shutdown { reply })?;
+        self.send_control_command(WorkerCommand::Shutdown { reply })?;
         rx.await.map_err(|_| HwError::WorkerChannelClosed)?
     }
 }
@@ -139,6 +172,16 @@ fn run_worker_loop<B: GpuBackend>(
     let mut next_tick = Instant::now() + tick_interval;
 
     loop {
+        // Prioriza o tick termico ANTES de drenar o proximo comando da fila para impedir
+        // starvation de `step_fan_curve` sob rajadas continuas de leitura D-Bus.
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick = now + tick_interval;
+            if let Some(ref mut curve) = active_fan_curve {
+                step_fan_curve(&mut backend, &active_profile_name, curve);
+            }
+        }
+
         let wait = next_tick.saturating_duration_since(Instant::now());
 
         match rx.recv_timeout(wait) {
@@ -159,6 +202,22 @@ fn run_worker_loop<B: GpuBackend>(
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ApplyProfile { profile, reply }) => {
+                let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
+                    active_profile_name = profile.name.clone();
+                    active_fan_curve = fan_curve;
+                });
+                let _ = reply.send(res);
+            }
+            Ok(WorkerCommand::ReapplyAfterResume { profile, reply }) => {
+                // Zera o estado de histerese/velocidade anterior para forcar reescrita
+                // no hardware mesmo se a velocidade calculada coincidir com a anterior.
+                if let Some(ref mut curve) = active_fan_curve {
+                    curve.last_applied_temp_c = 0;
+                    curve.last_speed_percent = 0;
+                    curve.consecutive_temp_errors = 0;
+                    curve.failsafe_active = false;
+                    curve.failsafe_auto_fallback = false;
+                }
                 let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
@@ -271,6 +330,9 @@ fn apply_profile_atomic<B: GpuBackend>(
                     config: profile.fan_curve.clone(),
                     last_applied_temp_c: temp_c,
                     last_speed_percent: initial_speed,
+                    consecutive_temp_errors: 0,
+                    failsafe_active: false,
+                    failsafe_auto_fallback: false,
                 }))
             }
         }
@@ -294,25 +356,63 @@ fn step_fan_curve<B: GpuBackend>(
     let telemetry = match backend.read_telemetry(active_profile_name, 0) {
         Ok(t) => t,
         Err(err) => {
-            warn!("falha ao ler temperatura no loop de fan curve: {err}");
+            curve.consecutive_temp_errors = curve.consecutive_temp_errors.saturating_add(1);
+            if curve.consecutive_temp_errors >= FAN_LOOP_TEMP_ERROR_THRESHOLD {
+                if !curve.failsafe_active && !curve.failsafe_auto_fallback {
+                    error!(
+                        consecutive_errors = curve.consecutive_temp_errors,
+                        "falhas consecutivas na leitura de temperatura no loop de fan curve ({err}); acionando fail-safe"
+                    );
+                    match backend.set_fan_manual(100) {
+                        Ok(()) => {
+                            curve.last_speed_percent = 100;
+                            curve.failsafe_active = true;
+                        }
+                        Err(fan_err) => {
+                            error!(
+                                "falha ao forcar ventoinha em 100% no fail-safe ({fan_err}); tentando restaurar modo automatico do driver"
+                            );
+                            if let Err(auto_err) = backend.set_fan_auto() {
+                                error!(
+                                    "falha ao restaurar modo automatico da ventoinha no fail-safe: {auto_err}"
+                                );
+                            } else {
+                                curve.failsafe_active = true;
+                                curve.failsafe_auto_fallback = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    consecutive_errors = curve.consecutive_temp_errors,
+                    "falha ao ler temperatura no loop de fan curve: {err}"
+                );
+            }
             return;
         }
     };
 
-    let temp_c = telemetry.temp_c.min(u32::from(u8::MAX)) as u8;
-    let target_speed =
-        match curve
-            .config
-            .interpolate(temp_c, curve.last_applied_temp_c, curve.last_speed_percent)
-        {
-            Ok(speed) => speed,
-            Err(err) => {
-                error!("curva de ventoinha invalida durante loop: {err}");
-                return;
-            }
-        };
+    let recovering_from_failsafe = curve.failsafe_active || curve.failsafe_auto_fallback;
+    curve.consecutive_temp_errors = 0;
+    curve.failsafe_active = false;
+    curve.failsafe_auto_fallback = false;
 
-    if target_speed != curve.last_speed_percent {
+    let temp_c = telemetry.temp_c.min(u32::from(u8::MAX)) as u8;
+    let (prev_temp, prev_speed) = if recovering_from_failsafe {
+        (0, 0)
+    } else {
+        (curve.last_applied_temp_c, curve.last_speed_percent)
+    };
+    let target_speed = match curve.config.interpolate(temp_c, prev_temp, prev_speed) {
+        Ok(speed) => speed,
+        Err(err) => {
+            error!("curva de ventoinha invalida durante loop: {err}");
+            return;
+        }
+    };
+
+    if recovering_from_failsafe || target_speed != curve.last_speed_percent {
         match backend.set_fan_manual(target_speed) {
             Ok(()) => {
                 curve.last_speed_percent = target_speed;
@@ -345,8 +445,10 @@ mod tests {
         fan_manual: bool,
         fan_speed_percent: u8,
         temp_c: u32,
-        temp_sequence: VecDeque<u32>,
+        temp_sequence: VecDeque<Result<u32, String>>,
         fail_mem_offset: bool,
+        fail_fan_manual: bool,
+        fan_auto_calls: usize,
         applied_fan_speeds: Vec<u8>,
         write_calls: usize,
         reset_called: bool,
@@ -374,6 +476,8 @@ mod tests {
                 temp_c: 50,
                 temp_sequence: VecDeque::new(),
                 fail_mem_offset: false,
+                fail_fan_manual: false,
+                fan_auto_calls: 0,
                 applied_fan_speeds: Vec::new(),
                 write_calls: 0,
                 reset_called: false,
@@ -394,8 +498,11 @@ mod tests {
             active_lease_count: u32,
         ) -> Result<GpuTelemetry, HwError> {
             let mut st = self.state.lock().unwrap();
-            if let Some(next_temp) = st.temp_sequence.pop_front() {
-                st.temp_c = next_temp;
+            if let Some(next_event) = st.temp_sequence.pop_front() {
+                match next_event {
+                    Ok(next_temp) => st.temp_c = next_temp,
+                    Err(msg) => return Err(HwError::Nvml(msg)),
+                }
             }
             Ok(GpuTelemetry {
                 gpu_index: 0,
@@ -477,6 +584,9 @@ mod tests {
         fn set_fan_manual(&mut self, speed_percent: u8) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
+            if st.fail_fan_manual {
+                return Err(HwError::Nvml(String::from("simulated fan manual failure")));
+            }
             st.fan_manual = true;
             st.fan_speed_percent = speed_percent;
             st.applied_fan_speeds.push(speed_percent);
@@ -486,6 +596,7 @@ mod tests {
         fn set_fan_auto(&mut self) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
+            st.fan_auto_calls += 1;
             st.fan_manual = false;
             Ok(())
         }
@@ -634,7 +745,7 @@ mod tests {
             // 3) Leve queda (< 4C): 68 C -> mantem 70% (sem nova escrita)
             // 4) Queda (>= 4C):     65 C -> 60%
             // 5) Critica (>= 85C):  86 C -> 100%
-            st.temp_sequence = VecDeque::from([50, 70, 68, 65, 86]);
+            st.temp_sequence = VecDeque::from([Ok(50), Ok(70), Ok(68), Ok(65), Ok(86)]);
         }
 
         let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_millis(20));
@@ -684,6 +795,207 @@ mod tests {
 
         let applied = state.lock().unwrap().applied_fan_speeds.clone();
         assert_eq!(applied, vec![40, 70, 60, 100]);
+
+        worker.shutdown().await.unwrap();
+    }
+
+    fn test_curve_profile(hysteresis_c: u8) -> GpuProfile {
+        GpuProfile {
+            name: String::from("fan-curve-test"),
+            power_limit_mw: 0,
+            mem_offset_mhz: 0,
+            core: CoreTuning::default(),
+            fan: FanTarget {
+                mode: FanMode::Curve,
+                speed_percent: 0,
+            },
+            fan_curve: FanCurveConfig {
+                points: vec![
+                    FanCurvePoint {
+                        temp_c: 40,
+                        speed_percent: 30,
+                    },
+                    FanCurvePoint {
+                        temp_c: 60,
+                        speed_percent: 50,
+                    },
+                    FanCurvePoint {
+                        temp_c: 80,
+                        speed_percent: 90,
+                    },
+                ],
+                hysteresis_c,
+                critical_temp_c: 85,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn fan_loop_triggers_failsafe_100_on_consecutive_temp_errors_and_recovers() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.temp_sequence = VecDeque::from([
+                Ok(50), // aplicacao inicial -> 40%
+                Err(String::from("sensor timeout 1")),
+                Err(String::from("sensor timeout 2")),
+                Err(String::from("sensor timeout 3")), // atinge limiar -> 100%
+                Ok(50),                                // recupera leitura -> volta para 40%
+            ]);
+        }
+
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_millis(15));
+        worker.apply_profile(test_curve_profile(4)).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let done = {
+                let st = state.lock().unwrap();
+                st.temp_sequence.is_empty() && st.applied_fan_speeds == vec![40, 100, 40]
+            };
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let applied = state.lock().unwrap().applied_fan_speeds.clone();
+        assert_eq!(applied, vec![40, 100, 40]);
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn fan_loop_failsafe_falls_back_to_fan_auto_when_manual_100_fails() {
+        let (mut mock, state) = MockGpuBackend::new();
+        let mut curve = ActiveFanCurve {
+            config: test_curve_profile(4).fan_curve,
+            last_applied_temp_c: 50,
+            last_speed_percent: 40,
+            consecutive_temp_errors: 0,
+            failsafe_active: false,
+            failsafe_auto_fallback: false,
+        };
+        {
+            let mut st = state.lock().unwrap();
+            st.fan_manual = true;
+            st.fail_fan_manual = true;
+            st.temp_sequence = VecDeque::from([
+                Err(String::from("err 1")),
+                Err(String::from("err 2")),
+                Err(String::from("err 3")),
+                Err(String::from("err 4")),
+                Err(String::from("err 5")),
+                Err(String::from("err 6")),
+            ]);
+        }
+
+        for _ in 0..6 {
+            step_fan_curve(&mut mock, "fan-curve-test", &mut curve);
+        }
+
+        {
+            let st = state.lock().unwrap();
+            assert!(curve.failsafe_active);
+            assert!(curve.failsafe_auto_fallback);
+            // Mesmo com 6 erros consecutivos, nao dispara tempestade a cada 1s
+            assert_eq!(st.fan_auto_calls, 1);
+            assert!(!st.fan_manual);
+        }
+
+        // Ao recuperar temperatura valida, limpa ambos os flags e reaplica a curva
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_fan_manual = false;
+            st.temp_sequence.push_back(Ok(60));
+        }
+        step_fan_curve(&mut mock, "fan-curve-test", &mut curve);
+        assert!(!curve.failsafe_active);
+        assert!(!curve.failsafe_auto_fallback);
+        assert_eq!(state.lock().unwrap().applied_fan_speeds.last(), Some(&50));
+    }
+
+    #[tokio::test]
+    async fn fan_loop_executes_without_starvation_under_continuous_telemetry_flood() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.temp_c = 50;
+        }
+
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_millis(15));
+        worker.apply_profile(test_curve_profile(4)).await.unwrap();
+        assert_eq!(state.lock().unwrap().applied_fan_speeds, vec![40]);
+
+        // Eleva temperatura para faixa critica (>= 85 C) e satura a fila com rajadas
+        // continuas de pedidos de leitura de telemetria.
+        state.lock().unwrap().temp_c = 88;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let flood_worker = worker.clone();
+        let flood_task = tokio::spawn(async move {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = flood_worker.read_telemetry("fan-curve-test", 0).await;
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reached_100 = false;
+        while Instant::now() < deadline {
+            if state.lock().unwrap().applied_fan_speeds.last() == Some(&100) {
+                reached_100 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = flood_task.await;
+        assert!(
+            reached_100,
+            "step_fan_curve deve executar no prazo e atingir 100% mesmo sob rajada de telemetria"
+        );
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fan_loop_avoids_flapping_when_temperature_oscillates_within_hysteresis_band() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            // Aplica 50 C (40%), sobe para 70 C (70%), e oscila dentro da banda de 4 C
+            // (69, 67, 68, 67, 70, 68, 67, 69): nenhuma nova escrita deve ocorrer.
+            st.temp_sequence = VecDeque::from([
+                Ok(50),
+                Ok(70),
+                Ok(69),
+                Ok(67),
+                Ok(68),
+                Ok(67),
+                Ok(70),
+                Ok(68),
+                Ok(67),
+                Ok(69),
+            ]);
+        }
+
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_millis(15));
+        worker.apply_profile(test_curve_profile(4)).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let done = state.lock().unwrap().temp_sequence.is_empty();
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Aguarda mais 1 tick para garantir que nenhum ajuste espurio ocorra com 69 C estavel.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let applied = state.lock().unwrap().applied_fan_speeds.clone();
+        assert_eq!(applied, vec![40, 70]);
 
         worker.shutdown().await.unwrap();
     }

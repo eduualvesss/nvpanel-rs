@@ -7,14 +7,18 @@ use nvpanel_core::{
     DisplayOutputInfo,
 };
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::runtime::Handle;
+
+pub const DEFAULT_KSCREEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type KScreenFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type RegularFileChecker = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -33,6 +37,8 @@ pub enum KScreenError {
     IccFileNotFound(String),
     #[error("falha ao executar kscreen-doctor: {0}")]
     SpawnFailed(String),
+    #[error("tempo limite ({timeout_ms}ms) excedido ao executar {program}")]
+    Timeout { program: String, timeout_ms: u64 },
     #[error("kscreen-doctor retornou codigo {exit_code}: {stderr}")]
     CommandFailed { exit_code: i32, stderr: String },
     #[error("falha ao interpretar JSON de kscreen-doctor: {0}")]
@@ -60,34 +66,68 @@ pub trait KScreenRunner: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct RealKScreenRunner {
+    program: OsString,
     runtime: Handle,
+    timeout: Duration,
 }
 
 impl RealKScreenRunner {
     pub fn new(runtime: Handle) -> Self {
-        Self { runtime }
+        Self::with_program("kscreen-doctor", runtime)
     }
 
-    /// Captura o `Handle` do runtime Tokio atual.
-    /// Deve ser chamado dentro de um contexto Tokio ativo (ex.: `main`).
+    /// Cria um executor apontando para um binario customizado (ex.: wrapper fake
+    /// em testes de integracao sem tocar no `kscreen-doctor` real).
+    pub fn with_program(program: impl Into<OsString>, runtime: Handle) -> Self {
+        Self::with_program_and_timeout(program, runtime, DEFAULT_KSCREEN_TIMEOUT)
+    }
+
+    pub fn with_program_and_timeout(
+        program: impl Into<OsString>,
+        runtime: Handle,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            runtime,
+            timeout: timeout.max(Duration::from_millis(1)),
+        }
+    }
+
+    /// Captura o `Handle` do runtime Tokio atual (somente testes).
+    #[cfg(test)]
     pub fn from_current() -> Self {
         Self::new(Handle::current())
     }
 
     async fn exec_command(
         &self,
-        program: &'static str,
+        program: impl Into<OsString>,
         args: Vec<String>,
     ) -> Result<CommandOutput, KScreenError> {
+        let program = program.into();
+        let program_label = program.to_string_lossy().into_owned();
+        let timeout = self.timeout;
         // Despacha no runtime Tokio explicito para funcionar tambem quando chamado
         // a partir da thread `zruntime` do zbus (sem reactor Tokio ativo).
-        // Invoca o binario diretamente via execve, sem shell intermediario.
+        // Invoca o binario diretamente via execve, sem shell intermediario, e impoe
+        // timeout com `kill_on_drop(true)` para nunca travar `apply_lock`/rollback.
         let output = self
             .runtime
-            .spawn(async move { Command::new(program).args(&args).output().await })
+            .spawn(async move {
+                let mut cmd = Command::new(&program);
+                cmd.args(&args).kill_on_drop(true);
+                tokio::time::timeout(timeout, cmd.output()).await
+            })
             .await
             .map_err(|err| {
-                KScreenError::SpawnFailed(format!("task de execucao de {program} falhou: {err}"))
+                KScreenError::SpawnFailed(format!(
+                    "task de execucao de {program_label} falhou: {err}"
+                ))
+            })?
+            .map_err(|_| KScreenError::Timeout {
+                program: program_label,
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             })?
             .map_err(|err| KScreenError::SpawnFailed(err.to_string()))?;
 
@@ -105,12 +145,22 @@ impl KScreenRunner for RealKScreenRunner {
         &'a self,
         args: &'a [String],
     ) -> KScreenFuture<'a, Result<CommandOutput, KScreenError>> {
+        let program = self.program.clone();
         let args_owned = args.to_vec();
-        Box::pin(async move { self.exec_command("kscreen-doctor", args_owned).await })
+        Box::pin(async move { self.exec_command(program, args_owned).await })
     }
 
     fn is_available(&self) -> bool {
-        find_executable_in_path("kscreen-doctor")
+        let path = Path::new(&self.program);
+        if path.components().count() > 1 {
+            return std::fs::metadata(path)
+                .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false);
+        }
+        self.program
+            .to_str()
+            .map(find_executable_in_path)
+            .unwrap_or(false)
     }
 }
 
@@ -183,8 +233,8 @@ pub fn validate_mode_id(mode_id: &str) -> Result<(), KScreenError> {
 
 fn default_regular_file_checker() -> RegularFileChecker {
     Arc::new(|path: &Path| {
-        std::fs::metadata(path)
-            .map(|meta| meta.is_file())
+        std::fs::symlink_metadata(path)
+            .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
             .unwrap_or(false)
     })
 }
@@ -264,15 +314,22 @@ impl KScreenBridge {
         validate_output_name(output_name)?;
 
         if icc_path.is_empty() {
-            let reset_arg = match target {
-                ColorProfileTarget::Sdr => {
-                    format!("output.{output_name}.colorProfileSource.sRGB")
-                }
-                ColorProfileTarget::Hdr => {
-                    format!("output.{output_name}.hdrColorProfileSource.sRGB")
-                }
+            // No libkscreen 6.8.4 (`doctor.cpp`), `output.<SAIDA>.iccprofile.` e
+            // `output.<SAIDA>.hdrIccProfile.` (com ponto final) produzem 4 segmentos
+            // com ops[3] == "", limpando `iccProfilePath` / `hdrIccProfilePath` no JSON.
+            // `colorProfileSource` SDR aceita sRGB/ICC/EDID; `hdrColorProfileSource`
+            // aceita apenas ICC/EDID.
+            let reset_args = match target {
+                ColorProfileTarget::Sdr => vec![
+                    format!("output.{output_name}.iccprofile."),
+                    format!("output.{output_name}.colorProfileSource.sRGB"),
+                ],
+                ColorProfileTarget::Hdr => vec![
+                    format!("output.{output_name}.hdrIccProfile."),
+                    format!("output.{output_name}.hdrColorProfileSource.EDID"),
+                ],
             };
-            self.exec_checked(&[reset_arg]).await?;
+            self.exec_checked(&reset_args).await?;
             return Ok(());
         }
 
@@ -297,21 +354,22 @@ impl KScreenBridge {
     }
 
     fn validate_icc_path(&self, icc_path: &str) -> Result<(), KScreenError> {
+        let path = Path::new(icc_path);
         if icc_path.trim().is_empty()
+            || !path.is_absolute()
             || icc_path.contains("..")
             || icc_path.contains('\0')
             || icc_path.contains('\n')
             || icc_path.contains('\r')
             || icc_path.contains('"')
             || icc_path.contains('\'')
-            || Path::new(icc_path)
+            || path
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
         {
             return Err(KScreenError::InvalidIccPath(icc_path.to_owned()));
         }
 
-        let path = Path::new(icc_path);
         let valid_ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -769,8 +827,82 @@ pub(crate) mod tests {
                     "output.DP-1.hdrIccProfile./home/user/colors/monitor_hdr.ICM",
                     "output.DP-1.hdrColorProfileSource.ICC",
                 ],
-                vec!["output.DP-1.colorProfileSource.sRGB"],
-                vec!["output.DP-1.hdrColorProfileSource.sRGB"],
+                vec![
+                    "output.DP-1.iccprofile.",
+                    "output.DP-1.colorProfileSource.sRGB",
+                ],
+                vec![
+                    "output.DP-1.hdrIccProfile.",
+                    "output.DP-1.hdrColorProfileSource.EDID",
+                ],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_icc_clears_profile_path_and_resets_source_in_single_invocation() {
+        let runner = MockKScreenRunner::new("{}");
+        let valid_files: HashSet<String> = [
+            String::from("/tmp/cal_sdr.icc"),
+            String::from("/tmp/cal_hdr.icm"),
+        ]
+        .into_iter()
+        .collect();
+        let checker: RegularFileChecker =
+            Arc::new(move |p: &Path| valid_files.contains(&p.to_string_lossy().into_owned()));
+        let bridge = KScreenBridge::with_file_checker(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>,
+            checker,
+        );
+
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "")
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Hdr, "")
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "/tmp/cal_sdr.icc")
+            .await
+            .unwrap();
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Hdr, "/tmp/cal_hdr.icm")
+            .await
+            .unwrap();
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 4);
+        // Reset SDR limpa iccprofile e restaura colorProfileSource na mesma invocacao execve
+        assert_eq!(
+            calls[0],
+            vec![
+                String::from("output.DP-1.iccprofile."),
+                String::from("output.DP-1.colorProfileSource.sRGB"),
+            ]
+        );
+        // Reset HDR limpa hdrIccProfile e restaura hdrColorProfileSource.EDID na mesma invocacao
+        assert_eq!(
+            calls[1],
+            vec![
+                String::from("output.DP-1.hdrIccProfile."),
+                String::from("output.DP-1.hdrColorProfileSource.EDID"),
+            ]
+        );
+        // Fluxo de aplicacao de arquivo .icc/.icm segue intacto
+        assert_eq!(
+            calls[2],
+            vec![
+                String::from("output.DP-1.iccprofile./tmp/cal_sdr.icc"),
+                String::from("output.DP-1.colorProfileSource.ICC"),
+            ]
+        );
+        assert_eq!(
+            calls[3],
+            vec![
+                String::from("output.DP-1.hdrIccProfile./tmp/cal_hdr.icm"),
+                String::from("output.DP-1.hdrColorProfileSource.ICC"),
             ]
         );
     }
@@ -792,9 +924,12 @@ pub(crate) mod tests {
             checker,
         );
 
-        // Path traversal e caracteres proibidos
+        // Path traversal, caminhos relativos e caracteres proibidos
         for unsafe_path in [
             "../profile.icc",
+            "profile.icc",
+            "./profile.icc",
+            "subdir/profile.icc",
             "/valid/../etc/profile.icc",
             "/valid/bad\0.icc",
             "/valid/bad\n.icc",
@@ -928,5 +1063,74 @@ pub(crate) mod tests {
             join_result.is_ok(),
             "thread sem contexto Tokio entrou em panico ao chamar RealKScreenRunner"
         );
+    }
+
+    #[tokio::test]
+    async fn validate_icc_path_rejects_symlinks_and_accepts_regular_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-kscreen-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_icc = dir.join("real.icc");
+        let link_icc = dir.join("link.icc");
+        std::fs::write(&real_icc, b"icc-dummy").unwrap();
+        std::os::unix::fs::symlink(&real_icc, &link_icc).unwrap();
+
+        let runner = MockKScreenRunner::new("{}");
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        assert!(matches!(
+            bridge
+                .set_icc_profile("DP-1", ColorProfileTarget::Sdr, link_icc.to_str().unwrap())
+                .await,
+            Err(KScreenError::IccFileNotFound(_))
+        ));
+        assert!(runner.calls().is_empty());
+
+        bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, real_icc.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(runner.calls().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_kscreen_runner_enforces_timeout_and_kills_stalled_process() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-kscreen-timeout-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("slow-kscreen.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = RealKScreenRunner::with_program_and_timeout(
+            &script,
+            Handle::current(),
+            Duration::from_millis(100),
+        );
+
+        let started = std::time::Instant::now();
+        let err = runner
+            .run(&[String::from("--json")])
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, KScreenError::Timeout { timeout_ms: 100, .. }));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout demorou demais: {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

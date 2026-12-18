@@ -2,6 +2,7 @@
 //! para calibracao de brilho, contraste e gama por canal R/G/B no KWin 6.
 
 use nvpanel_core::{validate_output_name, ColorCalibration, ColorProfileTarget, CoreError};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +28,8 @@ pub enum IccError {
     Core(#[from] CoreError),
     #[error("caminho de destino ICC invalido ou inseguro: {0}")]
     UnsafePath(String),
+    #[error("nenhum diretorio privado de usuario disponivel (XDG_DATA_HOME, HOME e XDG_RUNTIME_DIR ausentes)")]
+    NoPrivateDir,
     #[error("falha de E/S ao gravar perfil ICC em '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -234,22 +237,11 @@ impl IccStore {
         Self { base_dir }
     }
 
-    pub fn default_dir() -> PathBuf {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("nvpanel").join("icc");
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("nvpanel")
-                    .join("icc");
-            }
-        }
-        PathBuf::from("/tmp/nvpanel/icc")
+    pub fn default_dir() -> Result<PathBuf, IccError> {
+        let xdg = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        resolve_icc_dir_from_env(xdg.as_deref(), home.as_deref(), runtime.as_deref())
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -323,6 +315,27 @@ impl IccStore {
 
         Ok(final_path)
     }
+}
+
+pub fn resolve_icc_dir_from_env(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Result<PathBuf, IccError> {
+    if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("nvpanel").join("icc"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("nvpanel")
+            .join("icc"));
+    }
+    if let Some(runtime) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(runtime).join("nvpanel").join("icc"));
+    }
+    Err(IccError::NoPrivateDir)
 }
 
 #[cfg(test)]
@@ -542,5 +555,323 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[derive(Debug)]
+    struct ParsedIccProfile {
+        version: u32,
+        device_class: [u8; 4],
+        color_space: [u8; 4],
+        pcs: [u8; 4],
+        signature: [u8; 4],
+        illuminant: (i32, i32, i32),
+        creator: [u8; 4],
+        desc_ascii: String,
+        cprt_ascii: String,
+        wtpt: (f64, f64, f64),
+        r_xyz: (f64, f64, f64),
+        g_xyz: (f64, f64, f64),
+        b_xyz: (f64, f64, f64),
+        r_trc: Vec<u16>,
+        g_trc: Vec<u16>,
+        b_trc: Vec<u16>,
+        vcgt: [[u16; 256]; 3],
+    }
+
+    fn verify_and_parse_icc_v2_4(bytes: &[u8]) -> Result<ParsedIccProfile, String> {
+        if bytes.len() < ICC_HEADER_LEN + 4 {
+            return Err(format!("perfil muito curto: {} bytes", bytes.len()));
+        }
+        if !bytes.len().is_multiple_of(4) {
+            return Err(format!("tamanho total desalinhado em 4 bytes: {}", bytes.len()));
+        }
+
+        let declared_size = read_u32_be(bytes, 0) as usize;
+        if declared_size != bytes.len() {
+            return Err(format!(
+                "profile size no cabecalho ({declared_size}) difere do tamanho real ({})",
+                bytes.len()
+            ));
+        }
+
+        let version = read_u32_be(bytes, 8);
+        let device_class: [u8; 4] = bytes[12..16].try_into().unwrap();
+        let color_space: [u8; 4] = bytes[16..20].try_into().unwrap();
+        let pcs: [u8; 4] = bytes[20..24].try_into().unwrap();
+        let signature: [u8; 4] = bytes[36..40].try_into().unwrap();
+        let illuminant = (
+            read_i32_be(bytes, 68),
+            read_i32_be(bytes, 72),
+            read_i32_be(bytes, 76),
+        );
+        let creator: [u8; 4] = bytes[80..84].try_into().unwrap();
+
+        let tag_count = read_u32_be(bytes, 128) as usize;
+        let table_end = 132 + tag_count * 12;
+        if table_end > bytes.len() {
+            return Err(format!("tabela de tags excede tamanho do arquivo ({table_end})"));
+        }
+
+        let mut tags: HashMap<[u8; 4], &[u8]> = HashMap::with_capacity(tag_count);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(tag_count);
+        for i in 0..tag_count {
+            let base = 132 + i * 12;
+            let sig: [u8; 4] = bytes[base..base + 4].try_into().unwrap();
+            let offset = read_u32_be(bytes, base + 4) as usize;
+            let size = read_u32_be(bytes, base + 8) as usize;
+
+            if offset < table_end {
+                return Err(format!("tag {sig:?} sobrepoe tabela de tags (offset={offset})"));
+            }
+            if !offset.is_multiple_of(4) {
+                return Err(format!("tag {sig:?} sem alinhamento de 4 bytes (offset={offset})"));
+            }
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| format!("overflow de offset+size na tag {sig:?}"))?;
+            if size == 0 || end > bytes.len() {
+                return Err(format!(
+                    "tag {sig:?} fora dos limites ({offset}..{end} > {})",
+                    bytes.len()
+                ));
+            }
+            if tags.insert(sig, &bytes[offset..end]).is_some() {
+                return Err(format!("tag duplicada: {sig:?}"));
+            }
+            ranges.push((offset, end));
+        }
+
+        ranges.sort_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(format!("sobreposicao de dados entre tags: {:?} e {:?}", pair[0], pair[1]));
+            }
+        }
+
+        let require = |sig: &[u8; 4]| -> Result<&[u8], String> {
+            tags.get(sig)
+                .copied()
+                .ok_or_else(|| format!("tag obrigatoria ausente: {:?}", std::str::from_utf8(sig)))
+        };
+
+        // desc (textDescriptionType)
+        let desc_raw = require(b"desc")?;
+        if desc_raw.len() < 12 || &desc_raw[0..4] != b"desc" {
+            return Err(String::from("tag desc malformada"));
+        }
+        let ascii_len = read_u32_be(desc_raw, 8) as usize;
+        if ascii_len == 0 || 12 + ascii_len > desc_raw.len() || desc_raw[12 + ascii_len - 1] != 0 {
+            return Err(String::from("string ASCII da tag desc invalida ou sem NUL"));
+        }
+        let desc_ascii = std::str::from_utf8(&desc_raw[12..12 + ascii_len - 1])
+            .map_err(|e| format!("desc nao e UTF-8 valido: {e}"))?
+            .to_owned();
+
+        // cprt (textType)
+        let cprt_raw = require(b"cprt")?;
+        if cprt_raw.len() < 9 || &cprt_raw[0..4] != b"text" || *cprt_raw.last().unwrap() != 0 {
+            return Err(String::from("tag cprt malformada"));
+        }
+        let cprt_ascii = std::str::from_utf8(&cprt_raw[8..cprt_raw.len() - 1])
+            .map_err(|e| format!("cprt nao e UTF-8 valido: {e}"))?
+            .to_owned();
+
+        let parse_xyz = |sig: &[u8; 4]| -> Result<(f64, f64, f64), String> {
+            let raw = require(sig)?;
+            if raw.len() != 20 || &raw[0..4] != b"XYZ " {
+                return Err(format!("tag XYZ {sig:?} malformada"));
+            }
+            Ok((
+                f64::from(read_i32_be(raw, 8)) / 65536.0,
+                f64::from(read_i32_be(raw, 12)) / 65536.0,
+                f64::from(read_i32_be(raw, 16)) / 65536.0,
+            ))
+        };
+
+        let parse_curv = |sig: &[u8; 4]| -> Result<Vec<u16>, String> {
+            let raw = require(sig)?;
+            if raw.len() < 12 || &raw[0..4] != b"curv" {
+                return Err(format!("tag curv {sig:?} malformada"));
+            }
+            let count = read_u32_be(raw, 8) as usize;
+            if raw.len() != 12 + count * 2 {
+                return Err(format!("tamanho da tag curv {sig:?} inconsistente"));
+            }
+            let mut values = Vec::with_capacity(count);
+            for i in 0..count {
+                values.push(read_u16_be(raw, 12 + i * 2));
+            }
+            Ok(values)
+        };
+
+        let vcgt_raw = require(b"vcgt")?;
+        if vcgt_raw.len() != 18 + 3 * 256 * 2 || &vcgt_raw[0..4] != b"vcgt" {
+            return Err(String::from("tag vcgt malformada"));
+        }
+        if read_u32_be(vcgt_raw, 8) != 0
+            || read_u16_be(vcgt_raw, 12) != 3
+            || read_u16_be(vcgt_raw, 14) != 256
+            || read_u16_be(vcgt_raw, 16) != 2
+        {
+            return Err(String::from("cabecalho da tabela vcgt invalido"));
+        }
+        let mut vcgt = [[0u16; 256]; 3];
+        let mut cursor = 18;
+        for ch in &mut vcgt {
+            for slot in ch.iter_mut() {
+                *slot = read_u16_be(vcgt_raw, cursor);
+                cursor += 2;
+            }
+        }
+
+        Ok(ParsedIccProfile {
+            version,
+            device_class,
+            color_space,
+            pcs,
+            signature,
+            illuminant,
+            creator,
+            desc_ascii,
+            cprt_ascii,
+            wtpt: parse_xyz(b"wtpt")?,
+            r_xyz: parse_xyz(b"rXYZ")?,
+            g_xyz: parse_xyz(b"gXYZ")?,
+            b_xyz: parse_xyz(b"bXYZ")?,
+            r_trc: parse_curv(b"rTRC")?,
+            g_trc: parse_curv(b"gTRC")?,
+            b_trc: parse_curv(b"bTRC")?,
+            vcgt,
+        })
+    }
+
+    #[test]
+    fn independent_icc_roundtrip_parser_verifies_structure_and_vcgt_monotonicity() {
+        let test_cases = [
+            ("identity", ColorCalibration::identity()),
+            (
+                "extreme_dark_low_contrast",
+                ColorCalibration {
+                    brightness_milli: -500,
+                    contrast_milli: 500,
+                    gamma_r_milli: 500,
+                    gamma_g_milli: 1000,
+                    gamma_b_milli: 3000,
+                },
+            ),
+            (
+                "extreme_dark_high_contrast",
+                ColorCalibration {
+                    brightness_milli: -500,
+                    contrast_milli: 2000,
+                    gamma_r_milli: 3000,
+                    gamma_g_milli: 500,
+                    gamma_b_milli: 1200,
+                },
+            ),
+            (
+                "extreme_bright_low_contrast",
+                ColorCalibration {
+                    brightness_milli: 500,
+                    contrast_milli: 500,
+                    gamma_r_milli: 800,
+                    gamma_g_milli: 1400,
+                    gamma_b_milli: 2600,
+                },
+            ),
+            (
+                "extreme_bright_high_contrast",
+                ColorCalibration {
+                    brightness_milli: 500,
+                    contrast_milli: 2000,
+                    gamma_r_milli: 2200,
+                    gamma_g_milli: 2200,
+                    gamma_b_milli: 500,
+                },
+            ),
+            (
+                "per_channel_mixed",
+                ColorCalibration {
+                    brightness_milli: 75,
+                    contrast_milli: 1180,
+                    gamma_r_milli: 900,
+                    gamma_g_milli: 1100,
+                    gamma_b_milli: 1600,
+                },
+            ),
+        ];
+
+        for (label, cal) in test_cases {
+            let bytes = build_calibration_icc("DP-1", &cal).unwrap();
+            let parsed = verify_and_parse_icc_v2_4(&bytes)
+                .unwrap_or_else(|e| panic!("falha ao reparsear caso '{label}': {e}"));
+
+            assert_eq!(parsed.version, ICC_VERSION_2_4);
+            assert_eq!(&parsed.device_class, b"mntr");
+            assert_eq!(&parsed.color_space, b"RGB ");
+            assert_eq!(&parsed.pcs, b"XYZ ");
+            assert_eq!(&parsed.signature, b"acsp");
+            assert_eq!(parsed.illuminant, (D50_X_FIXED, D50_Y_FIXED, D50_Z_FIXED));
+            assert_eq!(&parsed.creator, b"NVPN");
+            assert!(parsed.desc_ascii.contains("DP-1"));
+            assert_eq!(parsed.cprt_ascii, "nvpanel-rs MIT");
+
+            assert!((parsed.r_xyz.0 + parsed.g_xyz.0 + parsed.b_xyz.0 - parsed.wtpt.0).abs() < 0.001);
+            assert!((parsed.r_xyz.1 + parsed.g_xyz.1 + parsed.b_xyz.1 - parsed.wtpt.1).abs() < 0.001);
+            assert!((parsed.r_xyz.2 + parsed.g_xyz.2 + parsed.b_xyz.2 - parsed.wtpt.2).abs() < 0.001);
+
+            for trc in [&parsed.r_trc, &parsed.g_trc, &parsed.b_trc] {
+                assert_eq!(trc.len(), 256);
+                assert_eq!(trc[0], 0);
+                assert_eq!(trc[255], 65535);
+                for pair in trc.windows(2) {
+                    assert!(
+                        pair[0] <= pair[1],
+                        "curva TRC nao monotonica no caso '{label}'"
+                    );
+                }
+            }
+
+            for (ch_idx, channel) in parsed.vcgt.iter().enumerate() {
+                for (i, pair) in channel.windows(2).enumerate() {
+                    assert!(
+                        pair[0] <= pair[1],
+                        "canal vcgt {ch_idx} decresceu no caso '{label}' indice {i}: {} > {}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_icc_dir_from_env_uses_private_dirs_and_never_falls_back_to_tmp() {
+        assert_eq!(
+            resolve_icc_dir_from_env(
+                Some(OsStr::new("/xdg/data")),
+                Some(OsStr::new("/home/u")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/xdg/data/nvpanel/icc")
+        );
+        assert_eq!(
+            resolve_icc_dir_from_env(
+                None,
+                Some(OsStr::new("/home/u")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/home/u/.local/share/nvpanel/icc")
+        );
+        assert_eq!(
+            resolve_icc_dir_from_env(None, None, Some(OsStr::new("/run/user/1000"))).unwrap(),
+            PathBuf::from("/run/user/1000/nvpanel/icc")
+        );
+        assert!(matches!(
+            resolve_icc_dir_from_env(None, None, Some(OsStr::new(""))),
+            Err(IccError::NoPrivateDir)
+        ));
     }
 }
