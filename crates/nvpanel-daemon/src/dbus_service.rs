@@ -40,6 +40,7 @@ pub struct DaemonState {
     profiles: ProfileStore,
     watchdog: WatchdogConfig,
     polkit: Arc<dyn PolkitAuthorizer>,
+    runtime: tokio::runtime::Handle,
     safe_mode_active: bool,
     safe_mode_reason: String,
     vf_clock_divisor: AtomicU32,
@@ -53,6 +54,7 @@ impl DaemonState {
         profiles: ProfileStore,
         watchdog: WatchdogConfig,
         polkit: Arc<dyn PolkitAuthorizer>,
+        runtime: tokio::runtime::Handle,
         safe_mode_active: bool,
         safe_mode_reason: String,
         vf_clock_divisor: u32,
@@ -64,6 +66,7 @@ impl DaemonState {
             profiles,
             watchdog,
             polkit,
+            runtime,
             safe_mode_active,
             safe_mode_reason,
             vf_clock_divisor: AtomicU32::new(vf_clock_divisor),
@@ -172,7 +175,10 @@ impl DaemonState {
 
         match self.worker.apply_profile(profile).await {
             Ok(()) => {
-                drop(watchdog::schedule_lock_release(
+                // Despacha no `Handle` Tokio injetado para suportar chamadas vindas
+                // da thread `zruntime` do zbus (que nao possui reactor Tokio ativo).
+                drop(watchdog::schedule_lock_release_on(
+                    &self.runtime,
                     self.watchdog.lock_path.clone(),
                     self.watchdog.stabilization_window,
                 ));
@@ -796,6 +802,14 @@ mod tests {
     }
 
     fn setup_fixture(label: &str, polkit: Arc<dyn PolkitAuthorizer>) -> TestFixture {
+        setup_fixture_with_runtime(label, polkit, tokio::runtime::Handle::current())
+    }
+
+    fn setup_fixture_with_runtime(
+        label: &str,
+        polkit: Arc<dyn PolkitAuthorizer>,
+        runtime: tokio::runtime::Handle,
+    ) -> TestFixture {
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -823,6 +837,7 @@ mod tests {
             profiles,
             watchdog,
             polkit,
+            runtime,
             false,
             String::new(),
             2,
@@ -1142,5 +1157,101 @@ mod tests {
         assert!(polkit_policy.contains(ACTION_APPLY_PROFILE));
         assert!(polkit_policy.contains(ACTION_MANAGE_PROFILES));
         assert!(polkit_policy.contains(ACTION_ACQUIRE_LEASE));
+    }
+
+    /// Executor minimo baseado apenas em `std::thread::park`, garantindo ausencia
+    /// total de contexto Tokio para simular a thread `zruntime` do `zbus`.
+    fn block_on_without_tokio<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "teste de regressao deve executar fora de qualquer runtime Tokio"
+        );
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn apply_profile_runs_from_non_tokio_thread_and_releases_lock_without_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("falha ao criar runtime Tokio de teste");
+        let handle = rt.handle().clone();
+
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture_with_runtime("zruntime_apply", polkit, handle);
+        let lock_path = fixture.root_dir.join("applying.lock");
+
+        let join_result = std::thread::spawn(move || {
+            let direct = make_profile("zruntime-direct", 130_000, 50, 150);
+            block_on_without_tokio(fixture.state.apply_profile_as(":1.42", direct))
+                .expect("apply_profile_as deve funcionar sem contexto Tokio na thread chamadora");
+
+            {
+                let st = fixture.hw_state.lock().unwrap();
+                assert_eq!(st.power_limit_mw, 130_000);
+                assert_eq!(st.core_offset_mhz, 50);
+                assert_eq!(st.mem_offset_mhz, 150);
+            }
+
+            std::thread::sleep(Duration::from_millis(160));
+            assert!(
+                !lock_path.exists(),
+                "applying.lock deve ser removido automaticamente apos estabilizacao"
+            );
+
+            // Tambem valida apply_saved_profile_as fora do contexto Tokio
+            let saved = make_profile("zruntime-saved", 110_000, 25, 75);
+            block_on_without_tokio(fixture.state.save_profile_as(":1.42", saved)).unwrap();
+            block_on_without_tokio(
+                fixture
+                    .state
+                    .apply_saved_profile_as(":1.42", "zruntime-saved"),
+            )
+            .expect("apply_saved_profile_as deve funcionar sem contexto Tokio na thread chamadora");
+
+            {
+                let st = fixture.hw_state.lock().unwrap();
+                assert_eq!(st.power_limit_mw, 110_000);
+                assert_eq!(st.core_offset_mhz, 25);
+                assert_eq!(st.mem_offset_mhz, 75);
+            }
+
+            std::thread::sleep(Duration::from_millis(160));
+            assert!(
+                !lock_path.exists(),
+                "applying.lock deve ser removido apos apply_saved_profile_as"
+            );
+
+            block_on_without_tokio(fixture.worker.shutdown()).unwrap();
+        })
+        .join();
+
+        assert!(
+            join_result.is_ok(),
+            "thread sem contexto Tokio entrou em panico ao aplicar perfil no DaemonState"
+        );
     }
 }

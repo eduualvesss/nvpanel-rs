@@ -68,6 +68,7 @@ fn run_reset_mode() {
 }
 
 async fn run_daemon() -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
     let watchdog_cfg = WatchdogConfig::default();
     let profiles = ProfileStore::default();
 
@@ -102,7 +103,8 @@ async fn run_daemon() -> Result<()> {
                         match worker.apply_profile(boot_profile.clone()).await {
                             Ok(()) => {
                                 initial_base_profile = boot_profile;
-                                drop(watchdog::schedule_lock_release(
+                                drop(watchdog::schedule_lock_release_on(
+                                    &runtime,
                                     watchdog_cfg.lock_path.clone(),
                                     watchdog_cfg.stabilization_window,
                                 ));
@@ -150,6 +152,7 @@ async fn run_daemon() -> Result<()> {
         profiles,
         watchdog_cfg,
         polkit,
+        runtime,
         safe_mode_active,
         safe_mode_reason,
         vf_clock_divisor,

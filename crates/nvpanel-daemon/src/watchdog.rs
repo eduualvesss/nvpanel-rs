@@ -162,17 +162,34 @@ pub fn release_apply_lock(lock_path: &Path) -> Result<(), WatchdogError> {
     }
 }
 
-/// Agenda a remocao assincrona de `applying.lock` apos a janela de estabilizacao.
-pub fn schedule_lock_release(
+/// Agenda a remocao assincrona de `applying.lock` apos a janela de estabilizacao
+/// usando um `Handle` Tokio explicito, permitindo chamadas seguras a partir de
+/// threads fora do Tokio (como `zruntime` do `zbus`).
+pub fn schedule_lock_release_on(
+    handle: &tokio::runtime::Handle,
     lock_path: PathBuf,
     stabilization_window: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    handle.spawn(async move {
         tokio::time::sleep(stabilization_window).await;
         if let Err(err) = release_apply_lock(&lock_path) {
             error!("falha ao liberar lock do watchdog apos estabilizacao: {err}");
         }
     })
+}
+
+/// Agenda a remocao assincrona de `applying.lock` no runtime Tokio atual.
+/// Requer contexto Tokio ativo na thread chamadora; para chamadas vindas de
+/// threads externas (ex.: `zruntime`), use `schedule_lock_release_on`.
+pub fn schedule_lock_release(
+    lock_path: PathBuf,
+    stabilization_window: Duration,
+) -> tokio::task::JoinHandle<()> {
+    schedule_lock_release_on(
+        &tokio::runtime::Handle::current(),
+        lock_path,
+        stabilization_window,
+    )
 }
 
 #[cfg(test)]
@@ -274,5 +291,47 @@ mod tests {
         release_apply_lock(&lock_path).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_lock_release_on_removes_lock_from_non_tokio_thread_without_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("falha ao criar runtime Tokio de teste");
+        let handle = rt.handle().clone();
+
+        let dir = temp_test_dir("lock_release_non_tokio");
+        let lock_path = dir.join("applying.lock");
+        acquire_apply_lock(&lock_path).unwrap();
+        assert!(lock_path.exists());
+
+        let lock_path_thread = lock_path.clone();
+        let join_result = std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "thread de teste nao deve ter contexto Tokio ativo"
+            );
+
+            let _task = schedule_lock_release_on(
+                &handle,
+                lock_path_thread.clone(),
+                Duration::from_millis(50),
+            );
+
+            std::thread::sleep(Duration::from_millis(160));
+            assert!(
+                !lock_path_thread.exists(),
+                "applying.lock deve ser removido apos janela de estabilizacao"
+            );
+        })
+        .join();
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            join_result.is_ok(),
+            "thread sem contexto Tokio entrou em panico ao agendar liberacao do lock"
+        );
     }
 }
