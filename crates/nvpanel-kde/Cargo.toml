@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 nvpanel-core.workspace = true
+nvpanel-nvkms.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 serde.workspace = true

@@ -2,7 +2,8 @@
 
 use crate::kde_proxy::connect_kde;
 use anyhow::{bail, Context, Result};
-use nvpanel_core::{ColorProfileTarget, CustomModeRequest, TimingStandard};
+use nvpanel_core::{ColorProfileTarget, CustomModeRequest, DisplayModeInfo, TimingStandard};
+use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayCommand {
@@ -225,8 +226,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                     }
                 );
                 println!("Digital Vibrance: {}", out.vibrance);
-                println!("Modos ({}):", out.modes.len());
-                for mode in &out.modes {
+                let modes = sort_display_modes(&out.modes);
+                println!("Modos ({}):", modes.len());
+                for mode in modes {
                     let mut flags = Vec::new();
                     if mode.is_current {
                         flags.push("atual");
@@ -399,6 +401,21 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
     }
 }
 
+fn compare_mode_ids(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u32>(), b.parse::<u32>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb).then_with(|| a.cmp(b)),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+pub(crate) fn sort_display_modes(modes: &[DisplayModeInfo]) -> Vec<&DisplayModeInfo> {
+    let mut ordered: Vec<&DisplayModeInfo> = modes.iter().collect();
+    ordered.sort_by(|a, b| compare_mode_ids(&a.id, &b.id));
+    ordered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +548,37 @@ mod tests {
         assert!(parse_display_args(&s(&["set-icc", "DP-1", "p3", "/a.icc"])).is_err());
         assert!(parse_display_args(&s(&["set-icc", "DP-1", "sdr", "--unknown"])).is_err());
         assert!(parse_display_args(&s(&["set-vibrance", "DP-1", "abc"])).is_err());
+    }
+
+    #[test]
+    fn sort_display_modes_orders_numerically_with_lexicographical_fallback() {
+        let make_mode = |id: &str| DisplayModeInfo {
+            id: id.to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            is_current: false,
+            is_preferred: false,
+            is_custom: false,
+        };
+
+        let modes = vec![
+            make_mode("10"),
+            make_mode("custom-b"),
+            make_mode("2"),
+            make_mode("1"),
+            make_mode("20"),
+            make_mode("custom-a"),
+            make_mode("9"),
+        ];
+
+        let sorted_ids: Vec<&str> = sort_display_modes(&modes)
+            .into_iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            sorted_ids,
+            vec!["1", "2", "9", "10", "20", "custom-a", "custom-b"]
+        );
     }
 }

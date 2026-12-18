@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use nvpanel_core::dbus::{KDE_BUS_NAME, KDE_OBJECT_PATH};
-use nvpanel_kde::color::{ColorController, StubNvkmsBackend};
+use nvpanel_kde::color::{ColorController, RealNvkmsBackend, VibranceBackend};
 use nvpanel_kde::dbus_service::{KdeService, KdeState};
 use nvpanel_kde::kscreen::{KScreenBridge, RealKScreenRunner};
 use nvpanel_kde::rollback::{DisplayRollbackManager, DEFAULT_ROLLBACK_TIMEOUT};
@@ -24,7 +24,21 @@ async fn main() -> Result<()> {
         DEFAULT_ROLLBACK_TIMEOUT,
         runtime,
     ));
-    let color = ColorController::new(Arc::new(StubNvkmsBackend::new()));
+    let nvkms_backend = Arc::new(RealNvkmsBackend::probe_or_fallback());
+    if nvkms_backend.is_available() {
+        info!(
+            abi_status = %nvkms_backend.abi_status(),
+            driver_version = %nvkms_backend.driver_version(),
+            "backend nativo nvpanel-nvkms inicializado"
+        );
+    } else {
+        warn!(
+            abi_status = %nvkms_backend.abi_status(),
+            driver_version = %nvkms_backend.driver_version(),
+            "backend nativo nvpanel-nvkms indisponivel; operando em modo fallback seguro"
+        );
+    }
+    let color = ColorController::new(nvkms_backend);
     let state = Arc::new(KdeState::new(bridge, rollback, color));
 
     let connection = Connection::session()

@@ -1,9 +1,11 @@
-//! Abstracao de backend de cor / Digital Vibrance pronta para receber
-//! `nvpanel-nvkms` na Fase 2B sem acoplamento direto em `nvpanel-kde`.
+//! Abstracao de backend de cor / Digital Vibrance e integracao real com
+//! `nvpanel-nvkms` (`/dev/nvidia-modeset`, sem root) com fallback seguro de ABI.
 
 use nvpanel_core::{validate_output_name, validate_vibrance, CoreError};
+use nvpanel_nvkms::{NvkmsClient, NvkmsError, NvkmsProbeResult};
 use std::sync::Arc;
 use thiserror::Error;
+use tracing::warn;
 
 pub const STUB_ABI_STATUS: &str = "pending_phase_2b_headers";
 
@@ -11,9 +13,7 @@ pub const STUB_ABI_STATUS: &str = "pending_phase_2b_headers";
 pub enum ColorError {
     #[error(transparent)]
     Core(#[from] CoreError),
-    #[error(
-        "backend nativo de Digital Vibrance indisponivel (aguardando Fase 2B / nvpanel-nvkms)"
-    )]
+    #[error("backend nativo de Digital Vibrance (nvpanel-nvkms) indisponivel")]
     BackendUnavailable,
     #[error("saida de video desconhecida no backend de cor: {0}")]
     UnknownOutput(String),
@@ -29,8 +29,134 @@ pub trait VibranceBackend: Send + Sync {
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError>;
 }
 
-/// Backend stub seguro da Fase 2A enquanto os ioctls de `/dev/nvidia-modeset`
-/// com headers exatos do ramo `580xx` sao implementados na Fase 2B.
+/// Backend nativo de Digital Vibrance baseado em `nvpanel-nvkms` sobre
+/// `/dev/nvidia-modeset` (sem root) com degradacao segura caso a ABI divirja
+/// ou o dispositivo esteja indisponivel.
+pub struct RealNvkmsBackend {
+    client: Option<NvkmsClient>,
+    abi_status: String,
+    driver_version: String,
+}
+
+impl RealNvkmsBackend {
+    /// Sonda a ABI do driver e a abertura/enumeracao somente leitura de
+    /// `/dev/nvidia-modeset` sem nunca entrar em panico.
+    pub fn probe_or_fallback() -> Self {
+        let probe = NvkmsClient::probe();
+        if !probe.is_ok() {
+            return Self::from_probe_failure(probe);
+        }
+
+        match NvkmsClient::open() {
+            Ok(client) => Self {
+                client: Some(client),
+                abi_status: probe.status_message,
+                driver_version: probe.active_version,
+            },
+            Err(NvkmsError::AbiMismatch { expected, actual }) => Self {
+                client: None,
+                abi_status: format!("abi_mismatch: expected {expected}, found {actual}"),
+                driver_version: actual,
+            },
+            Err(NvkmsError::DeviceOpenFailed { path, source }) => Self {
+                client: None,
+                abi_status: format!("device_unavailable: {}: {source}", path.display()),
+                driver_version: probe.active_version,
+            },
+            Err(err) => Self {
+                client: None,
+                abi_status: format!("alloc_failed: {err}"),
+                driver_version: probe.active_version,
+            },
+        }
+    }
+
+    /// Constroi explicitamente um backend degradado a partir de uma sonda com falha
+    /// (ex: divergencia de ABI ou dispositivo ausente).
+    pub fn from_probe_failure(probe: NvkmsProbeResult) -> Self {
+        Self {
+            client: None,
+            abi_status: probe.status_message,
+            driver_version: probe.active_version,
+        }
+    }
+
+    /// Constroi um backend ativo a partir de um `NvkmsClient` ja validado.
+    pub fn from_client(client: NvkmsClient, driver_version: impl Into<String>) -> Self {
+        Self {
+            client: Some(client),
+            abi_status: String::from("ok"),
+            driver_version: driver_version.into(),
+        }
+    }
+}
+
+impl VibranceBackend for RealNvkmsBackend {
+    fn is_available(&self) -> bool {
+        self.client.is_some()
+    }
+
+    fn abi_status(&self) -> &str {
+        &self.abi_status
+    }
+
+    fn driver_version(&self) -> &str {
+        &self.driver_version
+    }
+
+    fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError> {
+        validate_output_name(output_name)?;
+        let Some(client) = &self.client else {
+            return Ok(0);
+        };
+
+        match client.get_digital_vibrance(output_name) {
+            Ok(value) => Ok(value),
+            Err(NvkmsError::OutputNotFound(_)) => {
+                warn!(
+                    output = %output_name,
+                    "saida de video nao encontrada no NVKMS; retornando vibrance 0"
+                );
+                Ok(0)
+            }
+            Err(NvkmsError::AttributeUnsupported { .. }) => {
+                warn!(
+                    output = %output_name,
+                    "atributo Digital Vibrance indisponivel nesta saida NVKMS; retornando 0"
+                );
+                Ok(0)
+            }
+            Err(err) => {
+                warn!(
+                    output = %output_name,
+                    "falha ao consultar Digital Vibrance no NVKMS; retornando 0: {err}"
+                );
+                Ok(0)
+            }
+        }
+    }
+
+    fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
+        validate_output_name(output_name)?;
+        validate_vibrance(value)?;
+        let Some(client) = &self.client else {
+            return Err(ColorError::BackendUnavailable);
+        };
+
+        client
+            .set_digital_vibrance(output_name, value)
+            .map_err(|err| match err {
+                NvkmsError::OutputNotFound(out) => ColorError::UnknownOutput(out),
+                NvkmsError::VibranceOutOfRange { value, .. } => {
+                    ColorError::Core(CoreError::InvalidVibrance(value))
+                }
+                NvkmsError::AbiMismatch { .. } => ColorError::BackendUnavailable,
+                other => ColorError::BackendFailed(other.to_string()),
+            })
+    }
+}
+
+/// Backend stub seguro preservado para testes existentes.
 #[derive(Debug, Default)]
 pub struct StubNvkmsBackend;
 
@@ -103,7 +229,9 @@ impl ColorController {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use nvpanel_nvkms::{ffi, NvkmsAbiState, NvkmsTransport, NVKMS_HEADER_VERSION};
     use std::collections::HashMap;
+    use std::mem::size_of;
     use std::sync::Mutex;
 
     pub(crate) struct MockVibranceBackend {
@@ -154,6 +282,172 @@ pub(crate) mod tests {
                 .insert(output_name.to_owned(), value);
             Ok(())
         }
+    }
+
+    struct SingleOutputMockTransport {
+        vibrance: Mutex<i64>,
+    }
+
+    impl SingleOutputMockTransport {
+        fn new(initial: i64) -> Self {
+            Self {
+                vibrance: Mutex::new(initial),
+            }
+        }
+    }
+
+    fn cast_payload<T>(payload: &mut [u8]) -> &mut T {
+        assert_eq!(payload.len(), size_of::<T>());
+        // SAFETY: nos testes o payload corresponde exatamente ao tipo `T` vindo de `ioctl_typed`.
+        unsafe { &mut *payload.as_mut_ptr().cast::<T>() }
+    }
+
+    impl NvkmsTransport for SingleOutputMockTransport {
+        fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+            match cmd {
+                ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                    let params = cast_payload::<ffi::NvKmsAllocDeviceParams>(payload);
+                    params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                    params.reply.deviceHandle = 1;
+                    params.reply.numDisps = 1;
+                    params.reply.dispHandles[0] = 10;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_FREE_DEVICE => Ok(()),
+                ffi::NVKMS_IOCTL_QUERY_DISP => {
+                    let params = cast_payload::<ffi::NvKmsQueryDispParams>(payload);
+                    params.reply.validDpys.opaqueDpyIdList = 0x100;
+                    params.reply.numConnectors = 1;
+                    params.reply.connectorHandles[0] = 100;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA => {
+                    let params = cast_payload::<ffi::NvKmsQueryConnectorStaticDataParams>(payload);
+                    params.reply.dpyId.opaqueDpyId = 0x100;
+                    params.reply.type_ = ffi::NVKMS_CONNECTOR_TYPE_DP;
+                    params.reply.typeIndex = 0;
+                    params.reply.physicalIndex = 0;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA => {
+                    let params = cast_payload::<ffi::NvKmsQueryConnectorDynamicDataParams>(payload);
+                    params.reply.detectComplete = 1;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
+                    let params = cast_payload::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                    params.reply.connectorHandle = 100;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
+                    let params = cast_payload::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                    params.reply.connected = 1;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
+                    let params =
+                        cast_payload::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                    params.reply.common.readable = 1;
+                    params.reply.common.writable = 1;
+                    params.reply.common.type_ = ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE;
+                    params.reply.common.u.range.min = -1024;
+                    params.reply.common.u.range.max = 1023;
+                    Ok(())
+                }
+                ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => {
+                    let params = cast_payload::<ffi::NvKmsGetDpyAttributeParams>(payload);
+                    if params.request.attribute == ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE {
+                        params.reply.value = *self.vibrance.lock().unwrap();
+                        Ok(())
+                    } else {
+                        Err(NvkmsError::IoctlFailed {
+                            cmd,
+                            errno: 1,
+                            message: String::from("unsupported"),
+                        })
+                    }
+                }
+                ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE => {
+                    let params = cast_payload::<ffi::NvKmsSetDpyAttributeParams>(payload);
+                    *self.vibrance.lock().unwrap() = params.request.value;
+                    Ok(())
+                }
+                other => panic!("cmd inesperado no mock: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn real_nvkms_backend_degrades_safely_on_abi_mismatch() {
+        let probe = NvkmsProbeResult {
+            expected_version: NVKMS_HEADER_VERSION.to_owned(),
+            active_version: String::from("590.10.01"),
+            state: NvkmsAbiState::AbiMismatch,
+            status_message: format!(
+                "abi_mismatch: expected {NVKMS_HEADER_VERSION}, found 590.10.01"
+            ),
+            display_count: 0,
+        };
+
+        let backend = RealNvkmsBackend::from_probe_failure(probe);
+        assert!(!backend.is_available());
+        assert_eq!(
+            backend.abi_status(),
+            format!("abi_mismatch: expected {NVKMS_HEADER_VERSION}, found 590.10.01")
+        );
+        assert_eq!(backend.driver_version(), "590.10.01");
+        assert_eq!(backend.get_vibrance("DP-1").unwrap(), 0);
+        assert!(matches!(
+            backend.set_vibrance("DP-1", 100),
+            Err(ColorError::BackendUnavailable)
+        ));
+        assert!(matches!(
+            backend.set_vibrance("DP-1", 2000),
+            Err(ColorError::Core(CoreError::InvalidVibrance(2000)))
+        ));
+    }
+
+    #[test]
+    fn real_nvkms_backend_degrades_safely_when_device_unavailable() {
+        let probe = NvkmsProbeResult {
+            expected_version: NVKMS_HEADER_VERSION.to_owned(),
+            active_version: String::new(),
+            state: NvkmsAbiState::DeviceUnavailable,
+            status_message: String::from("device_unavailable: /dev/nvidia-modeset ausente"),
+            display_count: 0,
+        };
+
+        let backend = RealNvkmsBackend::from_probe_failure(probe);
+        assert!(!backend.is_available());
+        assert!(backend.abi_status().starts_with("device_unavailable:"));
+        assert_eq!(backend.driver_version(), "");
+        assert_eq!(backend.get_vibrance("DP-1").unwrap(), 0);
+        assert!(matches!(
+            backend.set_vibrance("DP-1", 0),
+            Err(ColorError::BackendUnavailable)
+        ));
+    }
+
+    #[test]
+    fn real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output() {
+        let client = NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(64)), vec![0]);
+        let backend = RealNvkmsBackend::from_client(client, NVKMS_HEADER_VERSION);
+
+        assert!(backend.is_available());
+        assert_eq!(backend.abi_status(), "ok");
+        assert_eq!(backend.driver_version(), NVKMS_HEADER_VERSION);
+
+        assert_eq!(backend.get_vibrance("DP-1").unwrap(), 64);
+        // Saida ausente no NVKMS retorna 0 sem quebrar `list_outputs`.
+        assert_eq!(backend.get_vibrance("HDMI-A-9").unwrap(), 0);
+
+        backend.set_vibrance("DP-1", 320).unwrap();
+        assert_eq!(backend.get_vibrance("DP-1").unwrap(), 320);
+
+        assert!(matches!(
+            backend.set_vibrance("HDMI-A-9", 100),
+            Err(ColorError::UnknownOutput(out)) if out == "HDMI-A-9"
+        ));
     }
 
     #[test]

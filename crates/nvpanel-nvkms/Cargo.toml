@@ -2,3 +2,11 @@
 name = "nvpanel-nvkms"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true

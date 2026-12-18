@@ -31,5 +31,7 @@ tokio = { version = "1.42", features = ["full"] }
 zbus = "6.6"
 nvml-wrapper = "0.13"
 libloading = "0.9"
+libc = "0.2"
+bindgen = "0.71"
 iced = { version = "0.13", features = ["canvas", "tokio"] }
 
