@@ -4,7 +4,8 @@ use anyhow::{bail, Context, Result};
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH};
 use nvpanel_core::GpuProfile;
 use nvpanel_daemon::dbus_service::{
-    spawn_login1_resume_watcher, spawn_name_owner_watcher_with_shutdown, DaemonService, DaemonState,
+    spawn_login1_resume_watcher_with_address, spawn_name_owner_watcher_with_shutdown,
+    DaemonService, DaemonState, DaemonStateConfig,
 };
 use nvpanel_daemon::hw::backend::GpuBackend;
 use nvpanel_daemon::hw::nvml::RealGpuBackend;
@@ -129,16 +130,64 @@ fn run_reset_mode() {
 
 async fn run_daemon() -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
-    let watchdog_cfg = WatchdogConfig::default();
-    let profiles = ProfileStore::default();
+
+    #[cfg(feature = "test-backend")]
+    let (watchdog_cfg, profiles, test_bus_address): (WatchdogConfig, ProfileStore, Option<String>) = {
+        let mut watchdog_cfg = WatchdogConfig::default();
+        let mut profiles = ProfileStore::default();
+        if let Ok(lock_path) = std::env::var("NVPANEL_TEST_LOCK_PATH") {
+            if !lock_path.trim().is_empty() {
+                watchdog_cfg.lock_path = PathBuf::from(lock_path);
+            }
+        }
+        let test_boot_path = std::env::var("NVPANEL_TEST_BOOT_PROFILE_PATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        let test_profiles_dir = std::env::var("NVPANEL_TEST_PROFILES_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        if let Some(ref boot_path) = test_boot_path {
+            watchdog_cfg.boot_profile_path = boot_path.clone();
+        }
+        if test_boot_path.is_some() || test_profiles_dir.is_some() {
+            let profiles_dir = test_profiles_dir
+                .unwrap_or_else(|| PathBuf::from(nvpanel_daemon::profiles::DEFAULT_PROFILES_DIR));
+            profiles = ProfileStore::new(profiles_dir, watchdog_cfg.boot_profile_path.clone());
+        }
+        let bus_addr = std::env::var("NVPANEL_TEST_BUS_ADDRESS")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        (watchdog_cfg, profiles, bus_addr)
+    };
+    #[cfg(not(feature = "test-backend"))]
+    let (watchdog_cfg, profiles, test_bus_address): (WatchdogConfig, ProfileStore, Option<String>) =
+        (WatchdogConfig::default(), ProfileStore::default(), None);
 
     let boot_plan = watchdog::resolve_boot_startup(&watchdog_cfg, &profiles);
-    let safe_mode_active = boot_plan.safe_mode_active;
-    let safe_mode_reason = boot_plan.safe_mode_reason;
+    #[cfg(feature = "test-backend")]
+    let (safe_mode_active, safe_mode_reason) = {
+        let mut active = boot_plan.safe_mode_active;
+        let mut reason = boot_plan.safe_mode_reason;
+        if let Ok(force_val) = std::env::var("NVPANEL_TEST_SAFE_MODE_FORCE") {
+            let trimmed = force_val.trim();
+            if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
+                active = true;
+                reason = if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                    String::from("forcado via NVPANEL_TEST_SAFE_MODE_FORCE")
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+        }
+        (active, reason)
+    };
+    #[cfg(not(feature = "test-backend"))]
+    let (safe_mode_active, safe_mode_reason) =
+        (boot_plan.safe_mode_active, boot_plan.safe_mode_reason);
 
-    let backend = RealGpuBackend::new(0).context("falha ao inicializar RealGpuBackend na GPU 0")?;
-    let worker = HardwareWorkerHandle::try_spawn(backend)
-        .context("falha ao iniciar thread dedicada nvpanel-hw-worker")?;
+    let worker = spawn_hw_worker()?;
 
     let vf_clock_divisor = match worker.read_vf_curve().await {
         Ok(reading) => reading.clock_domain_divisor,
@@ -178,22 +227,28 @@ async fn run_daemon() -> Result<()> {
         }
     }
 
-    let connection = Connection::system()
-        .await
-        .context("falha ao conectar no System D-Bus")?;
+    let connection = match test_bus_address.as_deref() {
+        Some(addr) => zbus::connection::Builder::address(addr)
+            .build()
+            .await
+            .with_context(|| format!("falha ao conectar no D-Bus privado {addr}"))?,
+        None => Connection::system()
+            .await
+            .context("falha ao conectar no System D-Bus")?,
+    };
     let polkit = Arc::new(RealPolkitAuthorizer::new(connection.clone()));
 
-    let state = Arc::new(DaemonState::new(
-        worker.clone(),
-        initial_base_profile,
+    let state = Arc::new(DaemonState::new(DaemonStateConfig {
+        worker: worker.clone(),
+        base_profile: initial_base_profile,
         profiles,
-        watchdog_cfg,
+        watchdog: watchdog_cfg,
         polkit,
         runtime,
         safe_mode_active,
         safe_mode_reason,
         vf_clock_divisor,
-    ));
+    }));
 
     if boot_lock_active {
         state.schedule_boot_lock_release();
@@ -212,7 +267,8 @@ async fn run_daemon() -> Result<()> {
         Arc::clone(&state),
         shutdown_rx.clone(),
     );
-    let resume_watcher_handle = spawn_login1_resume_watcher(Arc::clone(&state), shutdown_rx);
+    let resume_watcher_handle =
+        spawn_login1_resume_watcher_with_address(Arc::clone(&state), shutdown_rx, test_bus_address);
 
     connection
         .request_name(DAEMON_BUS_NAME)
@@ -234,6 +290,29 @@ async fn run_daemon() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn spawn_hw_worker() -> Result<HardwareWorkerHandle> {
+    #[cfg(feature = "test-backend")]
+    {
+        use nvpanel_daemon::hw::test_backend::{
+            FaultInjectingBackend, ENV_TEST_BACKEND_CONFIG, ENV_TEST_USE_FAKE_HW,
+        };
+        let use_fake_flag = std::env::var(ENV_TEST_USE_FAKE_HW).ok().as_deref() == Some("1");
+        let has_config = std::env::var(ENV_TEST_BACKEND_CONFIG)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if use_fake_flag || has_config {
+            info!("iniciando FaultInjectingBackend (feature = test-backend)");
+            let backend = FaultInjectingBackend::from_env();
+            return HardwareWorkerHandle::try_spawn(backend)
+                .context("falha ao iniciar thread dedicada nvpanel-hw-worker (test-backend)");
+        }
+    }
+
+    let backend = RealGpuBackend::new(0).context("falha ao inicializar RealGpuBackend na GPU 0")?;
+    HardwareWorkerHandle::try_spawn(backend)
+        .context("falha ao iniciar thread dedicada nvpanel-hw-worker")
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {

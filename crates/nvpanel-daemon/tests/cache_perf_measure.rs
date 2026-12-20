@@ -5,7 +5,7 @@ mod common;
 
 use common::{AllowAllPolkit, IntegrationMockBackend, TempWorkDir};
 use nvpanel_core::GpuProfile;
-use nvpanel_daemon::dbus_service::DaemonState;
+use nvpanel_daemon::dbus_service::{DaemonState, DaemonStateConfig};
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::profiles::ProfileStore;
 use nvpanel_daemon::watchdog::WatchdogConfig;
@@ -54,17 +54,17 @@ async fn measure_telemetry_cache_hit_allocations_and_latency() {
         boot_profile_path: workdir.path().join("boot.toml"),
         stabilization_window: Duration::from_millis(40),
     };
-    let state = DaemonState::new(
-        worker.clone(),
-        GpuProfile::stock_default(),
+    let state = DaemonState::new(DaemonStateConfig {
+        worker: worker.clone(),
+        base_profile: GpuProfile::stock_default(),
         profiles,
         watchdog,
-        Arc::new(AllowAllPolkit),
-        tokio::runtime::Handle::current(),
-        false,
-        String::new(),
-        2,
-    );
+        polkit: Arc::new(AllowAllPolkit),
+        runtime: tokio::runtime::Handle::current(),
+        safe_mode_active: false,
+        safe_mode_reason: String::new(),
+        vf_clock_divisor: 2,
+    });
 
     // Popula o cache com uma leitura inicial (miss).
     let _ = state.get_telemetry().await.expect("cache prime deve ter sucesso");

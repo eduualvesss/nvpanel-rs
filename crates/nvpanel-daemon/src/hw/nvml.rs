@@ -40,7 +40,7 @@ impl RealGpuBackend {
     pub fn new(gpu_index: u32) -> Result<Self, HwError> {
         let nvml = Nvml::init().map_err(|err| HwError::Nvml(err.to_string()))?;
         // Valida que o indice existe antes de aceitar o backend.
-        let _ = nvml
+        let _dev = nvml
             .device_by_index(gpu_index)
             .map_err(|err| HwError::Nvml(err.to_string()))?;
 
@@ -67,6 +67,23 @@ impl RealGpuBackend {
         self.nvml
             .device_by_index(self.gpu_index)
             .map_err(|err| HwError::Nvml(err.to_string()))
+    }
+
+    fn read_reference_max_clock_khz(&self) -> Option<u32> {
+        let dev = match self.device() {
+            Ok(dev) => dev,
+            Err(err) => {
+                warn!("NVML falha ao obter device para referencia de clock V/F: {err}");
+                return None;
+            }
+        };
+        match dev.max_clock_info(Clock::Graphics) {
+            Ok(mhz) => Some(mhz.saturating_mul(1000)),
+            Err(err) => {
+                warn!("NVML falha ao ler max_clock_info(Graphics) para referencia V/F: {err}");
+                None
+            }
+        }
     }
 }
 
@@ -255,11 +272,7 @@ impl GpuBackend for RealGpuBackend {
     }
 
     fn read_vf_curve(&mut self) -> Result<VfCurveReading, HwError> {
-        let reference_max_clock_khz = self
-            .device()
-            .ok()
-            .and_then(|dev| dev.max_clock_info(Clock::Graphics).ok())
-            .map(|mhz| mhz.saturating_mul(1000));
+        let reference_max_clock_khz = self.read_reference_max_clock_khz();
 
         let nvapi = self.nvapi.as_ref().ok_or(HwError::NvApiUnavailable)?;
         nvapi
@@ -361,11 +374,7 @@ impl GpuBackend for RealGpuBackend {
         if !crate::hw::nvapi::VF_WRITE_VALIDATED {
             return Err(HwError::VfWriteNotValidated);
         }
-        let reference_max_clock_khz = self
-            .device()
-            .ok()
-            .and_then(|dev| dev.max_clock_info(Clock::Graphics).ok())
-            .map(|mhz| mhz.saturating_mul(1000));
+        let reference_max_clock_khz = self.read_reference_max_clock_khz();
         let nvapi = self.nvapi.as_ref().ok_or(HwError::NvApiUnavailable)?;
         nvapi
             .apply_vf_point_offsets(

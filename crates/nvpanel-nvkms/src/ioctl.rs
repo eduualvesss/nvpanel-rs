@@ -50,8 +50,8 @@ pub(crate) fn ioctl_typed<T>(
     params: &mut T,
 ) -> Result<(), NvkmsError> {
     let len = size_of::<T>();
-    // SAFETY: `params` e uma referencia mutavel exclusiva valida para `size_of::<T>()` bytes
-    // totalmente inicializados (struct FFI C alocada zerada).
+    // SAFETY: `params` e uma referencia mutavel exclusiva valida e alinhada para
+    // `size_of::<T>()` bytes totalmente inicializados (struct FFI C alocada via `zeroed_box`).
     let bytes = unsafe { std::slice::from_raw_parts_mut((params as *mut T).cast::<u8>(), len) };
     transport.ioctl_raw(cmd, bytes)
 }
@@ -95,7 +95,7 @@ impl NvkmsTransport for RealNvkmsDevice {
         let mut wrapper = ffi::NvKmsIoctlParams {
             cmd,
             size: payload_len,
-            address: payload.as_mut_ptr() as u64,
+            address: payload.as_mut_ptr() as usize as u64,
         };
 
         loop {

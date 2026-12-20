@@ -93,6 +93,11 @@ pub enum NvApiError {
         min_khz: i32,
         max_khz: i32,
     },
+    #[error("falha ao aplicar offsets V/F ({apply_status}) e falha no rollback ({rollback_status})")]
+    RollbackFailed {
+        apply_status: String,
+        rollback_status: String,
+    },
 }
 
 /// Handle RAII somente leitura para consultas NvAPI.
@@ -286,7 +291,14 @@ impl NvApi {
 
         if let Err(err) = self.clock_client_clk_vf_points_set_control(handle, next.as_mut()) {
             let mut rollback = snapshot;
-            let _ = self.clock_client_clk_vf_points_set_control(handle, rollback.as_mut());
+            if let Err(rollback_err) =
+                self.clock_client_clk_vf_points_set_control(handle, rollback.as_mut())
+            {
+                return Err(NvApiError::RollbackFailed {
+                    apply_status: err.to_string(),
+                    rollback_status: rollback_err.to_string(),
+                });
+            }
             return Err(err);
         }
         Ok(())
@@ -409,7 +421,7 @@ impl NvApi {
             unsafe { transmute(ptr) };
 
         // SAFETY: `handle` foi obtido via `NvAPI_EnumPhysicalGPUs` e `data` aponta
-        // para struct valida alocada na heap com `version` compativel.
+        // para struct valida alocada na heap com tamanho/alinhamento C e `version` compativel.
         let status = unsafe { query_fn(handle, data) };
         check_status(name, status)
     }
@@ -419,7 +431,10 @@ impl Drop for NvApi {
     fn drop(&mut self) {
         // SAFETY: `Drop::drop` roda antes do drop dos campos da struct, portanto
         // `_lib` ainda esta carregada quando `unload_fn` e chamada.
-        let _ = unsafe { (self.unload_fn)() };
+        let status = unsafe { (self.unload_fn)() };
+        if status != 0 {
+            tracing::warn!("NvAPI_Unload retornou status {status} (0x{status:08x}) no Drop");
+        }
     }
 }
 
@@ -677,8 +692,13 @@ pub struct ClockClientClkVfPointControlProgV1 {
     pub freq_offset_khz: i32,
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "size_of::<T>() e version sao validados contra u32::MAX/u16::MAX antes do cast"
+)]
 const fn make_version<T>(version: usize) -> u32 {
+    assert!(mem::size_of::<T>() <= u32::MAX as usize);
+    assert!(version <= u16::MAX as usize);
     (mem::size_of::<T>() | (version << 16)) as u32
 }
 
@@ -974,6 +994,7 @@ mod tests {
             .or_else(|| reading_before.points.first())
             .expect("curva V/F vazia")
             .index;
+        // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
         let orig_raw_offset = unsafe { original_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
         println!(
             "VF WRITE SMOKE: divisor={}x target_idx={target_idx} orig_raw_offset_khz={orig_raw_offset}",
@@ -1019,6 +1040,7 @@ mod tests {
         let after_ctrl = api
             .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
             .expect("GetControl pos-escrita falhou");
+        // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
         let after_raw_offset =
             unsafe { after_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
         println!("VF WRITE SMOKE: after_raw_offset_khz={after_raw_offset}");

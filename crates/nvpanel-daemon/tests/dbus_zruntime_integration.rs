@@ -8,7 +8,9 @@ use nvpanel_core::{
     CoreMode, CoreTuning, FanCurveConfig, FanMode, FanTarget, GpuProfile, GpuTelemetry, LeaseInfo,
     SystemDiagnostics, VfPoint,
 };
-use nvpanel_daemon::dbus_service::{spawn_name_owner_watcher, DaemonService, DaemonState};
+use nvpanel_daemon::dbus_service::{
+    spawn_name_owner_watcher, DaemonService, DaemonState, DaemonStateConfig,
+};
 use nvpanel_daemon::hw::backend::{FanSnapshot, GpuBackend, GpuLimits, HardwareSnapshot, HwError};
 use nvpanel_daemon::hw::nvapi::VfCurveReading;
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
@@ -346,17 +348,17 @@ async fn daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
         stabilization_window: Duration::from_millis(50),
     };
 
-    let state = Arc::new(DaemonState::new(
-        worker.clone(),
-        GpuProfile::stock_default(),
+    let state = Arc::new(DaemonState::new(DaemonStateConfig {
+        worker: worker.clone(),
+        base_profile: GpuProfile::stock_default(),
         profiles,
         watchdog,
-        Arc::new(AllowAllPolkit),
-        tokio::runtime::Handle::current(),
-        false,
-        String::new(),
-        2,
-    ));
+        polkit: Arc::new(AllowAllPolkit),
+        runtime: tokio::runtime::Handle::current(),
+        safe_mode_active: false,
+        safe_mode_reason: String::new(),
+        vf_clock_divisor: 2,
+    }));
 
     let server_conn = zbus::connection::Builder::address(bus.address())
         .serve_at(DAEMON_OBJECT_PATH, DaemonService::new(Arc::clone(&state)))
@@ -523,17 +525,17 @@ async fn concurrent_burst_cache_invalidation_lease_limits_and_transactional_roll
         stabilization_window: Duration::from_millis(60),
     };
 
-    let state = Arc::new(DaemonState::new(
-        worker.clone(),
-        GpuProfile::stock_default(),
+    let state = Arc::new(DaemonState::new(DaemonStateConfig {
+        worker: worker.clone(),
+        base_profile: GpuProfile::stock_default(),
         profiles,
         watchdog,
-        Arc::new(AllowAllPolkit),
-        tokio::runtime::Handle::current(),
-        false,
-        String::new(),
-        2,
-    ));
+        polkit: Arc::new(AllowAllPolkit),
+        runtime: tokio::runtime::Handle::current(),
+        safe_mode_active: false,
+        safe_mode_reason: String::new(),
+        vf_clock_divisor: 2,
+    }));
 
     let server_conn = zbus::connection::Builder::address(bus.address())
         .serve_at(DAEMON_OBJECT_PATH, DaemonService::new(Arc::clone(&state)))

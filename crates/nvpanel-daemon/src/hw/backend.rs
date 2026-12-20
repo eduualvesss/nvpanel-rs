@@ -31,6 +31,11 @@ pub enum HwError {
     WorkerQueueFull { capacity: usize },
     #[error("canal da thread dedicada de hardware encerrado")]
     WorkerChannelClosed,
+    #[error("falha ao aplicar configuracao ({apply_error}) e falha no rollback atomico ({rollback_error})")]
+    RollbackFailed {
+        apply_error: String,
+        rollback_error: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,3 +101,5 @@ pub trait GpuBackend: Send {
 
     fn reset_to_stock(&mut self) -> Result<(), HwError>;
 }
+
+pub use self::GpuBackend as HardwareBackend;

@@ -44,6 +44,19 @@ struct ReadCache {
     vf_curve: Option<(Instant, Vec<VfPoint>)>,
 }
 
+/// Configuracao de inicializacao do `DaemonState`.
+pub struct DaemonStateConfig {
+    pub worker: HardwareWorkerHandle,
+    pub base_profile: GpuProfile,
+    pub profiles: ProfileStore,
+    pub watchdog: WatchdogConfig,
+    pub polkit: Arc<dyn PolkitAuthorizer>,
+    pub runtime: tokio::runtime::Handle,
+    pub safe_mode_active: bool,
+    pub safe_mode_reason: String,
+    pub vf_clock_divisor: u32,
+}
+
 /// Estado compartilhado do daemon acessivel pelo servico D-Bus e pelos watchers
 /// `NameOwnerChanged` e `PrepareForSleep`.
 pub struct DaemonState {
@@ -56,45 +69,75 @@ pub struct DaemonState {
     read_cache_ttl: Duration,
     polkit: Arc<dyn PolkitAuthorizer>,
     runtime: tokio::runtime::Handle,
-    safe_mode_active: bool,
-    safe_mode_reason: String,
+    safe_mode: Mutex<(bool, String)>,
     vf_clock_divisor: AtomicU32,
     logs: Arc<LogRingBuffer>,
 }
 
 impl DaemonState {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        worker: HardwareWorkerHandle,
-        base_profile: GpuProfile,
-        profiles: ProfileStore,
-        watchdog: WatchdogConfig,
-        polkit: Arc<dyn PolkitAuthorizer>,
-        runtime: tokio::runtime::Handle,
-        safe_mode_active: bool,
-        safe_mode_reason: String,
-        vf_clock_divisor: u32,
-    ) -> Self {
+    pub fn new(config: DaemonStateConfig) -> Self {
         let lock_coordinator = ApplyLockCoordinator::new(
-            runtime.clone(),
-            watchdog.lock_path.clone(),
-            watchdog.stabilization_window,
+            config.runtime.clone(),
+            config.watchdog.lock_path.clone(),
+            config.watchdog.stabilization_window,
         );
         Self {
-            worker,
-            leases: Mutex::new(LeaseManager::new(base_profile)),
+            worker: config.worker,
+            leases: Mutex::new(LeaseManager::new(config.base_profile)),
             apply_lock: tokio::sync::Mutex::new(()),
-            profiles,
+            profiles: config.profiles,
             lock_coordinator,
             read_cache: Mutex::new(ReadCache::default()),
             read_cache_ttl: DEFAULT_READ_CACHE_TTL,
-            polkit,
-            runtime,
-            safe_mode_active,
-            safe_mode_reason,
-            vf_clock_divisor: AtomicU32::new(vf_clock_divisor),
+            polkit: config.polkit,
+            runtime: config.runtime,
+            safe_mode: Mutex::new((config.safe_mode_active, config.safe_mode_reason)),
+            vf_clock_divisor: AtomicU32::new(config.vf_clock_divisor),
             logs: Arc::new(LogRingBuffer::default()),
         }
+    }
+
+    pub fn enter_safe_mode(&self, reason: String) {
+        {
+            let mut guard = match self.safe_mode.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.0 = true;
+            guard.1 = reason.clone();
+        }
+        self.invalidate_read_cache();
+        self.log_event("Aviso", format!("MODO SEGURO ATIVADO: {reason}"));
+    }
+
+    fn safe_mode_snapshot(&self) -> (bool, String) {
+        match self.safe_mode.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn handle_hw_error(&self, context: &str, err: HwError) -> fdo::Error {
+        match &err {
+            HwError::RollbackFailed {
+                apply_error,
+                rollback_error,
+            } => {
+                self.enter_safe_mode(format!(
+                    "{context}: falha ao aplicar ({apply_error}) e falha no rollback ({rollback_error})"
+                ));
+            }
+            HwError::NvApi(crate::hw::nvapi::NvApiError::RollbackFailed {
+                apply_status,
+                rollback_status,
+            }) => {
+                self.enter_safe_mode(format!(
+                    "{context}: falha ao aplicar curva V/F ({apply_status}) e falha no rollback ({rollback_status})"
+                ));
+            }
+            _ => {}
+        }
+        hw_err_to_fdo(err)
     }
 
     pub fn get_recent_logs(&self) -> Vec<(u64, String, String)> {
@@ -185,6 +228,7 @@ impl DaemonState {
             Err(_) => (false, self.vf_clock_divisor.load(Ordering::Relaxed)),
         };
 
+        let (safe_mode_active, safe_mode_reason) = self.safe_mode_snapshot();
         let diag = SystemDiagnostics {
             nvml_available,
             nvapi_available,
@@ -194,8 +238,8 @@ impl DaemonState {
             nvkms_device_accessible: is_nvkms_device_accessible(Path::new(NVKMS_DEVICE_PATH)),
             drm_modeset: read_sysfs_bool(Path::new(SYSFS_DRM_MODESET_PATH)),
             drm_fbdev: read_sysfs_bool(Path::new(SYSFS_DRM_FBDEV_PATH)),
-            safe_mode_active: self.safe_mode_active,
-            safe_mode_reason: self.safe_mode_reason.clone(),
+            safe_mode_active,
+            safe_mode_reason,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         };
 
@@ -284,8 +328,15 @@ impl DaemonState {
         }
 
         if let Err(err) = self.lock_coordinator.acquire() {
-            if let Ok(mut mgr) = self.leases.lock() {
-                let _ = mgr.set_base_profile(previous_base);
+            match self.leases.lock() {
+                Ok(mut mgr) => {
+                    if !mgr.set_base_profile(previous_base) {
+                        warn!("set_base_profile ao reverter base (lock fail) encontrou leases ativos inesperados");
+                    }
+                }
+                Err(lock_err) => {
+                    error!("mutex de leases envenenado ao reverter base apos falha de lock: {lock_err}");
+                }
             }
             self.log_event("Aviso", format!("falha ao adquirir applying.lock: {err}"));
             return Err(watchdog_err_to_fdo(err));
@@ -308,8 +359,15 @@ impl DaemonState {
                 Ok(())
             }
             Err(err) => {
-                if let Ok(mut mgr) = self.leases.lock() {
-                    let _ = mgr.set_base_profile(previous_base);
+                match self.leases.lock() {
+                    Ok(mut mgr) => {
+                        if !mgr.set_base_profile(previous_base) {
+                            warn!("set_base_profile ao reverter base apos erro de aplicacao encontrou leases ativos inesperados");
+                        }
+                    }
+                    Err(lock_err) => {
+                        error!("mutex de leases envenenado ao reverter base apos erro de aplicacao: {lock_err}");
+                    }
                 }
                 if let Err(lock_err) = self.lock_coordinator.release_now() {
                     warn!("falha ao remover applying.lock apos erro de aplicacao: {lock_err}");
@@ -319,7 +377,7 @@ impl DaemonState {
                     "Aviso",
                     format!("ApplyProfile '{profile_name}' falhou: {err}"),
                 );
-                Err(hw_err_to_fdo(err))
+                Err(self.handle_hw_error(&format!("ApplyProfile '{profile_name}'"), err))
             }
         }
     }
@@ -352,7 +410,7 @@ impl DaemonState {
                 }
                 self.invalidate_read_cache();
                 self.log_event("Aviso", format!("ApplyVfCurve falhou: {err}"));
-                Err(hw_err_to_fdo(err))
+                Err(self.handle_hw_error("ApplyVfCurve", err))
             }
         }
     }
@@ -431,10 +489,13 @@ impl DaemonState {
         let limits = self.worker.read_limits().await.map_err(hw_err_to_fdo)?;
         validate_profile_against_limits(&profile, &limits).map_err(hw_err_to_fdo)?;
 
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs(),
+            Err(err) => {
+                warn!("relogio do sistema anterior a UNIX_EPOCH em AcquireLease: {err}");
+                0
+            }
+        };
 
         let (lease_info, effective_profile) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
@@ -445,21 +506,51 @@ impl DaemonState {
         };
 
         if let Err(err) = self.lock_coordinator.acquire() {
-            if let Ok(mut mgr) = self.leases.lock() {
-                let _ = mgr.force_release_by_id(&lease_info.lease_id);
+            match self.leases.lock() {
+                Ok(mut mgr) => {
+                    if let Err(rel_err) = mgr.force_release_by_id(&lease_info.lease_id) {
+                        warn!(
+                            lease_id = %lease_info.lease_id,
+                            "falha ao reverter lease em memoria apos erro de lock: {rel_err}"
+                        );
+                    }
+                }
+                Err(lock_err) => {
+                    error!("mutex de leases envenenado ao reverter lease apos erro de lock: {lock_err}");
+                }
             }
             return Err(watchdog_err_to_fdo(err));
         }
 
         if let Err(err) = self.worker.apply_profile(effective_profile).await {
-            if let Ok(mut mgr) = self.leases.lock() {
-                let _ = mgr.force_release_by_id(&lease_info.lease_id);
+            match self.leases.lock() {
+                Ok(mut mgr) => {
+                    if let Err(rel_err) = mgr.force_release_by_id(&lease_info.lease_id) {
+                        warn!(
+                            lease_id = %lease_info.lease_id,
+                            "falha ao reverter lease em memoria apos erro de aplicacao: {rel_err}"
+                        );
+                    }
+                }
+                Err(lock_err) => {
+                    error!("mutex de leases envenenado ao reverter lease apos erro de aplicacao: {lock_err}");
+                }
             }
             if let Err(lock_err) = self.lock_coordinator.release_now() {
                 warn!("falha ao liberar applying.lock apos erro em AcquireLease: {lock_err}");
             }
             self.invalidate_read_cache();
-            return Err(hw_err_to_fdo(err));
+            self.log_event(
+                "Aviso",
+                format!(
+                    "AcquireLease id={} profile='{}' falhou: {err}",
+                    lease_info.lease_id, lease_info.profile_name
+                ),
+            );
+            return Err(self.handle_hw_error(
+                &format!("AcquireLease '{}'", lease_info.profile_name),
+                err,
+            ));
         }
 
         self.invalidate_read_cache();
@@ -485,15 +576,18 @@ impl DaemonState {
 
         if let Some(profile) = next_profile {
             if let Err(err) = self.worker.apply_profile(profile).await {
-                if let Ok(mut mgr) = self.leases.lock() {
-                    mgr.restore_removed(removed);
+                match self.leases.lock() {
+                    Ok(mut mgr) => mgr.restore_removed(removed),
+                    Err(lock_err) => {
+                        error!("mutex de leases envenenado ao restaurar lease em ReleaseLease: {lock_err}");
+                    }
                 }
                 self.invalidate_read_cache();
                 self.log_event(
                     "Aviso",
                     format!("ReleaseLease id={lease_id} falhou ao restaurar perfil: {err}"),
                 );
-                return Err(hw_err_to_fdo(err));
+                return Err(self.handle_hw_error(&format!("ReleaseLease id={lease_id}"), err));
             }
         }
 
@@ -520,7 +614,7 @@ impl DaemonState {
                     "Aviso",
                     format!("Resume falhou ao reaplicar '{eff_name}': {err}"),
                 );
-                hw_err_to_fdo(err)
+                self.handle_hw_error(&format!("Resume '{eff_name}'"), err)
             })?;
         self.invalidate_read_cache();
         self.log_event(
@@ -570,6 +664,10 @@ impl DaemonState {
                         "falha ao restaurar perfil '{}' apos desconexao de '{}': {err}",
                         profile.name, name
                     ),
+                );
+                let _fdo_err = self.handle_hw_error(
+                    &format!("NameOwnerChanged '{}'", profile.name),
+                    err,
                 );
             }
             self.invalidate_read_cache();
@@ -832,9 +930,10 @@ fn hw_err_to_fdo(err: HwError) -> fdo::Error {
         | HwError::LockedClocksUnsupported
         | HwError::NvApiUnavailable => fdo::Error::NotSupported(err.to_string()),
         HwError::WorkerQueueFull { .. } => fdo::Error::LimitsExceeded(err.to_string()),
-        HwError::Nvml(_) | HwError::NvApi(_) | HwError::WorkerChannelClosed => {
-            fdo::Error::Failed(err.to_string())
-        }
+        HwError::Nvml(_)
+        | HwError::NvApi(_)
+        | HwError::WorkerChannelClosed
+        | HwError::RollbackFailed { .. } => fdo::Error::Failed(err.to_string()),
     }
 }
 
@@ -864,6 +963,7 @@ mod tests {
         fan_manual: bool,
         fan_speed_percent: u8,
         fail_mem_offset: bool,
+        fail_restore_snapshot: bool,
         telemetry_reads: usize,
         fan_manual_calls: usize,
         write_calls: usize,
@@ -890,6 +990,7 @@ mod tests {
                 fan_manual: false,
                 fan_speed_percent: 35,
                 fail_mem_offset: false,
+                fail_restore_snapshot: false,
                 telemetry_reads: 0,
                 fan_manual_calls: 0,
                 write_calls: 0,
@@ -1017,6 +1118,11 @@ mod tests {
 
         fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
+            if st.fail_restore_snapshot {
+                return Err(HwError::Nvml(String::from(
+                    "simulated restore_snapshot failure",
+                )));
+            }
             st.power_limit_mw = snap.power_limit_mw;
             st.core_offset_mhz = snap.core_offset_mhz;
             st.mem_offset_mhz = snap.mem_offset_mhz;
@@ -1131,17 +1237,17 @@ mod tests {
             stabilization_window: Duration::from_millis(50),
         };
 
-        let state = DaemonState::new(
-            worker.clone(),
-            GpuProfile::stock_default(),
+        let state = DaemonState::new(DaemonStateConfig {
+            worker: worker.clone(),
+            base_profile: GpuProfile::stock_default(),
             profiles,
             watchdog,
             polkit,
             runtime,
-            false,
-            String::new(),
-            2,
-        );
+            safe_mode_active: false,
+            safe_mode_reason: String::new(),
+            vf_clock_divisor: 2,
+        });
 
         TestFixture {
             state,
@@ -1920,6 +2026,51 @@ mod tests {
         assert!(
             !lock_path.exists(),
             "applying.lock deve ser removido apos estabilizacao da nova aplicacao"
+        );
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_failure_activates_safe_mode_in_diagnostics() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("rollback_safe_mode", polkit);
+        {
+            let mut st = fixture.hw_state.lock().unwrap();
+            st.fail_mem_offset = true;
+            st.fail_restore_snapshot = true;
+        }
+
+        let initial_diag = fixture.state.get_diagnostics().await.unwrap();
+        assert!(!initial_diag.safe_mode_active);
+
+        let profile = make_profile("broken-rollback", 132_000, 40, 120);
+        let err = fixture
+            .state
+            .apply_profile_as(":1.88", profile)
+            .await
+            .expect_err("falha de rollback deve retornar erro D-Bus Failed");
+        assert!(
+            matches!(err, fdo::Error::Failed(_)),
+            "esperado fdo::Error::Failed, obtido: {err:?}"
+        );
+        let err_text = err.to_string();
+        assert!(err_text.contains("simulated mem offset failure"));
+        assert!(err_text.contains("simulated restore_snapshot failure"));
+
+        let diag = fixture.state.get_diagnostics().await.unwrap();
+        assert!(diag.safe_mode_active);
+        assert!(diag.safe_mode_reason.contains("broken-rollback"));
+        assert!(diag.safe_mode_reason.contains("simulated mem offset failure"));
+        assert!(diag
+            .safe_mode_reason
+            .contains("simulated restore_snapshot failure"));
+
+        let logs = fixture.state.get_recent_logs();
+        assert!(
+            logs.iter()
+                .any(|(_, cat, msg)| cat == "Aviso" && msg.contains("MODO SEGURO ATIVADO")),
+            "esperado registro de modo seguro em GetRecentLogs: {logs:?}"
         );
 
         fixture.worker.shutdown().await.unwrap();

@@ -202,6 +202,29 @@ fn run_worker_loop<B: GpuBackend>(
     rx: mpsc::Receiver<WorkerCommand>,
     tick_interval: Duration,
 ) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_worker_loop_inner(&mut backend, rx, tick_interval);
+    }));
+    if let Err(payload) = result {
+        let reason = if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::from("panic desconhecido")
+        };
+        error!("panic imprevisto na thread nvpanel-hw-worker ({reason}); tentando safe_shutdown");
+        if let Err(err) = safe_shutdown(&mut backend) {
+            error!("falha em safe_shutdown apos panic no worker: {err}");
+        }
+    }
+}
+
+fn run_worker_loop_inner<B: GpuBackend>(
+    backend: &mut B,
+    rx: mpsc::Receiver<WorkerCommand>,
+    tick_interval: Duration,
+) {
     let mut active_profile_name = String::from("stock");
     let mut active_fan_curve: Option<ActiveFanCurve> = None;
     let mut stock_vf_baseline: Option<Vec<VfPoint>> = None;
@@ -215,7 +238,7 @@ fn run_worker_loop<B: GpuBackend>(
         if now >= next_tick {
             next_tick = now + tick_interval;
             if let Some(ref mut curve) = active_fan_curve {
-                step_fan_curve(&mut backend, &active_profile_name, curve);
+                step_fan_curve(backend, &active_profile_name, curve);
             }
         }
 
@@ -245,10 +268,13 @@ fn run_worker_loop<B: GpuBackend>(
                 let res = backend.read_vf_curve().map(|mut reading| {
                     let core_offset_mhz = match active_core_offset_mhz {
                         Some(off) => off,
-                        None => backend
-                            .snapshot()
-                            .map(|s| s.core_offset_mhz)
-                            .unwrap_or(0),
+                        None => match backend.snapshot() {
+                            Ok(s) => s.core_offset_mhz,
+                            Err(err) => {
+                                warn!("falha ao obter snapshot para reconciliar baseline V/F: {err}");
+                                0
+                            }
+                        },
                     };
                     reconcile_vf_baseline(&mut reading, &mut stock_vf_baseline, core_offset_mhz);
                     reading
@@ -256,7 +282,7 @@ fn run_worker_loop<B: GpuBackend>(
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ApplyProfile { profile, reply }) => {
-                let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
+                let res = apply_profile_atomic(backend, &profile).map(|fan_curve| {
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
                     active_core_offset_mhz = Some(profile.core.offset_mhz);
@@ -273,7 +299,7 @@ fn run_worker_loop<B: GpuBackend>(
                     curve.failsafe_active = false;
                     curve.failsafe_auto_fallback = false;
                 }
-                let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
+                let res = apply_profile_atomic(backend, &profile).map(|fan_curve| {
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
                     active_core_offset_mhz = Some(profile.core.offset_mhz);
@@ -289,7 +315,18 @@ fn run_worker_loop<B: GpuBackend>(
                 } else if let Err(err) = validate_vf_point_offsets(&point_offsets_khz) {
                     Err(err)
                 } else {
-                    backend.apply_vf_point_offsets(&point_offsets_khz)
+                    backend
+                        .apply_vf_point_offsets(&point_offsets_khz)
+                        .map_err(|err| match err {
+                            HwError::NvApi(NvApiError::RollbackFailed {
+                                apply_status,
+                                rollback_status,
+                            }) => HwError::RollbackFailed {
+                                apply_error: apply_status,
+                                rollback_error: rollback_status,
+                            },
+                            other => other,
+                        })
                 };
                 let _ = reply.send(res);
             }
@@ -301,18 +338,20 @@ fn run_worker_loop<B: GpuBackend>(
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::Shutdown { reply }) => {
-                let res = safe_shutdown(&mut backend);
+                let res = safe_shutdown(backend);
                 let _ = reply.send(res);
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
                 next_tick = Instant::now() + tick_interval;
                 if let Some(ref mut curve) = active_fan_curve {
-                    step_fan_curve(&mut backend, &active_profile_name, curve);
+                    step_fan_curve(backend, &active_profile_name, curve);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                let _ = safe_shutdown(&mut backend);
+                if let Err(err) = safe_shutdown(backend) {
+                    error!("falha em safe_shutdown ao desconectar canal do worker: {err}");
+                }
                 break;
             }
         }
@@ -473,6 +512,10 @@ fn apply_profile_atomic<B: GpuBackend>(
     if let Err(err) = apply_result {
         if let Err(rollback_err) = backend.restore_snapshot(&snap) {
             error!("falha no rollback atomico apos erro de aplicacao ({err}): {rollback_err}");
+            return Err(HwError::RollbackFailed {
+                apply_error: err.to_string(),
+                rollback_error: rollback_err.to_string(),
+            });
         }
         return Err(err);
     }

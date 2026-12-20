@@ -997,7 +997,9 @@ mod tests {
 
     fn as_mut_struct<T>(payload: &mut [u8]) -> &mut T {
         assert_eq!(payload.len(), size_of::<T>());
-        // SAFETY: nos testes o payload vem diretamente de `ioctl_typed::<T>` com layout e alinhamento de `T`.
+        assert_eq!(payload.as_ptr() as usize % std::mem::align_of::<T>(), 0);
+        // SAFETY: nos testes o payload vem diretamente de `ioctl_typed::<T>` com tamanho
+        // e alinhamento verificados acima para `T`.
         unsafe { &mut *payload.as_mut_ptr().cast::<T>() }
     }
 
