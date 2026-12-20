@@ -96,7 +96,10 @@ async fn main() -> Result<()> {
             async move {
                 match st.reapply_saved_color().await {
                     Ok(count) if count > 0 => {
-                        info!(count, "configuracoes de cor salvas reaplicadas apos evento do sistema");
+                        info!(
+                            count,
+                            "configuracoes de cor salvas reaplicadas apos evento do sistema"
+                        );
                     }
                     Ok(_) => {}
                     Err(err) => {

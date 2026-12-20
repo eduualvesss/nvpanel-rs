@@ -224,7 +224,11 @@ pub fn kde_method_contracts() -> Vec<MethodContract> {
             name: "SetIccProfile",
             is_mutable: true,
             polkit_action: "",
-            arg_signatures: vec![sig::<String>(), sig::<ColorProfileTarget>(), sig::<String>()],
+            arg_signatures: vec![
+                sig::<String>(),
+                sig::<ColorProfileTarget>(),
+                sig::<String>(),
+            ],
             return_signatures: vec![],
         },
         MethodContract {

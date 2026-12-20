@@ -145,7 +145,10 @@ impl KdeState {
         {
             Ok(limits) => limits,
             Err(err) => {
-                let msg = format!("falha interna ao consultar limites EDID de '{}': {err}", req.output_name);
+                let msg = format!(
+                    "falha interna ao consultar limites EDID de '{}': {err}",
+                    req.output_name
+                );
                 warn!("{msg}");
                 self.logs.push("Aviso", msg.clone());
                 return Err(fdo::Error::Failed(msg));
@@ -443,7 +446,9 @@ impl KdeState {
         let path_str = generated_path
             .to_str()
             .ok_or_else(|| {
-                fdo::Error::Failed(String::from("caminho do perfil ICC gerado nao e UTF-8 valido"))
+                fdo::Error::Failed(String::from(
+                    "caminho do perfil ICC gerado nao e UTF-8 valido",
+                ))
             })?
             .to_owned();
 
@@ -863,7 +868,11 @@ mod tests {
 
         // Identidade reseta para sRGB e retorna string vazia
         let reset_path = state
-            .apply_color_calibration("DP-1", ColorProfileTarget::Sdr, ColorCalibration::identity())
+            .apply_color_calibration(
+                "DP-1",
+                ColorProfileTarget::Sdr,
+                ColorCalibration::identity(),
+            )
             .await
             .unwrap();
         assert!(reset_path.is_empty());
@@ -1010,7 +1019,8 @@ mod tests {
     async fn hdr_calibration_fails_when_hdr_disabled_and_logs_are_recorded() {
         let stores = TempStores::new("hdr-guard-logs");
         let handle = Handle::current();
-        let hdr_off_json = sample_plasma6_json_with_ansi().replace("\"hdr\": true", "\"hdr\": false");
+        let hdr_off_json =
+            sample_plasma6_json_with_ansi().replace("\"hdr\": true", "\"hdr\": false");
         let runner = MockKScreenRunner::new(hdr_off_json);
         let bridge = Arc::new(KScreenBridge::new(
             Arc::clone(&runner) as Arc<dyn KScreenRunner>
@@ -1051,7 +1061,11 @@ mod tests {
 
         state.set_vibrance("DP-1", 120).await.unwrap();
         let logs = state.get_recent_logs();
-        assert!(logs.iter().any(|(_, cat, msg)| cat == "Aviso" && msg.contains("HDR")));
-        assert!(logs.iter().any(|(_, cat, msg)| cat == "NVKMS" && msg.contains("SetVibrance")));
+        assert!(logs
+            .iter()
+            .any(|(_, cat, msg)| cat == "Aviso" && msg.contains("HDR")));
+        assert!(logs
+            .iter()
+            .any(|(_, cat, msg)| cat == "NVKMS" && msg.contains("SetVibrance")));
     }
 }

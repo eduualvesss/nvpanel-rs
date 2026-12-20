@@ -1,12 +1,16 @@
 //! Testes E2E da camada IPC de `nvpanel-ui` sobre barramentos D-Bus privados
 //! e verificacao estatica de paridade contra `nvpanel-daemon` e `nvpanel-kde`.
 
+#![expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 mod common;
 
 use common::PrivateDbusBus;
-use nvpanel_core::dbus::{
-    DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, KDE_BUS_NAME, KDE_OBJECT_PATH,
-};
+use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, KDE_BUS_NAME, KDE_OBJECT_PATH};
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayModeInfo, DisplayOutputInfo,
     GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange, SystemDiagnostics,
@@ -94,9 +98,10 @@ async fn dbus_helper_sanity_method_and_broadcast_signal() {
         .expect("chamada de metodo deve ter sucesso");
     assert_eq!(reply, "ok:nvpanel-ping");
 
-    let signal_msg = tokio::time::timeout(Duration::from_secs(3), next_matching_signal(&mut stream))
-        .await
-        .expect("sinal broadcast deve chegar em ate 3s");
+    let signal_msg =
+        tokio::time::timeout(Duration::from_secs(3), next_matching_signal(&mut stream))
+            .await
+            .expect("sinal broadcast deve chegar em ate 3s");
     let payload: String = signal_msg
         .body()
         .deserialize()
@@ -250,7 +255,11 @@ impl MockDaemonService {
 
     async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
         self.take_err("get_recent_logs")?;
-        Ok(vec![(1_700_000_000_000, String::from("IPC"), String::from("ok"))])
+        Ok(vec![(
+            1_700_000_000_000,
+            String::from("IPC"),
+            String::from("ok"),
+        )])
     }
 
     async fn apply_profile(
@@ -509,7 +518,9 @@ impl MockKdeService {
             ColorProfileTarget::Sdr => "sdr",
             ColorProfileTarget::Hdr => "hdr",
         };
-        Ok(format!("/home/user/.local/share/nvpanel/icc/{output_name}_{suffix}.icc"))
+        Ok(format!(
+            "/home/user/.local/share/nvpanel/icc/{output_name}_{suffix}.icc"
+        ))
     }
 
     async fn reapply_saved_color(&self) -> fdo::Result<u32> {
@@ -528,7 +539,11 @@ impl MockKdeService {
 
     async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
         self.take_err("get_recent_logs")?;
-        Ok(vec![(1_700_000_000_000, String::from("NVKMS"), String::from("ok"))])
+        Ok(vec![(
+            1_700_000_000_000,
+            String::from("NVKMS"),
+            String::from("ok"),
+        )])
     }
 }
 
@@ -584,7 +599,10 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .set_boot_profile(profile.clone())
         .await
         .expect("set_boot_profile");
-    let boot = client.fetch_boot_profile().await.expect("fetch_boot_profile");
+    let boot = client
+        .fetch_boot_profile()
+        .await
+        .expect("fetch_boot_profile");
     assert_eq!(boot.name, "gaming");
 
     client
@@ -634,10 +652,7 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .expect("delete_profile");
     assert!(daemon_state.lock().unwrap().saved_profiles.is_empty());
 
-    let daemon_logs = client
-        .fetch_daemon_logs()
-        .await
-        .expect("fetch_daemon_logs");
+    let daemon_logs = client.fetch_daemon_logs().await.expect("fetch_daemon_logs");
     assert_eq!(daemon_logs.len(), 1);
     assert_eq!(daemon_logs[0].1, "IPC");
 
@@ -825,7 +840,10 @@ async fn e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_dom
         .cached_system_unique_name()
         .expect("system unique_name deve existir");
     let _ = client.fetch_daemon_telemetry().await.expect("call 2");
-    assert_eq!(client.cached_system_unique_name().as_deref(), Some(sys_name_1.as_str()));
+    assert_eq!(
+        client.cached_system_unique_name().as_deref(),
+        Some(sys_name_1.as_str())
+    );
 
     let _ = client.fetch_pending_change().await.expect("kde call 1");
     let sess_name_1 = client
@@ -846,10 +864,12 @@ async fn e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_dom
         .expect_err("AccessDenied deve retornar erro");
     assert!(err.contains("Autorizacao Polkit negada"));
     assert!(client.has_cached_system_connection());
-    assert_eq!(client.cached_system_unique_name().as_deref(), Some(sys_name_1.as_str()));
+    assert_eq!(
+        client.cached_system_unique_name().as_deref(),
+        Some(sys_name_1.as_str())
+    );
 
-    kde_state.lock().unwrap().next_error =
-        Some(fdo::Error::Failed(String::from("kscreen busy")));
+    kde_state.lock().unwrap().next_error = Some(fdo::Error::Failed(String::from("kscreen busy")));
     let err = client
         .revert_display_change()
         .await
@@ -896,7 +916,10 @@ async fn e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_dom
         .await
         .expect("re-acquire kde name");
 
-    let _ = client.fetch_daemon_telemetry().await.expect("reconnect daemon");
+    let _ = client
+        .fetch_daemon_telemetry()
+        .await
+        .expect("reconnect daemon");
     let _ = client.fetch_pending_change().await.expect("reconnect kde");
     assert!(client.has_cached_system_connection());
     assert!(client.has_cached_session_connection());
@@ -1085,7 +1108,8 @@ fn static_parity_ui_ipc_matches_daemon_and_kde_dbus_interfaces() {
         "#[zbus::interface(name = \"org.nvpanel.Daemon\")]",
     );
 
-    let ui_daemon_map: BTreeMap<_, _> = ui_daemon.into_iter().map(|m| (m.name.clone(), m)).collect();
+    let ui_daemon_map: BTreeMap<_, _> =
+        ui_daemon.into_iter().map(|m| (m.name.clone(), m)).collect();
     let real_daemon_map: BTreeMap<_, _> = real_daemon
         .into_iter()
         .map(|m| (m.name.clone(), m))
@@ -1097,10 +1121,8 @@ fn static_parity_ui_ipc_matches_daemon_and_kde_dbus_interfaces() {
     assert_eq!(ui_daemon_map.len(), 17);
 
     let ui_kde = extract_block_methods(&ui_ipc, "trait Kde");
-    let real_kde = extract_block_methods(
-        &kde_svc,
-        "#[zbus::interface(name = \"org.nvpanel.Kde\")]",
-    );
+    let real_kde =
+        extract_block_methods(&kde_svc, "#[zbus::interface(name = \"org.nvpanel.Kde\")]");
 
     let ui_kde_map: BTreeMap<_, _> = ui_kde.into_iter().map(|m| (m.name.clone(), m)).collect();
     let mut real_kde_map: BTreeMap<_, _> =

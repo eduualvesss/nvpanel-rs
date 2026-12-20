@@ -398,10 +398,7 @@ impl DaemonState {
             Ok(()) => {
                 self.invalidate_read_cache();
                 self.lock_coordinator.schedule_release();
-                self.log_event(
-                    "NVML",
-                    format!("ApplyVfCurve aplicado ({count} pontos)"),
-                );
+                self.log_event("NVML", format!("ApplyVfCurve aplicado ({count} pontos)"));
                 Ok(())
             }
             Err(err) => {
@@ -547,10 +544,9 @@ impl DaemonState {
                     lease_info.lease_id, lease_info.profile_name
                 ),
             );
-            return Err(self.handle_hw_error(
-                &format!("AcquireLease '{}'", lease_info.profile_name),
-                err,
-            ));
+            return Err(
+                self.handle_hw_error(&format!("AcquireLease '{}'", lease_info.profile_name), err)
+            );
         }
 
         self.invalidate_read_cache();
@@ -665,23 +661,24 @@ impl DaemonState {
                         profile.name, name
                     ),
                 );
-                let _fdo_err = self.handle_hw_error(
-                    &format!("NameOwnerChanged '{}'", profile.name),
-                    err,
-                );
+                let _fdo_err =
+                    self.handle_hw_error(&format!("NameOwnerChanged '{}'", profile.name), err);
             }
             self.invalidate_read_cache();
         }
     }
 
     async fn authorize(&self, sender: &str, action_id: &str) -> fdo::Result<()> {
-        self.polkit.authorize(sender, action_id).await.map_err(|err| {
-            self.log_event(
-                "Aviso",
-                format!("Polkit negado para sender='{sender}' action='{action_id}': {err}"),
-            );
-            polkit_err_to_fdo(err)
-        })
+        self.polkit
+            .authorize(sender, action_id)
+            .await
+            .map_err(|err| {
+                self.log_event(
+                    "Aviso",
+                    format!("Polkit negado para sender='{sender}' action='{action_id}': {err}"),
+                );
+                polkit_err_to_fdo(err)
+            })
     }
 }
 
@@ -823,9 +820,9 @@ async fn resolve_sender_pid(conn: &Connection, sender: &str) -> fdo::Result<u32>
     let bus_name = BusName::try_from(sender).map_err(|err| {
         fdo::Error::AccessDenied(format!("remetente D-Bus invalido '{sender}': {err}"))
     })?;
-    let dbus = DBusProxy::new(conn)
-        .await
-        .map_err(|err| fdo::Error::Failed(format!("falha ao consultar org.freedesktop.DBus: {err}")))?;
+    let dbus = DBusProxy::new(conn).await.map_err(|err| {
+        fdo::Error::Failed(format!("falha ao consultar org.freedesktop.DBus: {err}"))
+    })?;
     dbus.get_connection_unix_process_id(bus_name)
         .await
         .map_err(|err| {
@@ -1719,11 +1716,7 @@ mod tests {
 
         // 4. Limite por owner (16) e limite global (64) contra DoS em loop
         let valid = make_profile("safe-game", 130_000, 40, 80);
-        fixture
-            .state
-            .save_profile_as(":1.10", valid)
-            .await
-            .unwrap();
+        fixture.state.save_profile_as(":1.10", valid).await.unwrap();
 
         for i in 0..crate::leases::DEFAULT_MAX_LEASES_PER_OWNER {
             fixture
@@ -1765,7 +1758,10 @@ mod tests {
         assert!(matches!(total_limit_err, fdo::Error::LimitsExceeded(_)));
 
         // 5. Desconexao abrupta limpa todos os leases do owner :1.flood
-        fixture.state.handle_name_owner_changed(":1.flood", "").await;
+        fixture
+            .state
+            .handle_name_owner_changed(":1.flood", "")
+            .await;
         assert_eq!(
             fixture.state.list_leases().unwrap().len(),
             crate::leases::DEFAULT_MAX_TOTAL_LEASES - crate::leases::DEFAULT_MAX_LEASES_PER_OWNER
@@ -1805,11 +1801,7 @@ mod tests {
         let v2 = fixture.state.get_vf_curve().await.unwrap();
         assert_eq!(v1, v2);
 
-        fixture
-            .state
-            .reset_to_stock_as(":1.10")
-            .await
-            .unwrap();
+        fixture.state.reset_to_stock_as(":1.10").await.unwrap();
         let d3 = fixture.state.get_diagnostics().await.unwrap();
         assert_eq!(d3.vf_clock_divisor, 2);
         let t4 = fixture.state.get_telemetry().await.unwrap();
@@ -1864,11 +1856,7 @@ mod tests {
         let fixture = setup_fixture("release_rollback", polkit);
 
         let game = make_profile("game-top", 136_000, 60, 120);
-        fixture
-            .state
-            .save_profile_as(":1.10", game)
-            .await
-            .unwrap();
+        fixture.state.save_profile_as(":1.10", game).await.unwrap();
 
         let lease = fixture
             .state
@@ -2061,7 +2049,9 @@ mod tests {
         let diag = fixture.state.get_diagnostics().await.unwrap();
         assert!(diag.safe_mode_active);
         assert!(diag.safe_mode_reason.contains("broken-rollback"));
-        assert!(diag.safe_mode_reason.contains("simulated mem offset failure"));
+        assert!(diag
+            .safe_mode_reason
+            .contains("simulated mem offset failure"));
         assert!(diag
             .safe_mode_reason
             .contains("simulated restore_snapshot failure"));

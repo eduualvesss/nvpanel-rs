@@ -244,12 +244,8 @@ Extra line: 999.999.999\r\n";
     fn vendorized_version_txt_matches_compiled_nvkms_header_version() {
         let version_txt_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../headers/nvidia-580.196.11/VERSION.txt");
-        let content = fs::read_to_string(&version_txt_path).unwrap_or_else(|err| {
-            panic!(
-                "falha ao ler {}: {err}",
-                version_txt_path.display()
-            )
-        });
+        let content = fs::read_to_string(&version_txt_path)
+            .unwrap_or_else(|err| panic!("falha ao ler {}: {err}", version_txt_path.display()));
         let declared = content
             .lines()
             .find_map(|line| line.trim().strip_prefix("NVIDIA_VERSION="))
@@ -328,7 +324,8 @@ GPU Excluded:\t Yes
 
     #[test]
     fn discover_rm_device_ids_from_dir_filters_excluded_and_falls_back_to_zero() {
-        let dir = std::env::temp_dir().join(format!("nvpanel-nvkms-gpus-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nvpanel-nvkms-gpus-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("0000:03:00.0")).unwrap();
         fs::create_dir_all(dir.join("0000:04:00.0")).unwrap();

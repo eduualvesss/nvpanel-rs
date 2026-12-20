@@ -501,9 +501,7 @@ impl KScreenBridge {
             || icc_path.chars().any(char::is_control)
             || icc_path.contains('"')
             || icc_path.contains('\'')
-            || path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+            || path.components().any(|c| matches!(c, Component::ParentDir))
         {
             return Err(KScreenError::InvalidIccPath(icc_path.to_owned()));
         }
@@ -1369,19 +1367,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn set_icc_profile_retries_source_and_fails_when_kwin_keeps_srgb() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvpanel-kscreen-verify-icc-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nvpanel-kscreen-verify-icc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let icc = dir.join("DP-1_sdr_11223344.icc");
         std::fs::write(&icc, b"icc-dummy").unwrap();
 
         let runner = MockKScreenRunner::new("{}");
-        *runner.text_stdout.lock().unwrap() = String::from(
-            "Output: 1 DP-1\n\tICC profile: none\n\tColor profile source: sRGB\n",
-        );
+        *runner.text_stdout.lock().unwrap() =
+            String::from("Output: 1 DP-1\n\tICC profile: none\n\tColor profile source: sRGB\n");
         let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
 
         let err = bridge
@@ -1391,7 +1386,9 @@ pub(crate) mod tests {
         assert!(matches!(err, KScreenError::IccVerificationFailed(_)));
         // Verifica tentativa inicial + retry explicito de colorProfileSource.ICC
         let calls = runner.calls();
-        assert!(calls.iter().any(|c| c == &vec![String::from("output.DP-1.colorProfileSource.ICC")]));
+        assert!(calls
+            .iter()
+            .any(|c| c == &vec![String::from("output.DP-1.colorProfileSource.ICC")]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1421,7 +1418,13 @@ pub(crate) mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            matches!(err, KScreenError::Timeout { timeout_ms: 100, .. }),
+            matches!(
+                err,
+                KScreenError::Timeout {
+                    timeout_ms: 100,
+                    ..
+                }
+            ),
             "esperado Timeout(100ms), obtido: {err:?}"
         );
         assert!(
@@ -1432,8 +1435,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn strip_ansi_handles_osc_bel_and_st_and_command_failed_stderr() {
-        assert_eq!(strip_ansi("\x1b]0;title\x07hello\x1b[31m!\x1b[0m"), "hello!");
-        assert_eq!(strip_ansi("\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(
+            strip_ansi("\x1b]0;title\x07hello\x1b[31m!\x1b[0m"),
+            "hello!"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
 
         let runner = MockKScreenRunner::new("{}");
         *runner.fail_next_write.lock().unwrap() = true;
@@ -1452,10 +1461,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_kscreen_runner_timeout_prevents_post_sleep_side_effect() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvpanel-kscreen-kill-proof-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nvpanel-kscreen-kill-proof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

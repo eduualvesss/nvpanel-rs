@@ -421,9 +421,8 @@ HOTPLUG=1\0";
     #[tokio::test]
     async fn watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal() {
         let (tx, mut rx) = watch::channel(false);
-        let waiter = tokio::spawn(async move {
-            sleep_or_shutdown(Duration::from_secs(30), &mut rx).await
-        });
+        let waiter =
+            tokio::spawn(async move { sleep_or_shutdown(Duration::from_secs(30), &mut rx).await });
         tx.send(true).unwrap();
         let stopped = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
@@ -431,7 +430,10 @@ HOTPLUG=1\0";
             .unwrap();
         assert!(stopped);
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
-        assert_eq!(next_backoff(Duration::from_secs(20)), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff(Duration::from_secs(20)),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

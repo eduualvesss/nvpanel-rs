@@ -406,7 +406,10 @@ mod tests {
 
         // Desconexao de um cliente libera espaco imediatamente
         let _ = mgr.release_all_for_owner(":1.owner0");
-        assert_eq!(mgr.len(), DEFAULT_MAX_TOTAL_LEASES - DEFAULT_MAX_LEASES_PER_OWNER);
+        assert_eq!(
+            mgr.len(),
+            DEFAULT_MAX_TOTAL_LEASES - DEFAULT_MAX_LEASES_PER_OWNER
+        );
         assert!(mgr.acquire(":1.overflow", prof, 8889, 889).is_ok());
     }
 }

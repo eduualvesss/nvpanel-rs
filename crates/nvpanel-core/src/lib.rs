@@ -659,9 +659,7 @@ pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> 
                 .iter()
                 .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
         if !valid_key {
-            return Err(CoreError::InvalidEnv3d(format!(
-                "chave invalida '{key}'"
-            )));
+            return Err(CoreError::InvalidEnv3d(format!("chave invalida '{key}'")));
         }
         if value.len() > MAX_ENV_3D_VALUE_LEN || value.chars().any(char::is_control) {
             return Err(CoreError::InvalidEnv3d(format!(
@@ -1868,7 +1866,10 @@ mod tests {
         assert!(validate_output_name("0_out").is_ok());
         for bad in ["-", "--help", "-DP1", "_DP1", "_"] {
             assert!(
-                matches!(validate_output_name(bad), Err(CoreError::InvalidOutputName(_))),
+                matches!(
+                    validate_output_name(bad),
+                    Err(CoreError::InvalidOutputName(_))
+                ),
                 "esperado erro para {bad:?}"
             );
         }
@@ -1879,7 +1880,10 @@ mod tests {
         // Nome invalido
         let mut p = GpuProfile::stock_default();
         p.name = String::from("../evil");
-        assert!(matches!(p.validate(), Err(CoreError::InvalidProfileName(_))));
+        assert!(matches!(
+            p.validate(),
+            Err(CoreError::InvalidProfileName(_))
+        ));
         let toml_bad_name = p.to_toml_string().unwrap();
         assert!(matches!(
             GpuProfile::from_toml_str(&toml_bad_name),
@@ -1917,7 +1921,10 @@ mod tests {
         }
         assert!(matches!(
             p.validate(),
-            Err(CoreError::TooManyVfPointOffsets { count: 256, max: 255 })
+            Err(CoreError::TooManyVfPointOffsets {
+                count: 256,
+                max: 255
+            })
         ));
 
         // Core offset fora de -1000..=1000 MHz
@@ -1996,7 +2003,10 @@ mod tests {
         let profile_toml = profile.to_toml_string().unwrap();
         assert_eq!(GpuProfile::from_toml_str(&profile_toml).unwrap(), profile);
         let profile_sig = GpuProfile::SIGNATURE.to_string();
-        assert!(!profile_sig.contains('v'), "assinatura dinamica em GpuProfile: {profile_sig}");
+        assert!(
+            !profile_sig.contains('v'),
+            "assinatura dinamica em GpuProfile: {profile_sig}"
+        );
         let profile_bytes = zbus::wire::to_bytes(ctxt, &profile).unwrap();
         let (decoded_profile, _): (GpuProfile, _) = profile_bytes.deserialize().unwrap();
         assert_eq!(decoded_profile, profile);
@@ -2011,7 +2021,10 @@ mod tests {
             offset_khz: 15_000,
         };
         let vf_sig = VfPoint::SIGNATURE.to_string();
-        assert!(!vf_sig.contains('v'), "assinatura dinamica em VfPoint: {vf_sig}");
+        assert!(
+            !vf_sig.contains('v'),
+            "assinatura dinamica em VfPoint: {vf_sig}"
+        );
         let vf_bytes = zbus::wire::to_bytes(ctxt, &vf_point).unwrap();
         let (decoded_vf, _): (VfPoint, _) = vf_bytes.deserialize().unwrap();
         assert_eq!(decoded_vf, vf_point);
@@ -2024,7 +2037,10 @@ mod tests {
             acquired_unix_secs: 1_760_000_000,
         };
         let lease_sig = LeaseInfo::SIGNATURE.to_string();
-        assert!(!lease_sig.contains('v'), "assinatura dinamica em LeaseInfo: {lease_sig}");
+        assert!(
+            !lease_sig.contains('v'),
+            "assinatura dinamica em LeaseInfo: {lease_sig}"
+        );
         let lease_bytes = zbus::wire::to_bytes(ctxt, &lease).unwrap();
         let (decoded_lease, _): (LeaseInfo, _) = lease_bytes.deserialize().unwrap();
         assert_eq!(decoded_lease, lease);
@@ -2043,7 +2059,10 @@ mod tests {
             daemon_version: String::from("0.1.0"),
         };
         let diag_sig = SystemDiagnostics::SIGNATURE.to_string();
-        assert!(!diag_sig.contains('v'), "assinatura dinamica em SystemDiagnostics: {diag_sig}");
+        assert!(
+            !diag_sig.contains('v'),
+            "assinatura dinamica em SystemDiagnostics: {diag_sig}"
+        );
         let diag_bytes = zbus::wire::to_bytes(ctxt, &diag).unwrap();
         let (decoded_diag, _): (SystemDiagnostics, _) = diag_bytes.deserialize().unwrap();
         assert_eq!(decoded_diag, diag);
@@ -2075,7 +2094,10 @@ mod tests {
             active_lease_count: 1,
         };
         let tel_sig = GpuTelemetry::SIGNATURE.to_string();
-        assert!(!tel_sig.contains('v'), "assinatura dinamica em GpuTelemetry: {tel_sig}");
+        assert!(
+            !tel_sig.contains('v'),
+            "assinatura dinamica em GpuTelemetry: {tel_sig}"
+        );
         let tel_bytes = zbus::wire::to_bytes(ctxt, &telemetry).unwrap();
         let (decoded_tel, _): (GpuTelemetry, _) = tel_bytes.deserialize().unwrap();
         assert_eq!(decoded_tel, telemetry);
@@ -2160,7 +2182,10 @@ mod tests {
         let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
         let preview = compute_cvt_timing(2560, 1440, 144_000, TimingStandard::Reduced).unwrap();
         let sig = CvtTimingPreview::SIGNATURE.to_string();
-        assert!(!sig.contains('v'), "assinatura dinamica em CvtTimingPreview: {sig}");
+        assert!(
+            !sig.contains('v'),
+            "assinatura dinamica em CvtTimingPreview: {sig}"
+        );
         let bytes = zbus::wire::to_bytes(ctxt, &preview).unwrap();
         let (decoded, _): (CvtTimingPreview, _) = bytes.deserialize().unwrap();
         assert_eq!(decoded, preview);
@@ -2168,7 +2193,10 @@ mod tests {
 
     #[test]
     fn parse_decimal_to_milli_handles_custom_label_rounding_and_bounds() {
-        assert_eq!(parse_decimal_to_milli("120", "Power Limit").unwrap(), 120_000);
+        assert_eq!(
+            parse_decimal_to_milli("120", "Power Limit").unwrap(),
+            120_000
+        );
         assert_eq!(
             parse_decimal_to_milli("95,25", "Power Limit").unwrap(),
             95_250
@@ -2181,8 +2209,7 @@ mod tests {
         assert!(empty_err.contains("Power Limit"));
         let zero_err = parse_decimal_to_milli("0.000", "Power Limit").unwrap_err();
         assert!(zero_err.contains("Power Limit"));
-        let overflow_err =
-            parse_decimal_to_milli("4294967.296", "Power Limit").unwrap_err();
+        let overflow_err = parse_decimal_to_milli("4294967.296", "Power Limit").unwrap_err();
         assert!(overflow_err.contains("Power Limit"));
         assert!(parse_decimal_to_milli("4294967.295", "Power Limit").is_ok());
     }
@@ -2228,14 +2255,23 @@ mod tests {
         for text in [guide.as_str(), summary] {
             assert!(!text.contains('\u{2013}'));
             assert!(!text.contains('\u{2014}'));
-            assert!(!text.chars().any(|c| (0x1F300..=0x1FAFF).contains(&(c as u32))));
+            assert!(!text
+                .chars()
+                .any(|c| (0x1F300..=0x1FAFF).contains(&(c as u32))));
         }
     }
 
     #[test]
     fn validate_profile_name_edge_cases() {
         let max_len_name = "a".repeat(MAX_PROFILE_NAME_LEN);
-        for ok in ["a", "Z", "0", "AZaz09_-", "gaming-1080p_v2", max_len_name.as_str()] {
+        for ok in [
+            "a",
+            "Z",
+            "0",
+            "AZaz09_-",
+            "gaming-1080p_v2",
+            max_len_name.as_str(),
+        ] {
             assert!(validate_profile_name(ok).is_ok(), "esperava Ok para {ok:?}");
         }
 
@@ -2267,7 +2303,10 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(
-                matches!(validate_profile_name(bad), Err(CoreError::InvalidProfileName(_))),
+                matches!(
+                    validate_profile_name(bad),
+                    Err(CoreError::InvalidProfileName(_))
+                ),
                 "esperava InvalidProfileName para {bad:?}"
             );
         }
@@ -2302,7 +2341,12 @@ mod tests {
             assert!(p.validate().is_ok());
         }
 
-        for bad_core in [i32::MIN, CORE_OFFSET_MIN_MHZ - 1, CORE_OFFSET_MAX_MHZ + 1, i32::MAX] {
+        for bad_core in [
+            i32::MIN,
+            CORE_OFFSET_MIN_MHZ - 1,
+            CORE_OFFSET_MAX_MHZ + 1,
+            i32::MAX,
+        ] {
             let mut p = GpuProfile::stock_default();
             p.core.offset_mhz = bad_core;
             assert!(matches!(
@@ -2316,7 +2360,12 @@ mod tests {
             ));
         }
 
-        for bad_mem in [i32::MIN, MEM_OFFSET_MIN_MHZ - 1, MEM_OFFSET_MAX_MHZ + 1, i32::MAX] {
+        for bad_mem in [
+            i32::MIN,
+            MEM_OFFSET_MIN_MHZ - 1,
+            MEM_OFFSET_MAX_MHZ + 1,
+            i32::MAX,
+        ] {
             let mut p = GpuProfile::stock_default();
             p.mem_offset_mhz = bad_mem;
             assert!(matches!(
@@ -2404,7 +2453,10 @@ mod tests {
         // point_offsets_khz: 255 entradas (1..=255) aceitas; 256 entradas (0..=255) rejeitadas no TOML.
         let mut p_255 = GpuProfile::stock_default();
         for idx in 1..=255u8 {
-            p_255.core.point_offsets_khz.insert(idx, i32::from(idx) * 100);
+            p_255
+                .core
+                .point_offsets_khz
+                .insert(idx, i32::from(idx) * 100);
         }
         assert!(p_255.validate().is_ok());
         assert_eq!(
@@ -2416,7 +2468,10 @@ mod tests {
         p_256.core.point_offsets_khz.insert(0, 0);
         assert!(matches!(
             GpuProfile::from_toml_str(&p_256.to_toml_string().unwrap()),
-            Err(CoreError::TooManyVfPointOffsets { count: 256, max: 255 })
+            Err(CoreError::TooManyVfPointOffsets {
+                count: 256,
+                max: 255
+            })
         ));
 
         // TOML malformado, campos faltando e chaves/variantes invalidas
@@ -2476,12 +2531,18 @@ mod tests {
         } else {
             "5 = 1000"
         };
-        assert!(map_toml.contains(needle), "formato TOML inesperado: {map_toml}");
+        assert!(
+            map_toml.contains(needle),
+            "formato TOML inesperado: {map_toml}"
+        );
         for bad_key in ["abc", "256", "-1"] {
             let mutated = map_toml.replace(needle, &format!("\"{bad_key}\" = 1000"));
             assert_ne!(mutated, map_toml);
             assert!(
-                matches!(GpuProfile::from_toml_str(&mutated), Err(CoreError::TomlDeserialize(_))),
+                matches!(
+                    GpuProfile::from_toml_str(&mutated),
+                    Err(CoreError::TomlDeserialize(_))
+                ),
                 "esperava TomlDeserialize para chave {bad_key:?}"
             );
         }
@@ -2541,15 +2602,24 @@ mod tests {
     fn enum_codecs_and_invalid_wire_values() {
         assert_eq!(u8::from(TimingStandard::Reduced), 0);
         assert_eq!(u8::from(TimingStandard::Full), 1);
-        assert_eq!(TimingStandard::try_from(0).unwrap(), TimingStandard::Reduced);
+        assert_eq!(
+            TimingStandard::try_from(0).unwrap(),
+            TimingStandard::Reduced
+        );
         assert_eq!(TimingStandard::try_from(1).unwrap(), TimingStandard::Full);
         assert!(TimingStandard::try_from(2).is_err());
         assert!(TimingStandard::try_from(255).is_err());
 
         assert_eq!(u8::from(ColorProfileTarget::Sdr), 0);
         assert_eq!(u8::from(ColorProfileTarget::Hdr), 1);
-        assert_eq!(ColorProfileTarget::try_from(0).unwrap(), ColorProfileTarget::Sdr);
-        assert_eq!(ColorProfileTarget::try_from(1).unwrap(), ColorProfileTarget::Hdr);
+        assert_eq!(
+            ColorProfileTarget::try_from(0).unwrap(),
+            ColorProfileTarget::Sdr
+        );
+        assert_eq!(
+            ColorProfileTarget::try_from(1).unwrap(),
+            ColorProfileTarget::Hdr
+        );
         assert!(ColorProfileTarget::try_from(2).is_err());
         assert!(ColorProfileTarget::try_from(255).is_err());
 
@@ -2794,9 +2864,7 @@ mod tests {
         let effs: Vec<u32> = staircase.iter().map(|p| p.effective_freq_khz).collect();
         assert_eq!(
             effs,
-            vec![
-                1_500_000, 1_500_000, 1_500_000, 1_650_000, 1_650_000, 1_650_000, 1_650_000
-            ]
+            vec![1_500_000, 1_500_000, 1_500_000, 1_650_000, 1_650_000, 1_650_000, 1_650_000]
         );
         let offs: Vec<i32> = staircase.iter().map(|p| p.offset_khz).collect();
         assert_eq!(offs, vec![0, 100_000, 200_000, 0, 50_000, 100_000, 0]);
@@ -2886,15 +2954,30 @@ mod tests {
             ("GpuProfile", GpuProfile::SIGNATURE.to_string()),
             ("VfPoint", VfPoint::SIGNATURE.to_string()),
             ("GpuTelemetry", GpuTelemetry::SIGNATURE.to_string()),
-            ("SystemDiagnostics", SystemDiagnostics::SIGNATURE.to_string()),
+            (
+                "SystemDiagnostics",
+                SystemDiagnostics::SIGNATURE.to_string(),
+            ),
             ("LeaseInfo", LeaseInfo::SIGNATURE.to_string()),
             ("TimingStandard", TimingStandard::SIGNATURE.to_string()),
-            ("ColorProfileTarget", ColorProfileTarget::SIGNATURE.to_string()),
+            (
+                "ColorProfileTarget",
+                ColorProfileTarget::SIGNATURE.to_string(),
+            ),
             ("ColorCalibration", ColorCalibration::SIGNATURE.to_string()),
             ("DisplayModeInfo", DisplayModeInfo::SIGNATURE.to_string()),
-            ("DisplayOutputInfo", DisplayOutputInfo::SIGNATURE.to_string()),
-            ("CustomModeRequest", CustomModeRequest::SIGNATURE.to_string()),
-            ("PendingDisplayChange", PendingDisplayChange::SIGNATURE.to_string()),
+            (
+                "DisplayOutputInfo",
+                DisplayOutputInfo::SIGNATURE.to_string(),
+            ),
+            (
+                "CustomModeRequest",
+                CustomModeRequest::SIGNATURE.to_string(),
+            ),
+            (
+                "PendingDisplayChange",
+                PendingDisplayChange::SIGNATURE.to_string(),
+            ),
             ("KdeDiagnostics", KdeDiagnostics::SIGNATURE.to_string()),
             ("CvtTimingPreview", CvtTimingPreview::SIGNATURE.to_string()),
         ];
@@ -2911,9 +2994,22 @@ mod tests {
         let max_output = "A".repeat(32);
         assert!(validate_output_name(&max_output).is_ok());
         assert!(validate_output_name(&"A".repeat(33)).is_err());
-        for bad in ["", "-", "_", "-DP1", "_DP1", "DP\\1", "DP/1", "DP\x001", "DP-\u{00e9}"] {
+        for bad in [
+            "",
+            "-",
+            "_",
+            "-DP1",
+            "_DP1",
+            "DP\\1",
+            "DP/1",
+            "DP\x001",
+            "DP-\u{00e9}",
+        ] {
             assert!(
-                matches!(validate_output_name(bad), Err(CoreError::InvalidOutputName(_))),
+                matches!(
+                    validate_output_name(bad),
+                    Err(CoreError::InvalidOutputName(_))
+                ),
                 "esperava erro para {bad:?}"
             );
         }
@@ -2926,19 +3022,74 @@ mod tests {
         }
 
         let id = ColorCalibration::identity();
-        assert!(!ColorCalibration { brightness_milli: 1, ..id }.is_identity());
-        assert!(!ColorCalibration { contrast_milli: 1001, ..id }.is_identity());
-        assert!(!ColorCalibration { gamma_r_milli: 1001, ..id }.is_identity());
-        assert!(!ColorCalibration { gamma_g_milli: 1001, ..id }.is_identity());
-        assert!(!ColorCalibration { gamma_b_milli: 1001, ..id }.is_identity());
+        assert!(!ColorCalibration {
+            brightness_milli: 1,
+            ..id
+        }
+        .is_identity());
+        assert!(!ColorCalibration {
+            contrast_milli: 1001,
+            ..id
+        }
+        .is_identity());
+        assert!(!ColorCalibration {
+            gamma_r_milli: 1001,
+            ..id
+        }
+        .is_identity());
+        assert!(!ColorCalibration {
+            gamma_g_milli: 1001,
+            ..id
+        }
+        .is_identity());
+        assert!(!ColorCalibration {
+            gamma_b_milli: 1001,
+            ..id
+        }
+        .is_identity());
 
-        assert!(ColorCalibration { brightness_milli: i32::MIN, ..id }.validate().is_err());
-        assert!(ColorCalibration { brightness_milli: i32::MAX, ..id }.validate().is_err());
-        assert!(ColorCalibration { contrast_milli: 0, ..id }.validate().is_err());
-        assert!(ColorCalibration { contrast_milli: u32::MAX, ..id }.validate().is_err());
-        assert!(ColorCalibration { gamma_r_milli: 0, ..id }.validate().is_err());
-        assert!(ColorCalibration { gamma_g_milli: u32::MAX, ..id }.validate().is_err());
-        assert!(ColorCalibration { gamma_b_milli: u32::MAX, ..id }.validate().is_err());
+        assert!(ColorCalibration {
+            brightness_milli: i32::MIN,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            brightness_milli: i32::MAX,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            contrast_milli: 0,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            contrast_milli: u32::MAX,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_r_milli: 0,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_g_milli: u32::MAX,
+            ..id
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_b_milli: u32::MAX,
+            ..id
+        }
+        .validate()
+        .is_err());
 
         assert!(validate_custom_mode_params(320, 240, 24_000).is_ok());
         assert!(validate_custom_mode_params(15_360, 8_640, 540_000).is_ok());
@@ -3206,7 +3357,10 @@ speed_percent = 90
         };
         assert_eq!(
             gs.build_args().unwrap(),
-            vec!["-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080", "-S", "stretch", "-r", "180"]
+            vec![
+                "-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080", "-S", "stretch", "-r",
+                "180"
+            ]
         );
         assert_eq!(
             gs.format_command("%command%").unwrap(),
@@ -3222,13 +3376,31 @@ speed_percent = 90
             gs_no_stretch.build_args().unwrap(),
             vec!["-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080"]
         );
-        assert!(GamescopeConfig { width: 100, ..gs.clone() }.validate().is_err());
-        assert!(GamescopeConfig { output_height: 100, ..gs.clone() }.validate().is_err());
-        assert!(GamescopeConfig { refresh_hz: 1000, ..gs }.validate().is_err());
+        assert!(GamescopeConfig {
+            width: 100,
+            ..gs.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GamescopeConfig {
+            output_height: 100,
+            ..gs.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(GamescopeConfig {
+            refresh_hz: 1000,
+            ..gs
+        }
+        .validate()
+        .is_err());
 
         // 3. validate_env_3d: aceita chaves validas, rejeita invalida e controle.
         let ok_env = BTreeMap::from([
-            (String::from("__GL_THREADED_OPTIMIZATIONS"), String::from("1")),
+            (
+                String::from("__GL_THREADED_OPTIMIZATIONS"),
+                String::from("1"),
+            ),
             (String::from("DXVK_FRAME_RATE"), String::from("180")),
         ]);
         assert!(validate_env_3d(&ok_env).is_ok());
@@ -3240,20 +3412,38 @@ speed_percent = 90
         assert!(validate_env_3d(&bad_val).is_err());
 
         // 4. ColorSpaceKind e ColorRangeKind parse_str / as_str.
-        assert_eq!(ColorSpaceKind::parse_str("rgb").unwrap(), ColorSpaceKind::Rgb);
-        assert_eq!(ColorSpaceKind::parse_str("YCbCr4:4:4").unwrap(), ColorSpaceKind::YCbCr444);
-        assert_eq!(ColorSpaceKind::parse_str("ycbcr422").unwrap(), ColorSpaceKind::YCbCr422);
+        assert_eq!(
+            ColorSpaceKind::parse_str("rgb").unwrap(),
+            ColorSpaceKind::Rgb
+        );
+        assert_eq!(
+            ColorSpaceKind::parse_str("YCbCr4:4:4").unwrap(),
+            ColorSpaceKind::YCbCr444
+        );
+        assert_eq!(
+            ColorSpaceKind::parse_str("ycbcr422").unwrap(),
+            ColorSpaceKind::YCbCr422
+        );
         assert!(ColorSpaceKind::parse_str("invalid").is_err());
 
-        assert_eq!(ColorRangeKind::parse_str("full").unwrap(), ColorRangeKind::Full);
-        assert_eq!(ColorRangeKind::parse_str("Limited").unwrap(), ColorRangeKind::Limited);
+        assert_eq!(
+            ColorRangeKind::parse_str("full").unwrap(),
+            ColorRangeKind::Full
+        );
+        assert_eq!(
+            ColorRangeKind::parse_str("Limited").unwrap(),
+            ColorRangeKind::Limited
+        );
         assert!(ColorRangeKind::parse_str("auto").is_err());
 
         // 5. Assinaturas D-Bus planas (sem variant 'v').
         for (name, sig) in [
             ("GpuProfile", GpuProfile::SIGNATURE.to_string()),
             ("GpuTelemetry", GpuTelemetry::SIGNATURE.to_string()),
-            ("DisplayOutputInfo", DisplayOutputInfo::SIGNATURE.to_string()),
+            (
+                "DisplayOutputInfo",
+                DisplayOutputInfo::SIGNATURE.to_string(),
+            ),
             ("GamescopeConfig", GamescopeConfig::SIGNATURE.to_string()),
         ] {
             assert!(!sig.contains('v'), "assinatura dinamica em {name}: {sig}");

@@ -413,7 +413,7 @@ pub(crate) mod tests {
                 .collect())
         }
 
-    fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
+        fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
             self.set_calls
                 .lock()
                 .unwrap()
@@ -572,7 +572,8 @@ pub(crate) mod tests {
 
     #[test]
     fn real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output() {
-        let client = NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(64)), vec![0]);
+        let client =
+            NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(64)), vec![0]);
         let backend = RealNvkmsBackend::from_client(client, NVKMS_HEADER_VERSION);
 
         assert!(backend.is_available());
@@ -695,10 +696,8 @@ pub(crate) mod tests {
             Err(ColorError::BackendFailed(_))
         ));
 
-        let abi_client = NvkmsClient::with_transport(
-            Box::new(ErrorTransport { abi_mismatch: true }),
-            vec![0],
-        );
+        let abi_client =
+            NvkmsClient::with_transport(Box::new(ErrorTransport { abi_mismatch: true }), vec![0]);
         let abi_backend = RealNvkmsBackend::from_client(abi_client, NVKMS_HEADER_VERSION);
         assert!(matches!(
             abi_backend.get_vibrance("DP-1"),

@@ -93,7 +93,9 @@ pub enum NvApiError {
         min_khz: i32,
         max_khz: i32,
     },
-    #[error("falha ao aplicar offsets V/F ({apply_status}) e falha no rollback ({rollback_status})")]
+    #[error(
+        "falha ao aplicar offsets V/F ({apply_status}) e falha no rollback ({rollback_status})"
+    )]
     RollbackFailed {
         apply_status: String,
         rollback_status: String,
@@ -225,8 +227,13 @@ impl NvApi {
     pub fn read_vf_control(
         &self,
         gpu_index: usize,
-    ) -> Result<(Box<ClockClientClkVfPointsInfoV1>, Box<ClockClientClkVfPointsControlV1>), NvApiError>
-    {
+    ) -> Result<
+        (
+            Box<ClockClientClkVfPointsInfoV1>,
+            Box<ClockClientClkVfPointsControlV1>,
+        ),
+        NvApiError,
+    > {
         let handle = *self
             .gpu_handles
             .get(gpu_index)
@@ -321,9 +328,8 @@ impl NvApi {
                 && info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
             {
                 control.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
-                control.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
-                    freq_offset_khz: 0,
-                };
+                control.vf_points[idx].data.prog =
+                    ClockClientClkVfPointControlProgV1 { freq_offset_khz: 0 };
             }
         }
         self.clock_client_clk_vf_points_set_control(handle, control.as_mut())
@@ -913,7 +919,10 @@ mod tests {
         });
 
         let api = NvApi::new().expect("falha ao inicializar NvAPI em modo somente leitura");
-        assert!(api.gpu_count() >= 1, "nenhuma GPU fisica retornada pela NvAPI");
+        assert!(
+            api.gpu_count() >= 1,
+            "nenhuma GPU fisica retornada pela NvAPI"
+        );
 
         let reading = api
             .read_vf_curve_with_reference(0, reference_max_clock_khz)
@@ -995,7 +1004,12 @@ mod tests {
             .expect("curva V/F vazia")
             .index;
         // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
-        let orig_raw_offset = unsafe { original_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
+        let orig_raw_offset = unsafe {
+            original_ctrl.vf_points[usize::from(target_idx)]
+                .data
+                .prog
+                .freq_offset_khz
+        };
         println!(
             "VF WRITE SMOKE: divisor={}x target_idx={target_idx} orig_raw_offset_khz={orig_raw_offset}",
             reading_before.clock_domain_divisor
@@ -1031,9 +1045,10 @@ mod tests {
         let delta_raw = 13_000 * (reading_before.clock_domain_divisor as i32);
         let mut test_ctrl = original_ctrl.clone();
         test_ctrl.vf_points[usize::from(target_idx)].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
-        test_ctrl.vf_points[usize::from(target_idx)].data.prog = ClockClientClkVfPointControlProgV1 {
-            freq_offset_khz: orig_raw_offset.saturating_add(delta_raw),
-        };
+        test_ctrl.vf_points[usize::from(target_idx)].data.prog =
+            ClockClientClkVfPointControlProgV1 {
+                freq_offset_khz: orig_raw_offset.saturating_add(delta_raw),
+            };
         api.clock_client_clk_vf_points_set_control(handle, test_ctrl.as_mut())
             .expect("SetControl +13MHz falhou");
 
@@ -1041,8 +1056,12 @@ mod tests {
             .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
             .expect("GetControl pos-escrita falhou");
         // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
-        let after_raw_offset =
-            unsafe { after_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
+        let after_raw_offset = unsafe {
+            after_ctrl.vf_points[usize::from(target_idx)]
+                .data
+                .prog
+                .freq_offset_khz
+        };
         println!("VF WRITE SMOKE: after_raw_offset_khz={after_raw_offset}");
         assert_eq!(after_raw_offset, orig_raw_offset.saturating_add(delta_raw));
     }

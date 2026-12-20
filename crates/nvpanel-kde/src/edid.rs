@@ -94,7 +94,12 @@ pub fn read_output_edid_limits_from_dir(
         let edid_path = entry.path().join("edid");
         let bytes = match fs::read(&edid_path) {
             Ok(b) => b,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) =>
+            {
                 debug!(path = %edid_path.display(), "EDID indisponivel para leitura: {err}");
                 continue;
             }

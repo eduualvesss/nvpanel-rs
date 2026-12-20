@@ -3,6 +3,11 @@
 //! Usa apenas `std` (sem `tempfile`), sobe `dbus-daemon` privado efemero e
 //! resolve binarios do workspace sem pulos silenciosos.
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test harness; production code denies these lints"
+)]
 #![allow(dead_code)]
 
 use std::fs;

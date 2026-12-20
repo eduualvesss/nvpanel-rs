@@ -67,7 +67,10 @@ async fn measure_telemetry_cache_hit_allocations_and_latency() {
     });
 
     // Popula o cache com uma leitura inicial (miss).
-    let _ = state.get_telemetry().await.expect("cache prime deve ter sucesso");
+    let _ = state
+        .get_telemetry()
+        .await
+        .expect("cache prime deve ter sucesso");
 
     const ITERATIONS: usize = 50_000;
     ALLOC_COUNT.store(0, Ordering::Relaxed);
@@ -75,7 +78,10 @@ async fn measure_telemetry_cache_hit_allocations_and_latency() {
     COUNT_ENABLED.store(true, Ordering::Relaxed);
     let start = Instant::now();
     for _ in 0..ITERATIONS {
-        let t = state.get_telemetry().await.expect("cache hit deve ter sucesso");
+        let t = state
+            .get_telemetry()
+            .await
+            .expect("cache hit deve ter sucesso");
         std::hint::black_box(t);
     }
     let elapsed = start.elapsed();

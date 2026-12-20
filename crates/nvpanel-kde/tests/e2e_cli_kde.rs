@@ -1,3 +1,8 @@
+#![expect(
+    clippy::panic,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 mod common;
 
 use common::{build_kde_harness, resolve_workspace_bin, PrivateDbusBus, TempWorkDir};
@@ -135,7 +140,10 @@ async fn e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc() {
     // 1. display list
     let list_out = run_cli(bus.address(), work_dir.path(), &["display", "list"]).await;
     assert!(list_out.contains("DP-1"), "stdout inesperado: {list_out}");
-    assert!(list_out.contains("HDMI-A-1"), "stdout inesperado: {list_out}");
+    assert!(
+        list_out.contains("HDMI-A-1"),
+        "stdout inesperado: {list_out}"
+    );
     assert!(list_out.contains("1920x1080@180.000 Hz [atual, preferido]"));
     assert!(list_out.contains("Digital Vibrance: 0"));
 
@@ -150,15 +158,29 @@ async fn e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc() {
         vib_out.contains("Digital Vibrance da saida DP-1 ajustado para 250."),
         "stdout inesperado: {vib_out}"
     );
-    assert_eq!(harness.vibrance.set_calls(), vec![(String::from("DP-1"), 250)]);
-    let saved = harness.color_store.load().expect("estado de cor salvo deve ser legivel");
+    assert_eq!(
+        harness.vibrance.set_calls(),
+        vec![(String::from("DP-1"), 250)]
+    );
+    let saved = harness
+        .color_store
+        .load()
+        .expect("estado de cor salvo deve ser legivel");
     assert_eq!(saved.vibrance.get("DP-1"), Some(&250));
 
     // 3. display calibrate DP-1 --target sdr --gamma 1.2
     let cal_out = run_cli(
         bus.address(),
         work_dir.path(),
-        &["display", "calibrate", "DP-1", "--target", "sdr", "--gamma", "1.2"],
+        &[
+            "display",
+            "calibrate",
+            "DP-1",
+            "--target",
+            "sdr",
+            "--gamma",
+            "1.2",
+        ],
     )
     .await;
     let icc_dir = work_dir.path().join("icc");
@@ -211,21 +233,43 @@ async fn e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc() {
 
     // 5. display reapply-color
     harness.vibrance.clear_set_calls();
-    let reapply_out =
-        run_cli(bus.address(), work_dir.path(), &["display", "reapply-color"]).await;
+    let reapply_out = run_cli(
+        bus.address(),
+        work_dir.path(),
+        &["display", "reapply-color"],
+    )
+    .await;
     assert!(
         reapply_out.contains("Digital Vibrance salvo reaplicado em 1 saida(s) conectada(s)."),
         "stdout inesperado: {reapply_out}"
     );
-    assert_eq!(harness.vibrance.set_calls(), vec![(String::from("DP-1"), 250)]);
+    assert_eq!(
+        harness.vibrance.set_calls(),
+        vec![(String::from("DP-1"), 250)]
+    );
 
     // 6. display diagnostics
     let diag_out = run_cli(bus.address(), work_dir.path(), &["display", "diagnostics"]).await;
-    assert!(diag_out.contains("kscreen disponivel:   true"), "stdout: {diag_out}");
-    assert!(diag_out.contains("nvkms disponivel:     true"), "stdout: {diag_out}");
-    assert!(diag_out.contains("nvkms ABI status:     matched_580xx"), "stdout: {diag_out}");
-    assert!(diag_out.contains("nvkms driver versao:  580.196.11"), "stdout: {diag_out}");
-    assert!(diag_out.contains("Sessao (XDG):         wayland"), "stdout: {diag_out}");
+    assert!(
+        diag_out.contains("kscreen disponivel:   true"),
+        "stdout: {diag_out}"
+    );
+    assert!(
+        diag_out.contains("nvkms disponivel:     true"),
+        "stdout: {diag_out}"
+    );
+    assert!(
+        diag_out.contains("nvkms ABI status:     matched_580xx"),
+        "stdout: {diag_out}"
+    );
+    assert!(
+        diag_out.contains("nvkms driver versao:  580.196.11"),
+        "stdout: {diag_out}"
+    );
+    assert!(
+        diag_out.contains("Sessao (XDG):         wayland"),
+        "stdout: {diag_out}"
+    );
 
     // Verifica todas as invocacoes enviadas ao mock KScreenRunner
     let calls = harness.runner.calls();

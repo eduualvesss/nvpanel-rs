@@ -3,6 +3,12 @@
 //! `zbus` sem panicos ao lidar com `HardwareWorkerHandle`, `watchdog`,
 //! `ProfileStore`, `LeaseManager` e `NameOwnerChanged`.
 
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH};
 use nvpanel_core::{
     CoreMode, CoreTuning, FanCurveConfig, FanMode, FanTarget, GpuProfile, GpuTelemetry, LeaseInfo,
@@ -454,13 +460,11 @@ async fn daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
         .release_lease(&lease.lease_id)
         .await
         .expect("ReleaseLease deve liberar lease");
-    assert!(
-        proxy
-            .list_leases()
-            .await
-            .expect("ListLeases pos-release deve responder")
-            .is_empty()
-    );
+    assert!(proxy
+        .list_leases()
+        .await
+        .expect("ListLeases pos-release deve responder")
+        .is_empty());
 
     // 5. Desconexao abrupta de um cliente com lease ativo dispara NameOwnerChanged
     let ephemeral_conn = zbus::connection::Builder::address(bus.address())

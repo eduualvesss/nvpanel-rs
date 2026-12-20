@@ -23,9 +23,15 @@ const SRGB_G_XYZ_D50: (f64, f64, f64) = (0.38511658, 0.71690369, 0.09706116);
 const SRGB_B_XYZ_D50: (f64, f64, f64) = (0.14305115, 0.06060791, 0.71391296);
 // Matriz de adaptacao cromatica Bradford D65 -> D50 (tag `chad`, `sf32` 3x3 row-major).
 const BRADFORD_D65_TO_D50: [f64; 9] = [
-    1.04788208, 0.02291870, -0.05021667,
-    0.02958679, 0.99047852, -0.01707458,
-    -0.00924683, 0.01507568, 0.75167847,
+    1.04788208,
+    0.02291870,
+    -0.05021667,
+    0.02958679,
+    0.99047852,
+    -0.01707458,
+    -0.00924683,
+    0.01507568,
+    0.75167847,
 ];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -698,7 +704,10 @@ mod tests {
             return Err(format!("perfil muito curto: {} bytes", bytes.len()));
         }
         if !bytes.len().is_multiple_of(4) {
-            return Err(format!("tamanho total desalinhado em 4 bytes: {}", bytes.len()));
+            return Err(format!(
+                "tamanho total desalinhado em 4 bytes: {}",
+                bytes.len()
+            ));
         }
 
         let declared_size = read_u32_be(bytes, 0) as usize;
@@ -724,7 +733,9 @@ mod tests {
         let tag_count = read_u32_be(bytes, 128) as usize;
         let table_end = 132 + tag_count * 12;
         if table_end > bytes.len() {
-            return Err(format!("tabela de tags excede tamanho do arquivo ({table_end})"));
+            return Err(format!(
+                "tabela de tags excede tamanho do arquivo ({table_end})"
+            ));
         }
 
         let mut tags: HashMap<[u8; 4], &[u8]> = HashMap::with_capacity(tag_count);
@@ -736,10 +747,14 @@ mod tests {
             let size = read_u32_be(bytes, base + 8) as usize;
 
             if offset < table_end {
-                return Err(format!("tag {sig:?} sobrepoe tabela de tags (offset={offset})"));
+                return Err(format!(
+                    "tag {sig:?} sobrepoe tabela de tags (offset={offset})"
+                ));
             }
             if !offset.is_multiple_of(4) {
-                return Err(format!("tag {sig:?} sem alinhamento de 4 bytes (offset={offset})"));
+                return Err(format!(
+                    "tag {sig:?} sem alinhamento de 4 bytes (offset={offset})"
+                ));
             }
             let end = offset
                 .checked_add(size)
@@ -759,7 +774,10 @@ mod tests {
         ranges.sort_by_key(|&(start, _)| start);
         for pair in ranges.windows(2) {
             if pair[0].1 > pair[1].0 {
-                return Err(format!("sobreposicao de dados entre tags: {:?} e {:?}", pair[0], pair[1]));
+                return Err(format!(
+                    "sobreposicao de dados entre tags: {:?} e {:?}",
+                    pair[0], pair[1]
+                ));
             }
         }
 
@@ -931,9 +949,15 @@ mod tests {
             assert!(parsed.desc_ascii.contains("DP-1"));
             assert_eq!(parsed.cprt_ascii, "nvpanel-rs MIT");
 
-            assert!((parsed.r_xyz.0 + parsed.g_xyz.0 + parsed.b_xyz.0 - parsed.wtpt.0).abs() < 0.001);
-            assert!((parsed.r_xyz.1 + parsed.g_xyz.1 + parsed.b_xyz.1 - parsed.wtpt.1).abs() < 0.001);
-            assert!((parsed.r_xyz.2 + parsed.g_xyz.2 + parsed.b_xyz.2 - parsed.wtpt.2).abs() < 0.001);
+            assert!(
+                (parsed.r_xyz.0 + parsed.g_xyz.0 + parsed.b_xyz.0 - parsed.wtpt.0).abs() < 0.001
+            );
+            assert!(
+                (parsed.r_xyz.1 + parsed.g_xyz.1 + parsed.b_xyz.1 - parsed.wtpt.1).abs() < 0.001
+            );
+            assert!(
+                (parsed.r_xyz.2 + parsed.g_xyz.2 + parsed.b_xyz.2 - parsed.wtpt.2).abs() < 0.001
+            );
 
             for trc in [&parsed.r_trc, &parsed.g_trc, &parsed.b_trc] {
                 assert_eq!(trc.len(), 256);
@@ -1057,7 +1081,10 @@ mod tests {
                 Err(IccError::Core(CoreError::InvalidColorCalibration(_)))
             ));
         }
-        assert!(!base_dir.exists(), "nenhum diretorio deve ser criado em erro");
+        assert!(
+            !base_dir.exists(),
+            "nenhum diretorio deve ser criado em erro"
+        );
 
         let unsafe_store = IccStore::new(PathBuf::from("/safe/../escape"));
         assert!(matches!(
@@ -1114,7 +1141,10 @@ mod tests {
         verify_and_parse_icc_v2_4(&bytes2).unwrap();
 
         store.cleanup_old_profiles("DP-1", ColorProfileTarget::Hdr, Some(&path2));
-        assert!(!path1.exists(), "perfil antigo deve ser removido apos cleanup");
+        assert!(
+            !path1.exists(),
+            "perfil antigo deve ser removido apos cleanup"
+        );
         assert!(path2.exists(), "perfil atual deve ser preservado");
 
         let tmp_entries: Vec<_> = fs::read_dir(&temp_dir)
@@ -1122,7 +1152,10 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
-        assert!(tmp_entries.is_empty(), "residuo .tmp.* encontrado: {tmp_entries:?}");
+        assert!(
+            tmp_entries.is_empty(),
+            "residuo .tmp.* encontrado: {tmp_entries:?}"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

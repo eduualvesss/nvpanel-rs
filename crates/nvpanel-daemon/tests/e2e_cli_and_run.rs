@@ -1,6 +1,11 @@
 //! Pilar 1: testes E2E dos binarios reais `nvpanel-cli` e `nvpanel-run` contra
 //! `DaemonService` real em barramento `dbus-daemon` privado efemero.
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 mod common;
 
 use common::{

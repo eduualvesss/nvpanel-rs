@@ -213,7 +213,10 @@ impl NvkmsClient {
     /// Enumera todas as saidas NVKMS mapeadas para nomes DRM/KScreen (`DP-1`, `HDMI-A-1`, etc.)
     /// em modo estritamente somente leitura.
     pub fn list_displays(&self) -> Result<Vec<NvkmsDisplayInfo>, NvkmsError> {
-        let guard = self.transport.lock().map_err(|_| NvkmsError::LockPoisoned)?;
+        let guard = self
+            .transport
+            .lock()
+            .map_err(|_| NvkmsError::LockPoisoned)?;
         let transport: &dyn NvkmsTransport = guard.as_ref();
 
         let mut all_displays = Vec::new();
@@ -280,7 +283,10 @@ impl NvkmsClient {
             });
         }
 
-        let guard = self.transport.lock().map_err(|_| NvkmsError::LockPoisoned)?;
+        let guard = self
+            .transport
+            .lock()
+            .map_err(|_| NvkmsError::LockPoisoned)?;
         let transport: &dyn NvkmsTransport = guard.as_ref();
 
         let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
@@ -300,12 +306,8 @@ impl NvkmsClient {
                 }
             };
 
-            let displays = enumerate_device_displays(
-                transport,
-                &dev,
-                rm_device_id,
-                &mut drm_type_counters,
-            )?;
+            let displays =
+                enumerate_device_displays(transport, &dev, rm_device_id, &mut drm_type_counters)?;
             if let Some(target) = displays.into_iter().find(|d| d.output_name == output_name) {
                 let valid = query_dpy_attribute_valid_values(
                     transport,
@@ -418,7 +420,10 @@ impl NvkmsClient {
     ) -> Result<(), NvkmsError> {
         validate_output_name(output_name)?;
 
-        let guard = self.transport.lock().map_err(|_| NvkmsError::LockPoisoned)?;
+        let guard = self
+            .transport
+            .lock()
+            .map_err(|_| NvkmsError::LockPoisoned)?;
         let transport: &dyn NvkmsTransport = guard.as_ref();
 
         let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
@@ -438,12 +443,8 @@ impl NvkmsClient {
                 }
             };
 
-            let displays = enumerate_device_displays(
-                transport,
-                &dev,
-                rm_device_id,
-                &mut drm_type_counters,
-            )?;
+            let displays =
+                enumerate_device_displays(transport, &dev, rm_device_id, &mut drm_type_counters)?;
             if let Some(target) = displays.into_iter().find(|d| d.output_name == output_name) {
                 let valid = query_dpy_attribute_valid_values(
                     transport,
@@ -647,8 +648,7 @@ fn enumerate_device_displays(
                 continue;
             };
 
-            let drm_prefix =
-                connector_type_to_drm_prefix(conn.connector_type, dpy.mobile_internal);
+            let drm_prefix = connector_type_to_drm_prefix(conn.connector_type, dpy.mobile_internal);
             let output_name = if conn.physical_index != u32::MAX {
                 let key = (
                     conn.physical_index,
@@ -786,7 +786,9 @@ fn enumerate_device_displays(
             };
 
             // Caso DVI-I possua dois dpyIds para o mesmo conector fisico, prioriza o conectado/ativo.
-            if let Some(existing) = results.iter_mut().find(|item| item.output_name == output_name)
+            if let Some(existing) = results
+                .iter_mut()
+                .find(|item| item.output_name == output_name)
             {
                 if (!existing.connected && info.connected)
                     || (existing.vibrance.is_none() && info.vibrance.is_some())
@@ -1466,10 +1468,8 @@ mod tests {
                         let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
                         // Na porta DP-1, o dpy TMDS (0x200) esta conectado (adaptador passivo);
                         // na porta DP-2, 0x400 esta conectado.
-                        params.reply.connected = u8::from(matches!(
-                            params.request.dpyId.opaqueDpyId,
-                            0x200 | 0x400
-                        ));
+                        params.reply.connected =
+                            u8::from(matches!(params.request.dpyId.opaqueDpyId, 0x200 | 0x400));
                         Ok(())
                     }
                     ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
@@ -1610,8 +1610,12 @@ mod tests {
                         let params = as_mut_struct::<ffi::NvKmsGetDpyAttributeParams>(payload);
                         let gpu_id = params.request.deviceHandle - 1;
                         if params.request.attribute == ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE {
-                            params.reply.value =
-                                *self.vibrance_by_gpu.lock().unwrap().get(&gpu_id).unwrap_or(&0);
+                            params.reply.value = *self
+                                .vibrance_by_gpu
+                                .lock()
+                                .unwrap()
+                                .get(&gpu_id)
+                                .unwrap_or(&0);
                             Ok(())
                         } else {
                             Err(NvkmsError::IoctlFailed {
@@ -1743,7 +1747,8 @@ mod tests {
                     }
                     ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
                         let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
-                        params.reply.connected = u8::from(params.request.dpyId.opaqueDpyId == 0x200);
+                        params.reply.connected =
+                            u8::from(params.request.dpyId.opaqueDpyId == 0x200);
                         Ok(())
                     }
                     ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
@@ -1838,7 +1843,10 @@ mod tests {
             })
         ));
         assert_eq!(*free_calls.lock().unwrap(), 1);
-        assert_eq!(*calls.lock().unwrap().last().unwrap(), ffi::NVKMS_IOCTL_FREE_DEVICE);
+        assert_eq!(
+            *calls.lock().unwrap().last().unwrap(),
+            ffi::NVKMS_IOCTL_FREE_DEVICE
+        );
     }
 
     #[test]
@@ -1929,7 +1937,10 @@ mod tests {
             client.set_digital_vibrance("DP-1", 100),
             Err(NvkmsError::AttributeUnsupported { .. })
         ));
-        assert!(!calls.lock().unwrap().contains(&ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE));
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .contains(&ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE));
         assert_eq!(*free_calls.lock().unwrap(), 1);
     }
 
@@ -1996,7 +2007,8 @@ mod tests {
                         Ok(())
                     }
                     ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
-                        let p = as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                        let p =
+                            as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
                         p.reply.common.readable = 1;
                         p.reply.common.writable = self.writable;
                         p.reply.common.type_ = self.attr_type;
@@ -2015,7 +2027,8 @@ mod tests {
                     }),
                     ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE => {
                         let p = as_mut_struct::<ffi::NvKmsSetDpyAttributeParams>(payload);
-                        *self.last_set.lock().unwrap() = Some((p.request.attribute, p.request.value));
+                        *self.last_set.lock().unwrap() =
+                            Some((p.request.attribute, p.request.value));
                         Ok(())
                     }
                     other => panic!("cmd inesperado: {other}"),

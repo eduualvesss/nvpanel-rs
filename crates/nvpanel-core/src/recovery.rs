@@ -43,7 +43,9 @@ pub fn bootloader_recovery_sections() -> &'static [RecoveryGuideSection] {
 /// Gera o guia completo em texto plano (sem emojis e sem travessoes longos).
 pub fn bootloader_recovery_guide() -> String {
     let mut lines = Vec::new();
-    lines.push(String::from("=== Guia de Recuperacao de Bootloader (nvpanel-rs) ==="));
+    lines.push(String::from(
+        "=== Guia de Recuperacao de Bootloader (nvpanel-rs) ===",
+    ));
     lines.push(String::from(
         "Use estes passos caso um perfil de boot cause instabilidade ou tela preta.",
     ));
@@ -72,7 +74,10 @@ mod tests {
     use super::*;
 
     fn assert_clean_ascii(text: &str, ctx: &str) {
-        assert!(text.is_ascii(), "{ctx} contem caractere nao-ASCII: {text:?}");
+        assert!(
+            text.is_ascii(),
+            "{ctx} contem caractere nao-ASCII: {text:?}"
+        );
         assert!(!text.contains('\u{2013}'), "{ctx} contem en-dash");
         assert!(!text.contains('\u{2014}'), "{ctx} contem em-dash");
         assert!(
@@ -119,7 +124,10 @@ mod tests {
             "grub-mkconfig",
             "nvpanel-daemon --reset",
         ] {
-            assert!(summary.contains(needle), "item ausente no summary: {needle}");
+            assert!(
+                summary.contains(needle),
+                "item ausente no summary: {needle}"
+            );
         }
     }
 }

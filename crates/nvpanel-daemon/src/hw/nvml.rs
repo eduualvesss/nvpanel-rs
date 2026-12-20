@@ -188,15 +188,15 @@ impl GpuBackend for RealGpuBackend {
             "temperature_threshold(AcousticCurr)",
             dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
         );
-        let default_temp_limit_c = match dev.temperature_threshold(TemperatureThreshold::AcousticMax)
-        {
-            Ok(v) => v,
-            Err(NvmlError::NotSupported) => temp_limit_c,
-            Err(err) => {
-                warn!("NVML falha ao ler 'temperature_threshold(AcousticMax)': {err}");
-                temp_limit_c
-            }
-        };
+        let default_temp_limit_c =
+            match dev.temperature_threshold(TemperatureThreshold::AcousticMax) {
+                Ok(v) => v,
+                Err(NvmlError::NotSupported) => temp_limit_c,
+                Err(err) => {
+                    warn!("NVML falha ao ler 'temperature_threshold(AcousticMax)': {err}");
+                    temp_limit_c
+                }
+            };
 
         let num_fans = log_nvml_read("num_fans", dev.num_fans());
         let mut fan_speeds_percent = Vec::with_capacity(num_fans as usize);
@@ -285,8 +285,10 @@ impl GpuBackend for RealGpuBackend {
         let power_limit_mw = dev
             .power_management_limit()
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let core_offset_mhz = log_nvml_read("snapshot.gpc_clock_vf_offset", dev.gpc_clock_vf_offset());
-        let mem_offset_mhz = log_nvml_read("snapshot.mem_clock_vf_offset", dev.mem_clock_vf_offset());
+        let core_offset_mhz =
+            log_nvml_read("snapshot.gpc_clock_vf_offset", dev.gpc_clock_vf_offset());
+        let mem_offset_mhz =
+            log_nvml_read("snapshot.mem_clock_vf_offset", dev.mem_clock_vf_offset());
 
         let fan_count = dev
             .num_fans()

@@ -6,13 +6,18 @@
 //! - `spawn_name_owner_watcher_with_shutdown` limpando lease apos queda abrupta
 //!   do cliente D-Bus.
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 mod common;
 
-use common::{
-    make_profile, AllowAllPolkit, IntegrationMockBackend, PrivateDbusBus, TempWorkDir,
-};
+use common::{make_profile, AllowAllPolkit, IntegrationMockBackend, PrivateDbusBus, TempWorkDir};
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH};
-use nvpanel_core::{CoreTuning, FanCurveConfig, FanCurvePoint, FanMode, FanTarget, GpuProfile, LeaseInfo};
+use nvpanel_core::{
+    CoreTuning, FanCurveConfig, FanCurvePoint, FanMode, FanTarget, GpuProfile, LeaseInfo,
+};
 use nvpanel_daemon::dbus_service::{
     spawn_login1_resume_watcher_with_address, spawn_name_owner_watcher_with_shutdown,
     DaemonService, DaemonState, DaemonStateConfig,

@@ -561,13 +561,14 @@ pub fn resolve_config_path_from_env(
             .join("kde-color.toml"));
     }
     if let Some(runtime) = xdg_runtime_dir.filter(|v| is_valid_private_root(v)) {
-        return Ok(PathBuf::from(runtime).join("nvpanel").join("kde-color.toml"));
+        return Ok(PathBuf::from(runtime)
+            .join("nvpanel")
+            .join("kde-color.toml"));
     }
     Err(ColorStateError::NoPrivateDir)
 }
 
-type ReapplyAction =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+type ReapplyAction = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 struct DebounceInner {
     generation: u64,
@@ -615,7 +616,10 @@ impl DebouncedReapplier {
             async move {
                 match reapply_saved_vibrance(&store, &bridge, &color).await {
                     Ok(count) if count > 0 => {
-                        info!(count, "Digital Vibrance salvo reaplicado apos evento do sistema");
+                        info!(
+                            count,
+                            "Digital Vibrance salvo reaplicado apos evento do sistema"
+                        );
                     }
                     Ok(_) => {
                         debug!("reaplicacao agendada concluida sem saidas alteradas");
@@ -771,8 +775,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reapply_saved_vibrance_applies_only_to_connected_outputs_and_handles_unavailable_backend()
-    {
+    async fn reapply_saved_vibrance_applies_only_to_connected_outputs_and_handles_unavailable_backend(
+    ) {
         let path = temp_store_path("reapply");
         let store = ColorStateStore::new(path.clone());
         store.set_output_vibrance("DP-1", 256).unwrap();

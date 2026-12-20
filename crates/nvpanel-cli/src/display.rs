@@ -363,10 +363,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
 
     match cmd {
         DisplayCommand::List => {
-            let outputs = proxy
-                .list_outputs()
-                .await
-                .map_err(|err| kde_dbus_err("falha ao consultar ListOutputs no nvpanel-kde", err))?;
+            let outputs = proxy.list_outputs().await.map_err(|err| {
+                kde_dbus_err("falha ao consultar ListOutputs no nvpanel-kde", err)
+            })?;
             if outputs.is_empty() {
                 println!("Nenhuma saida de video reportada.");
                 return Ok(());
@@ -569,7 +568,9 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             proxy
                 .set_icc_profile(&output_name, target, &icc_path)
                 .await
-                .map_err(|err| kde_dbus_err("falha ao configurar perfil ICC no nvpanel-kde", err))?;
+                .map_err(|err| {
+                    kde_dbus_err("falha ao configurar perfil ICC no nvpanel-kde", err)
+                })?;
             if icc_path.is_empty() {
                 println!(
                     "Perfil de cor {target_label} da saida {output_name} restaurado para {default_source}."
@@ -864,7 +865,9 @@ mod tests {
         assert!(parse_display_args(&s(&["set-vibrance", "DP-1", "abc"])).is_err());
         assert!(parse_display_args(&s(&["reapply-color", "extra"])).is_err());
         assert!(parse_display_args(&s(&["calibrate"])).is_err());
-        assert!(parse_display_args(&s(&["calibrate", "DP-1", "--reset", "--gamma", "1.2"])).is_err());
+        assert!(
+            parse_display_args(&s(&["calibrate", "DP-1", "--reset", "--gamma", "1.2"])).is_err()
+        );
         assert!(parse_display_args(&s(&["calibrate", "DP-1", "--brightness", "0.9"])).is_err());
         assert!(parse_display_args(&s(&["calibrate", "DP-1", "--gamma", "NaN"])).is_err());
     }

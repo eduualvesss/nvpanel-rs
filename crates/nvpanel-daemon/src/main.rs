@@ -90,7 +90,9 @@ fn run_reset_mode() {
     let lock_path = resolve_reset_lock_path(is_root, env_lock_override.as_deref());
 
     if should_skip_hw_reset_for_test(is_root, env_skip_hw.as_deref()) {
-        info!("reset de hardware ignorado em modo de teste nao-root (NVPANEL_TEST_SKIP_HW_RESET=1)");
+        info!(
+            "reset de hardware ignorado em modo de teste nao-root (NVPANEL_TEST_SKIP_HW_RESET=1)"
+        );
     } else {
         match RealGpuBackend::new(0) {
             Ok(mut backend) => {
@@ -132,7 +134,11 @@ async fn run_daemon() -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
 
     #[cfg(feature = "test-backend")]
-    let (watchdog_cfg, profiles, test_bus_address): (WatchdogConfig, ProfileStore, Option<String>) = {
+    let (watchdog_cfg, profiles, test_bus_address): (
+        WatchdogConfig,
+        ProfileStore,
+        Option<String>,
+    ) = {
         let mut watchdog_cfg = WatchdogConfig::default();
         let mut profiles = ProfileStore::default();
         if let Ok(lock_path) = std::env::var("NVPANEL_TEST_LOCK_PATH") {
@@ -162,8 +168,11 @@ async fn run_daemon() -> Result<()> {
         (watchdog_cfg, profiles, bus_addr)
     };
     #[cfg(not(feature = "test-backend"))]
-    let (watchdog_cfg, profiles, test_bus_address): (WatchdogConfig, ProfileStore, Option<String>) =
-        (WatchdogConfig::default(), ProfileStore::default(), None);
+    let (watchdog_cfg, profiles, test_bus_address): (
+        WatchdogConfig,
+        ProfileStore,
+        Option<String>,
+    ) = (WatchdogConfig::default(), ProfileStore::default(), None);
 
     let boot_plan = watchdog::resolve_boot_startup(&watchdog_cfg, &profiles);
     #[cfg(feature = "test-backend")]
@@ -335,13 +344,23 @@ mod tests {
 
     #[test]
     fn is_effective_root_status_is_fail_closed() {
-        assert!(!is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t1000\t1000\t1000\t1000\n"));
-        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t0\t0\t0\t0\n"));
-        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t1000\t0\t1000\t1000\n"));
-        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t0\t1000\t1000\t1000\n"));
+        assert!(!is_effective_root_status(
+            "Name:\tnvpanel-daemon\nUid:\t1000\t1000\t1000\t1000\n"
+        ));
+        assert!(is_effective_root_status(
+            "Name:\tnvpanel-daemon\nUid:\t0\t0\t0\t0\n"
+        ));
+        assert!(is_effective_root_status(
+            "Name:\tnvpanel-daemon\nUid:\t1000\t0\t1000\t1000\n"
+        ));
+        assert!(is_effective_root_status(
+            "Name:\tnvpanel-daemon\nUid:\t0\t1000\t1000\t1000\n"
+        ));
         // Fail-closed quando ausente ou corrompido
         assert!(is_effective_root_status(""));
-        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nPid:\t42\n"));
+        assert!(is_effective_root_status(
+            "Name:\tnvpanel-daemon\nPid:\t42\n"
+        ));
         assert!(is_effective_root_status("Uid:\tabc\t1000\n"));
         assert!(is_effective_root_status("Uid:\t1000\n"));
     }
@@ -349,7 +368,10 @@ mod tests {
     #[test]
     fn resolve_reset_lock_path_ignores_env_override_when_root() {
         let default = PathBuf::from(watchdog::DEFAULT_LOCK_PATH);
-        assert_eq!(resolve_reset_lock_path(true, Some("/tmp/fake.lock")), default);
+        assert_eq!(
+            resolve_reset_lock_path(true, Some("/tmp/fake.lock")),
+            default
+        );
         assert_eq!(resolve_reset_lock_path(true, None), default);
         assert_eq!(resolve_reset_lock_path(false, None), default);
         assert_eq!(resolve_reset_lock_path(false, Some("")), default);

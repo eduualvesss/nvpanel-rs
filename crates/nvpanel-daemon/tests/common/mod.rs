@@ -2,6 +2,12 @@
 //! com `dbus-daemon` privado efemero, diretorio temporario com limpeza em `Drop`,
 //! resolucao portavel de binarios do workspace e backend mockado reutilizavel.
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test harness; production code denies these lints"
+)]
 #![allow(dead_code)]
 
 use nvpanel_core::{

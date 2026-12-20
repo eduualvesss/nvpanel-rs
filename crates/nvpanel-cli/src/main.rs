@@ -74,7 +74,9 @@ fn print_usage() {
     println!("  nvpanel-cli display revert");
     println!("  nvpanel-cli display set-icc <output> <sdr|hdr> <path|--reset>");
     println!("  nvpanel-cli display set-vibrance <output> <value>");
-    println!("  nvpanel-cli display set-color-output <output> <rgb|ycbcr444|ycbcr422> <full|limited>");
+    println!(
+        "  nvpanel-cli display set-color-output <output> <rgb|ycbcr444|ycbcr422> <full|limited>"
+    );
     println!("  nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]");
     println!("  nvpanel-cli display reapply-color");
     println!("  nvpanel-cli cvt <width> <height> <refresh_hz> [--timing reduced|full]");
@@ -91,9 +93,10 @@ fn format_pstate(pstate: u8) -> String {
 
 async fn run_status() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    let telemetry = proxy.get_telemetry().await.map_err(|err| {
-        daemon_dbus_err("falha ao consultar GetTelemetry no nvpanel-daemon", err)
-    })?;
+    let telemetry = proxy
+        .get_telemetry()
+        .await
+        .map_err(|err| daemon_dbus_err("falha ao consultar GetTelemetry no nvpanel-daemon", err))?;
     let diag = proxy.get_diagnostics().await.map_err(|err| {
         daemon_dbus_err("falha ao consultar GetDiagnostics no nvpanel-daemon", err)
     })?;
@@ -169,9 +172,10 @@ async fn run_status() -> Result<()> {
 
 async fn run_vf_curve() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    let points = proxy.get_vf_curve().await.map_err(|err| {
-        daemon_dbus_err("falha ao consultar GetVfCurve no nvpanel-daemon", err)
-    })?;
+    let points = proxy
+        .get_vf_curve()
+        .await
+        .map_err(|err| daemon_dbus_err("falha ao consultar GetVfCurve no nvpanel-daemon", err))?;
     let diag = match proxy.get_diagnostics().await {
         Ok(d) => Some(d),
         Err(err) => {
@@ -233,10 +237,9 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             let name = args
                 .get(1)
                 .context("uso: nvpanel-cli profiles show <name>")?;
-            let profile = proxy
-                .get_profile(name)
-                .await
-                .map_err(|err| daemon_dbus_err(&format!("falha ao carregar perfil '{name}'"), err))?;
+            let profile = proxy.get_profile(name).await.map_err(|err| {
+                daemon_dbus_err(&format!("falha ao carregar perfil '{name}'"), err)
+            })?;
             let toml = profile
                 .to_toml_string()
                 .context("falha ao formatar perfil em TOML")?;
@@ -247,10 +250,9 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             let name = args
                 .get(1)
                 .context("uso: nvpanel-cli profiles apply <name>")?;
-            proxy
-                .apply_saved_profile(name)
-                .await
-                .map_err(|err| daemon_dbus_err(&format!("falha ao aplicar perfil '{name}'"), err))?;
+            proxy.apply_saved_profile(name).await.map_err(|err| {
+                daemon_dbus_err(&format!("falha ao aplicar perfil '{name}'"), err)
+            })?;
             println!("Perfil '{name}' aplicado.");
             Ok(())
         }
@@ -258,10 +260,9 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             let name = args
                 .get(1)
                 .context("uso: nvpanel-cli profiles delete <name>")?;
-            proxy
-                .delete_profile(name)
-                .await
-                .map_err(|err| daemon_dbus_err(&format!("falha ao remover perfil '{name}'"), err))?;
+            proxy.delete_profile(name).await.map_err(|err| {
+                daemon_dbus_err(&format!("falha ao remover perfil '{name}'"), err)
+            })?;
             println!("Perfil '{name}' removido.");
             Ok(())
         }
@@ -356,7 +357,9 @@ async fn run_logs(args: &[String]) -> Result<()> {
 
 fn run_gamescope(args: &[String]) -> Result<()> {
     if args.len() < 5 {
-        bail!("uso: nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]");
+        bail!(
+            "uso: nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]"
+        );
     }
     let width: u32 = args[0].parse().context("largura interna invalida")?;
     let height: u32 = args[1].parse().context("altura interna invalida")?;
@@ -398,9 +401,10 @@ fn run_gamescope(args: &[String]) -> Result<()> {
 
 async fn run_reset() -> Result<()> {
     let (_conn, proxy) = connect_daemon().await?;
-    proxy.reset_to_stock().await.map_err(|err| {
-        daemon_dbus_err("falha ao executar ResetToStock no nvpanel-daemon", err)
-    })?;
+    proxy
+        .reset_to_stock()
+        .await
+        .map_err(|err| daemon_dbus_err("falha ao executar ResetToStock no nvpanel-daemon", err))?;
     println!("GPU restaurada para configuracoes de fabrica (stock).");
     Ok(())
 }

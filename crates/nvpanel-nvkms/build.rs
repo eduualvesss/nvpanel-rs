@@ -81,7 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_var("NV_MAX_DEVICES")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()
-        .map_err(|err| format!("falha ao gerar bindings FFI dos headers NVKMS vendorizados: {err}"))?;
+        .map_err(|err| {
+            format!("falha ao gerar bindings FFI dos headers NVKMS vendorizados: {err}")
+        })?;
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     bindings
