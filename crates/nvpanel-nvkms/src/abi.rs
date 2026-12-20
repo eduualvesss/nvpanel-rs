@@ -181,11 +181,14 @@ pub fn discover_rm_device_ids_from_dir(gpus_dir: &Path) -> Vec<u32> {
 }
 
 pub(crate) fn validate_output_name(output_name: &str) -> Result<(), NvkmsError> {
-    if output_name.is_empty()
-        || output_name.len() > 64
-        || !output_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    let bytes = output_name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || output_name.contains("..")
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(NvkmsError::InvalidOutputName(output_name.to_owned()));
     }
@@ -355,6 +358,99 @@ GPU Excluded:\t Yes
 
         let missing_dir = dir.join("does-not-exist");
         assert_eq!(discover_rm_device_ids_from_dir(&missing_dir), vec![0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_output_name_accepts_drm_names_and_rejects_traversal_or_leading_punct() {
+        for valid in ["DP-1", "HDMI-A-1", "DVI-I-1", "eDP-1.0"] {
+            assert!(
+                validate_output_name(valid).is_ok(),
+                "esperado nome valido: {valid}"
+            );
+        }
+
+        let too_long = "a".repeat(65);
+        for invalid in [
+            "",
+            "..",
+            "DP..1",
+            "-DP-1",
+            ".DP-1",
+            "DP/1",
+            "DP\0-1",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    validate_output_name(invalid),
+                    Err(NvkmsError::InvalidOutputName(_))
+                ),
+                "esperado InvalidOutputName para {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_active_driver_version_from_handles_valid_missing_dir_and_malformed_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-nvkms-version-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let prop_path = dir.join("version_prop");
+        fs::write(
+            &prop_path,
+            "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.196.11  Sat Nov 14 01:55:18 UTC 2026\nGCC version: gcc version 16.2.1\n",
+        )
+        .unwrap();
+        let ver_prop = read_active_driver_version_from(&prop_path).unwrap();
+        assert_eq!(ver_prop, "580.196.11");
+        assert!(verify_driver_abi(&ver_prop).is_ok());
+
+        let open_path = dir.join("version_open");
+        fs::write(
+            &open_path,
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.196.11  Release Build\n",
+        )
+        .unwrap();
+        let ver_open = read_active_driver_version_from(&open_path).unwrap();
+        assert_eq!(ver_open, "580.196.11");
+        assert!(verify_driver_abi(&ver_open).is_ok());
+
+        let missing_path = dir.join("does_not_exist");
+        match read_active_driver_version_from(&missing_path) {
+            Err(NvkmsError::VersionReadFailed { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("esperado VersionReadFailed(NotFound), obtido: {other:?}"),
+        }
+
+        assert!(matches!(
+            read_active_driver_version_from(&dir),
+            Err(NvkmsError::VersionReadFailed { .. })
+        ));
+
+        let empty_path = dir.join("version_empty");
+        fs::write(&empty_path, "").unwrap();
+        assert!(matches!(
+            read_active_driver_version_from(&empty_path),
+            Err(NvkmsError::VersionParseFailed(_))
+        ));
+
+        let bad_path = dir.join("version_bad");
+        fs::write(&bad_path, "NVRM version: malformed output\n").unwrap();
+        assert!(matches!(
+            read_active_driver_version_from(&bad_path),
+            Err(NvkmsError::VersionParseFailed(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

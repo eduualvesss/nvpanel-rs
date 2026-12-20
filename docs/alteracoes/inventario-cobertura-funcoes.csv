@@ -86,7 +86,7 @@ nvpanel-core,crates/nvpanel-core/src/recovery.rs,bootloader_recovery_guide,COBER
 nvpanel-core,crates/nvpanel-core/src/recovery.rs,bootloader_recovery_summary,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::bootloader_recovery_guide_contains_required_instructions_and_no_forbidden_chars
 nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
 nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::runtime_handle,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false (via spawn_login1_resume_watcher_with_address)
-nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::schedule_boot_lock_release,PARCIAL,
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::schedule_boot_lock_release,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::schedule_boot_lock_release_removes_lock_and_handles_missing_or_superseded_lock
 nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::invalidate_read_cache,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::reset_to_stock_as)
 nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
 nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_diagnostics,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
@@ -384,7 +384,7 @@ nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,spawn_login1_sleep_watcher,HARDWA
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,parse_nvidia_version_file,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_nvidia_version_file_supports_proprietary_and_open_formats
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,is_driver_version_token,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_nvidia_version_file_supports_proprietary_and_open_formats (via parse_nvidia_version_file)
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,read_active_driver_version,HARDWARE_SO_ONLY,leitura real de /proc/driver/nvidia/version
-nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,read_active_driver_version_from,PARCIAL,
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,read_active_driver_version_from,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::read_active_driver_version_from_handles_valid_missing_dir_and_malformed_files
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,verify_driver_abi,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::verify_driver_abi_requires_exact_version_match
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,encode_build_version_string,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::encode_build_version_string_always_uses_compiled_constant_nul_terminated
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,parse_gpu_information_minor,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_gpu_information_minor_extracts_non_excluded_gpu
@@ -392,7 +392,7 @@ nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,discover_rm_device_ids,COBERTA_POR
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,discover_rm_device_ids_from_dir,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::discover_rm_device_ids_from_dir_filters_excluded_and_falls_back_to_zero
 nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,validate_output_name,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::validate_output_name_rejects_leading_hyphen_and_underscore
 nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsProbeResult::is_ok,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::verify_driver_abi_requires_exact_version_match
-nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::capabilities,PARCIAL,
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::capabilities,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::capabilities_exposes_compiled_header_version_and_vibrance_range
 nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::probe_and_open,HARDWARE_SO_ONLY,abertura real de /dev/nvidia-modeset
 nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::probe,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::real_hardware_readonly_probe_smoke_test
 nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::open,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::real_hardware_readonly_probe_smoke_test

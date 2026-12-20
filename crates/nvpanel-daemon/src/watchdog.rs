@@ -187,32 +187,25 @@ pub fn acquire_apply_lock(lock_path: &Path) -> Result<(), WatchdogError> {
     let tmp_path = lock_path.with_file_name(tmp_name);
 
     let payload = format!("pid={pid}\ntimestamp_unix={now_secs}\n");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|source| WatchdogError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.write_all(payload.as_bytes())
-        .map_err(|source| WatchdogError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.sync_all().map_err(|source| WatchdogError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    drop(file);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, lock_path)?;
+        Ok(())
+    })();
 
-    fs::rename(&tmp_path, lock_path).map_err(|source| {
+    if let Err(source) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        WatchdogError::Io {
+        return Err(WatchdogError::Io {
             path: lock_path.to_path_buf(),
             source,
-        }
-    })?;
+        });
+    }
 
     Ok(())
 }

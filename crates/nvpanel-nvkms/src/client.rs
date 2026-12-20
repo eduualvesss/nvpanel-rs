@@ -1781,4 +1781,14 @@ mod tests {
         assert!(!calls.lock().unwrap().contains(&ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE));
         assert_eq!(*free_calls.lock().unwrap(), 1);
     }
+
+    #[test]
+    fn capabilities_exposes_compiled_header_version_and_vibrance_range() {
+        let caps = NvkmsClient::capabilities();
+        assert_eq!(caps.header_version, NVKMS_HEADER_VERSION);
+        assert_eq!(caps.header_version, "580.196.11");
+        assert_eq!(caps.vibrance_min, DIGITAL_VIBRANCE_MIN);
+        assert_eq!(caps.vibrance_max, DIGITAL_VIBRANCE_MAX);
+        assert!(caps.vibrance_min < 0 && caps.vibrance_max > 0);
+    }
 }

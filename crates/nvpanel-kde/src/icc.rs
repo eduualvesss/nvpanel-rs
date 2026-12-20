@@ -271,10 +271,11 @@ impl IccStore {
             return Err(IccError::UnsafePath(file_name));
         }
 
-        if self
-            .base_dir
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+        if !self.base_dir.is_absolute()
+            || self
+                .base_dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
         {
             return Err(IccError::UnsafePath(self.base_dir.display().to_string()));
         }
@@ -317,22 +318,30 @@ impl IccStore {
     }
 }
 
+fn is_valid_private_root(value: &OsStr) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let path = Path::new(value);
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 pub fn resolve_icc_dir_from_env(
     xdg_data_home: Option<&OsStr>,
     home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
 ) -> Result<PathBuf, IccError> {
-    if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+    if let Some(xdg) = xdg_data_home.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(xdg).join("nvpanel").join("icc"));
     }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
+    if let Some(home) = home.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(home)
             .join(".local")
             .join("share")
             .join("nvpanel")
             .join("icc"));
     }
-    if let Some(runtime) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+    if let Some(runtime) = xdg_runtime_dir.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(runtime).join("nvpanel").join("icc"));
     }
     Err(IccError::NoPrivateDir)
@@ -873,6 +882,23 @@ mod tests {
             resolve_icc_dir_from_env(None, None, Some(OsStr::new(""))),
             Err(IccError::NoPrivateDir)
         ));
+        assert_eq!(
+            resolve_icc_dir_from_env(
+                Some(OsStr::new("relative/xdg")),
+                Some(OsStr::new("/home/u/../escape")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/run/user/1000/nvpanel/icc")
+        );
+        assert!(matches!(
+            resolve_icc_dir_from_env(
+                Some(OsStr::new("relative/xdg")),
+                Some(OsStr::new("relative/home")),
+                Some(OsStr::new("/run/../tmp")),
+            ),
+            Err(IccError::NoPrivateDir)
+        ));
     }
 
     #[test]
@@ -930,6 +956,16 @@ mod tests {
         let unsafe_store = IccStore::new(PathBuf::from("/safe/../escape"));
         assert!(matches!(
             unsafe_store.write_calibration_profile(
+                "DP-1",
+                ColorProfileTarget::Sdr,
+                &ColorCalibration::identity()
+            ),
+            Err(IccError::UnsafePath(_))
+        ));
+
+        let relative_store = IccStore::new(PathBuf::from("relative/icc"));
+        assert!(matches!(
+            relative_store.write_calibration_profile(
                 "DP-1",
                 ColorProfileTarget::Sdr,
                 &ColorCalibration::identity()

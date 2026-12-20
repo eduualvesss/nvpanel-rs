@@ -116,7 +116,7 @@ impl DaemonState {
             // evitar clonar `active_profile` em cache hits dentro do TTL.
             let mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             let active_profile = mgr.effective_profile().name.as_str();
-            let active_lease_count = mgr.len() as u32;
+            let active_lease_count = u32::try_from(mgr.len()).unwrap_or(u32::MAX);
 
             if let Ok(cache) = self.read_cache.lock() {
                 if let Some((ts, ref cached)) = cache.telemetry {
@@ -1721,5 +1721,61 @@ mod tests {
         assert!(!is_mode_world_rw_char(true, 0o020_600));
         assert!(!is_mode_world_rw_char(true, 0o020_664));
         assert!(!is_mode_world_rw_char(false, 0o100_666));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schedule_boot_lock_release_removes_lock_and_handles_missing_or_superseded_lock() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("boot_lock_release", polkit);
+        let lock_path = fixture.root_dir.join("applying.lock");
+
+        // 1. Caminho feliz: lock criado no boot e removido apos janela de estabilizacao
+        // mesmo quando `schedule_boot_lock_release` e chamado fora de uma thread Tokio.
+        crate::watchdog::acquire_apply_lock(&lock_path).unwrap();
+        assert!(lock_path.exists());
+        let state_ref = &fixture.state;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                state_ref.schedule_boot_lock_release();
+            })
+            .join()
+            .unwrap();
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while lock_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !lock_path.exists(),
+            "applying.lock deve ser removido por schedule_boot_lock_release"
+        );
+
+        // 2. Borda idempotente: arquivo ausente nao provoca erro nem panico.
+        fixture.state.schedule_boot_lock_release();
+        std::thread::sleep(Duration::from_millis(90));
+        assert!(!lock_path.exists());
+
+        // 3. Borda de geracao substituida: nova aplicacao cancela timer de boot e re-arma.
+        crate::watchdog::acquire_apply_lock(&lock_path).unwrap();
+        fixture.state.schedule_boot_lock_release();
+        let profile = make_profile("boot-override", 132_000, 30, 60);
+        fixture
+            .state
+            .apply_profile_as(":1.77", profile)
+            .await
+            .unwrap();
+        assert_eq!(fixture.hw_state.lock().unwrap().power_limit_mw, 132_000);
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        while lock_path.exists() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !lock_path.exists(),
+            "applying.lock deve ser removido apos estabilizacao da nova aplicacao"
+        );
+
+        fixture.worker.shutdown().await.unwrap();
     }
 }

@@ -111,6 +111,8 @@ struct MockHwState {
     fan_manual: bool,
     fan_speed_percent: u8,
     reset_calls: usize,
+    telemetry_reads: usize,
+    fail_next_apply: bool,
 }
 
 struct IntegrationMockBackend {
@@ -133,6 +135,8 @@ impl IntegrationMockBackend {
             fan_manual: false,
             fan_speed_percent: 35,
             reset_calls: 0,
+            telemetry_reads: 0,
+            fail_next_apply: false,
         }));
         (
             Self {
@@ -149,7 +153,8 @@ impl GpuBackend for IntegrationMockBackend {
         active_profile: &str,
         active_lease_count: u32,
     ) -> Result<GpuTelemetry, HwError> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.telemetry_reads += 1;
         Ok(GpuTelemetry {
             gpu_index: 0,
             name: String::from("Mock GTX 1060 Integration"),
@@ -204,7 +209,12 @@ impl GpuBackend for IntegrationMockBackend {
     }
 
     fn set_power_limit_mw(&mut self, mw: u32) -> Result<(), HwError> {
-        self.state.lock().unwrap().power_limit_mw = mw;
+        let mut st = self.state.lock().unwrap();
+        if st.fail_next_apply {
+            st.fail_next_apply = false;
+            return Err(HwError::Nvml(String::from("injected apply failure")));
+        }
+        st.power_limit_mw = mw;
         Ok(())
     }
 
@@ -479,5 +489,181 @@ async fn daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
     }
 
     watcher.abort();
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_burst_cache_invalidation_lease_limits_and_transactional_rollback() {
+    let bus = PrivateDbusDaemon::start();
+    let workdir = TempWorkDir::new("burst_limits_rollback");
+
+    let (mock, hw_state) = IntegrationMockBackend::new();
+    let worker = HardwareWorkerHandle::try_spawn_with_interval(mock, Duration::from_secs(60))
+        .expect("falha ao iniciar thread dedicada nvpanel-hw-worker");
+    let profiles = ProfileStore::new(
+        workdir.path().join("profiles"),
+        workdir.path().join("boot.toml"),
+    );
+    let lock_path = workdir.path().join("applying.lock");
+    let watchdog = WatchdogConfig {
+        cmdline_path: workdir.path().join("cmdline"),
+        lock_path: lock_path.clone(),
+        boot_profile_path: workdir.path().join("boot.toml"),
+        stabilization_window: Duration::from_millis(60),
+    };
+
+    let state = Arc::new(DaemonState::new(
+        worker.clone(),
+        GpuProfile::stock_default(),
+        profiles,
+        watchdog,
+        Arc::new(AllowAllPolkit),
+        tokio::runtime::Handle::current(),
+        false,
+        String::new(),
+        2,
+    ));
+
+    let server_conn = zbus::connection::Builder::address(bus.address())
+        .serve_at(DAEMON_OBJECT_PATH, DaemonService::new(Arc::clone(&state)))
+        .name(DAEMON_BUS_NAME)
+        .build()
+        .await
+        .expect("falha ao subir DaemonService no bus privado");
+
+    let client_conn = zbus::connection::Builder::address(bus.address())
+        .build()
+        .await
+        .expect("falha ao conectar cliente principal");
+    let proxy = DaemonClientProxy::new(&client_conn)
+        .await
+        .expect("falha ao criar proxy principal");
+
+    // 1. Aquece o cache TTL e dispara rajada concorrente de 24 leituras (GetTelemetry + GetDiagnostics)
+    let initial = proxy.get_telemetry().await.expect("warmup telemetry");
+    assert_eq!(initial.active_profile, "stock");
+    let reads_after_warmup = hw_state.lock().unwrap().telemetry_reads;
+
+    let burst_start = Instant::now();
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..24 {
+        let p = proxy.clone();
+        join_set.spawn(async move {
+            if i % 2 == 0 {
+                p.get_telemetry().await.map(|_| ())
+            } else {
+                p.get_diagnostics().await.map(|_| ())
+            }
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        res.expect("task da rajada nao deve entrar em panico")
+            .expect("chamada concorrente D-Bus deve suceder");
+    }
+    let burst_elapsed = burst_start.elapsed();
+    let reads_after_burst = hw_state.lock().unwrap().telemetry_reads;
+    assert!(
+        reads_after_burst < reads_after_warmup + 24,
+        "cache TTL deveria coalescer rajada concorrente (warmup={reads_after_warmup}, after={reads_after_burst})"
+    );
+    if burst_elapsed < Duration::from_millis(200) {
+        assert_eq!(
+            reads_after_burst, reads_after_warmup,
+            "dentro da janela TTL de 250ms, todas as leituras concorrentes devem acertar o cache"
+        );
+    }
+
+    // 2. Mutacao invalida imediatamente o cache de telemetria
+    let burst_oc = make_profile("burst-oc", 132_000, 45, 90);
+    proxy
+        .apply_profile(&burst_oc)
+        .await
+        .expect("ApplyProfile deve invalidar cache imediatamente");
+    let after_apply = proxy
+        .get_telemetry()
+        .await
+        .expect("GetTelemetry pos-mutacao");
+    assert_eq!(after_apply.active_profile, "burst-oc");
+    assert_eq!(after_apply.power_limit_mw, 132_000);
+
+    // 3. Limites defensivos de leases: 16 por dono e 64 globais
+    let lease_profile = make_profile("game-lease", 136_000, 60, 120);
+    proxy
+        .save_profile(&lease_profile)
+        .await
+        .expect("SaveProfile para leases");
+
+    let mut clients = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let conn = zbus::connection::Builder::address(bus.address())
+            .build()
+            .await
+            .expect("falha ao conectar cliente de lease");
+        let p = DaemonClientProxy::new(&conn)
+            .await
+            .expect("falha ao criar proxy de lease");
+        clients.push((conn, p));
+    }
+
+    let mut owner0_leases = Vec::new();
+    for _ in 0..16 {
+        let info = clients[0]
+            .1
+            .acquire_lease("game-lease", 100)
+            .await
+            .expect("primeiros 16 leases do cliente 0 devem suceder");
+        owner0_leases.push(info);
+    }
+    assert!(
+        clients[0].1.acquire_lease("game-lease", 100).await.is_err(),
+        "17o lease do mesmo dono deve ser rejeitado pelo limite 16"
+    );
+
+    let mut last_lease_id = String::new();
+    for (idx, (_, p)) in clients.iter().enumerate().take(4).skip(1) {
+        for _ in 0..16 {
+            let info = p
+                .acquire_lease("game-lease", 200 + idx as u32)
+                .await
+                .expect("clientes 1..=3 devem preencher ate o limite global 64");
+            last_lease_id = info.lease_id;
+        }
+    }
+    assert_eq!(proxy.list_leases().await.unwrap().len(), 64);
+
+    assert!(
+        clients[4].1.acquire_lease("game-lease", 999).await.is_err(),
+        "65o lease global deve ser rejeitado pelo limite 64"
+    );
+
+    // 4. Rollback transacional em ReleaseLease quando o backend falha ao reaplicar o perfil
+    hw_state.lock().unwrap().fail_next_apply = true;
+    assert!(
+        clients[3].1.release_lease(&last_lease_id).await.is_err(),
+        "ReleaseLease deve propagar erro do hardware"
+    );
+    let leases_after_fail = proxy.list_leases().await.unwrap();
+    assert_eq!(
+        leases_after_fail.len(),
+        64,
+        "rollback transacional deve restaurar o lease removido em falha de hardware"
+    );
+    assert_eq!(
+        leases_after_fail.last().map(|l| l.lease_id.as_str()),
+        Some(last_lease_id.as_str())
+    );
+
+    // Retry deve suceder com o topo restaurado intacto
+    clients[3]
+        .1
+        .release_lease(&last_lease_id)
+        .await
+        .expect("retry de ReleaseLease apos falha transitoria deve suceder");
+    assert_eq!(proxy.list_leases().await.unwrap().len(), 63);
+
+    drop(clients);
+    drop(proxy);
+    drop(client_conn);
+    drop(server_conn);
     worker.shutdown().await.unwrap();
 }

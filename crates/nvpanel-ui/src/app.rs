@@ -199,18 +199,29 @@ impl CalibrationForm {
     }
 
     pub fn to_color_calibration(&self) -> Result<ColorCalibration, String> {
-        let brightness_milli = (f64::from(self.brightness) * 1000.0).round() as i32;
-        let contrast_milli = (f64::from(self.contrast) * 1000.0).round().max(0.0) as u32;
+        if !self.brightness.is_finite() || !self.contrast.is_finite() {
+            return Err(String::from(
+                "brilho e contraste devem ser numeros finitos.",
+            ));
+        }
         let (gamma_r_milli, gamma_g_milli, gamma_b_milli) = if self.unified_gamma {
+            if !self.gamma_all.is_finite() {
+                return Err(String::from("gama deve ser um numero finito."));
+            }
             let g = (f64::from(self.gamma_all) * 1000.0).round().max(0.0) as u32;
             (g, g, g)
         } else {
+            if !self.gamma_r.is_finite() || !self.gamma_g.is_finite() || !self.gamma_b.is_finite() {
+                return Err(String::from("gama por canal deve ser um numero finito."));
+            }
             (
                 (f64::from(self.gamma_r) * 1000.0).round().max(0.0) as u32,
                 (f64::from(self.gamma_g) * 1000.0).round().max(0.0) as u32,
                 (f64::from(self.gamma_b) * 1000.0).round().max(0.0) as u32,
             )
         };
+        let brightness_milli = (f64::from(self.brightness) * 1000.0).round() as i32;
+        let contrast_milli = (f64::from(self.contrast) * 1000.0).round().max(0.0) as u32;
 
         let cal = ColorCalibration {
             brightness_milli,
@@ -3462,6 +3473,51 @@ mod tests {
         for tab in Tab::ALL {
             app.active_tab = tab;
             let _tree = app.view();
+        }
+    }
+
+    #[test]
+    fn calibration_form_rejects_nan_and_infinite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let form = CalibrationForm {
+                brightness: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
+
+            let form = CalibrationForm {
+                contrast: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
+
+            let form = CalibrationForm {
+                unified_gamma: true,
+                gamma_all: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
+
+            let form = CalibrationForm {
+                unified_gamma: false,
+                gamma_r: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
+
+            let form = CalibrationForm {
+                unified_gamma: false,
+                gamma_g: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
+
+            let form = CalibrationForm {
+                unified_gamma: false,
+                gamma_b: bad,
+                ..Default::default()
+            };
+            assert!(form.to_color_calibration().is_err());
         }
     }
 }

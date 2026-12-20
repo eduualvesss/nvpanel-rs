@@ -2621,4 +2621,208 @@ mod tests {
         assert!(validate_custom_mode_params(320, u32::MAX, 24_000).is_err());
         assert!(validate_custom_mode_params(320, 240, u32::MAX).is_err());
     }
+
+    #[test]
+    fn adversarial_toml_fan_curve_monotonic_vf_and_color_boundaries() {
+        // 1. TOML corrompido ou truncado
+        for bad_toml in ["", "name = [broken", "power_limit_mw = \"abc\"\n"] {
+            assert!(
+                GpuProfile::from_toml_str(bad_toml).is_err(),
+                "TOML invalido deveria falhar: {bad_toml:?}"
+            );
+        }
+
+        // 2. Perfis TOML com offsets/fan/nomes fora dos limites permitidos
+        let mut p = GpuProfile::stock_default();
+        p.core.offset_mhz = CORE_OFFSET_MAX_MHZ + 1;
+        assert!(GpuProfile::from_toml_str(&p.to_toml_string().unwrap()).is_err());
+        p.core.offset_mhz = CORE_OFFSET_MIN_MHZ - 1;
+        assert!(GpuProfile::from_toml_str(&p.to_toml_string().unwrap()).is_err());
+        p.core.offset_mhz = 0;
+
+        p.mem_offset_mhz = MEM_OFFSET_MAX_MHZ + 1;
+        assert!(GpuProfile::from_toml_str(&p.to_toml_string().unwrap()).is_err());
+        p.mem_offset_mhz = MEM_OFFSET_MIN_MHZ - 1;
+        assert!(GpuProfile::from_toml_str(&p.to_toml_string().unwrap()).is_err());
+        p.mem_offset_mhz = 0;
+
+        p.fan.speed_percent = 101;
+        assert!(GpuProfile::from_toml_str(&p.to_toml_string().unwrap()).is_err());
+        p.fan.speed_percent = 0;
+
+        for bad_name in ["../evil", "bad\nname", "bad\x00name", "bad name"] {
+            p.name = bad_name.to_owned();
+            assert!(
+                p.validate().is_err(),
+                "nome hostil deveria falhar: {bad_name:?}"
+            );
+        }
+
+        // 3. Limites de FanCurveConfig (0, 1, 32, 33, fora de ordem, duplicados, critical <= max)
+        let empty = FanCurveConfig {
+            points: Vec::new(),
+            hysteresis_c: 2,
+            critical_temp_c: 90,
+        };
+        assert!(matches!(empty.validate(), Err(CoreError::EmptyFanCurve)));
+
+        let one = FanCurveConfig {
+            points: vec![FanCurvePoint {
+                temp_c: 50,
+                speed_percent: 40,
+            }],
+            hysteresis_c: 2,
+            critical_temp_c: 51,
+        };
+        assert!(one.validate().is_ok());
+
+        let thirty_two = FanCurveConfig {
+            points: (0..MAX_FAN_CURVE_POINTS)
+                .map(|i| FanCurvePoint {
+                    temp_c: 20 + i as u8,
+                    speed_percent: 30 + i as u8,
+                })
+                .collect(),
+            hysteresis_c: 2,
+            critical_temp_c: 90,
+        };
+        assert!(thirty_two.validate().is_ok());
+
+        let mut thirty_three = thirty_two.clone();
+        thirty_three.points.push(FanCurvePoint {
+            temp_c: 80,
+            speed_percent: 90,
+        });
+        assert!(matches!(
+            thirty_three.validate(),
+            Err(CoreError::TooManyFanCurvePoints { .. })
+        ));
+
+        let unsorted = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 60,
+                    speed_percent: 50,
+                },
+                FanCurvePoint {
+                    temp_c: 50,
+                    speed_percent: 40,
+                },
+            ],
+            hysteresis_c: 2,
+            critical_temp_c: 90,
+        };
+        assert!(matches!(
+            unsorted.validate(),
+            Err(CoreError::NonMonotonicFanCurve)
+        ));
+
+        let bad_crit = FanCurveConfig {
+            points: vec![FanCurvePoint {
+                temp_c: 80,
+                speed_percent: 80,
+            }],
+            hysteresis_c: 2,
+            critical_temp_c: 80,
+        };
+        assert!(matches!(
+            bad_crit.validate(),
+            Err(CoreError::InvalidCriticalTemp { .. })
+        ));
+
+        // 4. enforce_monotonic_vf em extremos (vazio, 1 ponto, descida u32::MAX -> 0 com saturacao)
+        let mut empty_vf: Vec<VfPoint> = Vec::new();
+        enforce_monotonic_vf(&mut empty_vf);
+        assert!(empty_vf.is_empty());
+
+        let mut single_vf = vec![VfPoint {
+            index: 0,
+            voltage_uv: 700_000,
+            base_freq_khz: 1_000_000,
+            effective_freq_khz: 1_000_000,
+            offset_khz: 0,
+        }];
+        enforce_monotonic_vf(&mut single_vf);
+        assert_eq!(single_vf[0].effective_freq_khz, 1_000_000);
+
+        let mut extreme_vf = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 800_000,
+                base_freq_khz: u32::MAX,
+                effective_freq_khz: u32::MAX,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 850_000,
+                base_freq_khz: 0,
+                effective_freq_khz: 0,
+                offset_khz: i32::MAX,
+            },
+        ];
+        enforce_monotonic_vf(&mut extreme_vf);
+        assert_eq!(extreme_vf[1].effective_freq_khz, u32::MAX);
+        assert_eq!(extreme_vf[1].offset_khz, i32::MAX);
+
+        // 5. ColorCalibration limites exatos e +/-1
+        let min_cal = ColorCalibration {
+            brightness_milli: COLOR_BRIGHTNESS_MIN_MILLI,
+            contrast_milli: COLOR_CONTRAST_MIN_MILLI,
+            gamma_r_milli: COLOR_GAMMA_MIN_MILLI,
+            gamma_g_milli: COLOR_GAMMA_MIN_MILLI,
+            gamma_b_milli: COLOR_GAMMA_MIN_MILLI,
+        };
+        let max_cal = ColorCalibration {
+            brightness_milli: COLOR_BRIGHTNESS_MAX_MILLI,
+            contrast_milli: COLOR_CONTRAST_MAX_MILLI,
+            gamma_r_milli: COLOR_GAMMA_MAX_MILLI,
+            gamma_g_milli: COLOR_GAMMA_MAX_MILLI,
+            gamma_b_milli: COLOR_GAMMA_MAX_MILLI,
+        };
+        assert!(min_cal.validate().is_ok());
+        assert!(max_cal.validate().is_ok());
+        assert!(ColorCalibration {
+            brightness_milli: COLOR_BRIGHTNESS_MIN_MILLI - 1,
+            ..min_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            brightness_milli: COLOR_BRIGHTNESS_MAX_MILLI + 1,
+            ..max_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            contrast_milli: COLOR_CONTRAST_MIN_MILLI - 1,
+            ..min_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            contrast_milli: COLOR_CONTRAST_MAX_MILLI + 1,
+            ..max_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_r_milli: COLOR_GAMMA_MIN_MILLI - 1,
+            ..min_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_g_milli: COLOR_GAMMA_MAX_MILLI + 1,
+            ..max_cal
+        }
+        .validate()
+        .is_err());
+        assert!(ColorCalibration {
+            gamma_b_milli: COLOR_GAMMA_MAX_MILLI + 1,
+            ..max_cal
+        }
+        .validate()
+        .is_err());
+    }
 }

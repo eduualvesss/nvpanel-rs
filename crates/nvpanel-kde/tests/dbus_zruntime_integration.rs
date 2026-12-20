@@ -11,7 +11,7 @@ use nvpanel_kde::color::{ColorController, ColorError, VibranceBackend};
 use nvpanel_kde::color_state::ColorStateStore;
 use nvpanel_kde::dbus_service::{KdeService, KdeState};
 use nvpanel_kde::icc::IccStore;
-use nvpanel_kde::kscreen::{KScreenBridge, KScreenRunner, RealKScreenRunner};
+use nvpanel_kde::kscreen::{CommandOutput, KScreenBridge, KScreenFuture, KScreenRunner, RealKScreenRunner};
 use nvpanel_kde::rollback::DisplayRollbackManager;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, Permissions};
@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -168,6 +168,12 @@ trait KdeClient {
     fn apply_mode(&self, output_name: &str, mode_id: &str) -> zbus::Result<PendingDisplayChange>;
     fn confirm_display_change(&self, token: &str) -> zbus::Result<()>;
     fn revert_display_change(&self) -> zbus::Result<()>;
+    fn set_icc_profile(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        icc_path: &str,
+    ) -> zbus::Result<()>;
     fn set_vibrance(&self, output_name: &str, value: i32) -> zbus::Result<()>;
     fn apply_color_calibration(
         &self,
@@ -377,5 +383,267 @@ async fn kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic() 
     assert!(
         lines.contains(&"output.DP-1.mode.2"),
         "esperava reversao para modo anterior 2 no log, obtido: {lines:?}"
+    );
+}
+
+struct InMemoryKScreenRunner {
+    json_payload: String,
+    write_calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl InMemoryKScreenRunner {
+    fn new() -> Arc<Self> {
+        let json_payload = r#"{
+  "outputs": [
+    {
+      "id": 1,
+      "name": "DP-1",
+      "enabled": true,
+      "connected": true,
+      "currentModeId": "2",
+      "preferredModes": ["2"],
+      "scale": 1.0,
+      "hdr": false,
+      "iccProfilePath": "",
+      "modes": [
+        { "id": "1", "name": "1920x1080@60", "refreshRate": 60.0, "size": { "width": 1920, "height": 1080 } },
+        { "id": "2", "name": "1920x1080@180", "refreshRate": 180.0, "size": { "width": 1920, "height": 1080 } }
+      ]
+    }
+  ]
+}"#
+        .to_owned();
+        Arc::new(Self {
+            json_payload,
+            write_calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn write_calls_len(&self) -> usize {
+        self.write_calls.lock().unwrap().len()
+    }
+
+    fn clear_write_calls(&self) {
+        self.write_calls.lock().unwrap().clear();
+    }
+}
+
+impl KScreenRunner for InMemoryKScreenRunner {
+    fn run<'a>(
+        &'a self,
+        args: &'a [String],
+    ) -> KScreenFuture<'a, Result<CommandOutput, nvpanel_kde::kscreen::KScreenError>> {
+        let is_query = args.len() == 1 && args[0] == "--json";
+        if !is_query {
+            self.write_calls.lock().unwrap().push(args.to_vec());
+        }
+        let stdout = if is_query {
+            self.json_payload.clone()
+        } else {
+            String::new()
+        };
+        Box::pin(async move {
+            Ok(CommandOutput {
+                stdout,
+                stderr: String::new(),
+                success: true,
+                exit_code: 0,
+            })
+        })
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+struct SerializedCheckVibranceBackend {
+    values: Mutex<HashMap<String, i32>>,
+    in_flight: AtomicUsize,
+    max_concurrent: AtomicUsize,
+}
+
+impl SerializedCheckVibranceBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            values: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl VibranceBackend for SerializedCheckVibranceBackend {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn abi_status(&self) -> &str {
+        "ok"
+    }
+
+    fn driver_version(&self) -> &str {
+        "580.196.11"
+    }
+
+    fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError> {
+        Ok(*self.values.lock().unwrap().get(output_name).unwrap_or(&0))
+    }
+
+    fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect())
+    }
+
+    fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent.fetch_max(active, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        self.values
+            .lock()
+            .unwrap()
+            .insert(output_name.to_owned(), value);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_color_burst_serializes_color_lock_and_rejects_adversarial_inputs() {
+    let bus = PrivateDbusDaemon::start();
+    let workdir = TempWorkDir::new("color_burst");
+
+    let runner = InMemoryKScreenRunner::new();
+    let bridge = Arc::new(KScreenBridge::new(
+        Arc::clone(&runner) as Arc<dyn KScreenRunner>
+    ));
+    let runtime = tokio::runtime::Handle::current();
+    let rollback = Arc::new(DisplayRollbackManager::new(
+        Arc::clone(&bridge),
+        Duration::from_secs(15),
+        runtime.clone(),
+    ));
+    let vibrance = SerializedCheckVibranceBackend::new();
+    let color = Arc::new(ColorController::new(
+        Arc::clone(&vibrance) as Arc<dyn VibranceBackend>
+    ));
+    let color_store = Arc::new(ColorStateStore::new(workdir.path().join("kde-color.toml")));
+    let icc_store = Arc::new(IccStore::new(workdir.path().join("icc")));
+
+    let state = Arc::new(
+        KdeState::new(
+            bridge,
+            rollback,
+            color,
+            Arc::clone(&color_store),
+            icc_store,
+            runtime,
+        )
+        .with_session_type("wayland"),
+    );
+
+    let _server_conn = zbus::connection::Builder::address(bus.address())
+        .serve_at(KDE_OBJECT_PATH, KdeService::new(state))
+        .name(KDE_BUS_NAME)
+        .build()
+        .await
+        .expect("falha ao subir KdeService no bus privado");
+
+    let client_conn = zbus::connection::Builder::address(bus.address())
+        .build()
+        .await
+        .expect("falha ao conectar cliente KDE");
+    let proxy = KdeClientProxy::new(&client_conn)
+        .await
+        .expect("falha ao criar proxy KDE");
+
+    // 1. Rajada concorrente de 16 mutacoes de cor (SetVibrance, ApplyColorCalibration, SetIccProfile, ReapplySavedColor)
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let p = proxy.clone();
+        join_set.spawn(async move {
+            match i % 4 {
+                0 => p.set_vibrance("DP-1", i * 20).await.map(|_| ()),
+                1 => {
+                    let cal = ColorCalibration {
+                        brightness_milli: 10,
+                        contrast_milli: 1050,
+                        gamma_r_milli: 1100,
+                        gamma_g_milli: 1050,
+                        gamma_b_milli: 1000,
+                    };
+                    p.apply_color_calibration("DP-1", ColorProfileTarget::Sdr, &cal)
+                        .await
+                        .map(|_| ())
+                }
+                2 => p
+                    .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "")
+                    .await,
+                _ => p.reapply_saved_color().await.map(|_| ()),
+            }
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        res.expect("task de cor nao deve entrar em panico")
+            .expect("chamada concorrente de cor deve suceder");
+    }
+
+    assert_eq!(
+        vibrance.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "color_lock deve serializar estritamente todas as mutacoes de cor"
+    );
+    let persisted = color_store
+        .load()
+        .expect("ColorStateStore deve permanecer valido apos rajada concorrente");
+    assert!(persisted.vibrance.contains_key("DP-1"));
+
+    // 2. Entradas hostis de ICC e nomes de saida devem falhar sem nenhuma chamada de escrita
+    let real_icc = workdir.path().join("valid.icc");
+    let link_icc = workdir.path().join("link.icc");
+    let dir_icc = workdir.path().join("dir.icc");
+    fs::write(&real_icc, b"icc-payload").unwrap();
+    std::os::unix::fs::symlink(&real_icc, &link_icc).unwrap();
+    fs::create_dir_all(&dir_icc).unwrap();
+
+    runner.clear_write_calls();
+    let bad_icc_paths = [
+        String::from("relative/cal.icc"),
+        String::from("/safe/../escape.icc"),
+        link_icc.to_string_lossy().into_owned(),
+        dir_icc.to_string_lossy().into_owned(),
+        workdir.path().join("missing.icc").to_string_lossy().into_owned(),
+        String::from("/tmp/not_icc.txt"),
+        String::from("/tmp/bad\x1b.icc"),
+    ];
+    for bad_path in bad_icc_paths {
+        assert!(
+            proxy
+                .set_icc_profile("DP-1", ColorProfileTarget::Sdr, &bad_path)
+                .await
+                .is_err(),
+            "caminho ICC hostil deveria ser rejeitado: {bad_path:?}"
+        );
+    }
+
+    for bad_output in ["../DP-1", "-DP-1", "DP 1", "DP\n1"] {
+        assert!(
+            proxy
+                .set_icc_profile(bad_output, ColorProfileTarget::Sdr, "")
+                .await
+                .is_err(),
+            "nome de saida hostil deveria ser rejeitado: {bad_output:?}"
+        );
+    }
+
+    assert_eq!(
+        runner.write_calls_len(),
+        0,
+        "nenhuma escrita no kscreen-doctor deve ocorrer para entradas hostis"
     );
 }

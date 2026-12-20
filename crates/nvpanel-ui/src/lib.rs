@@ -8,18 +8,23 @@ pub mod views;
 
 use std::fs;
 
-/// Verifica no conteudo de `/proc/self/status` se o UID real ou efetivo e `0` (root).
+/// Verifica no conteudo de `/proc/self/status` em modo fail-closed se o UID real ou
+/// efetivo e `0` (root), ou se a linha `Uid:` estiver ausente ou ilegivel.
 pub fn is_effective_root_status(status: &str) -> bool {
     for line in status.lines() {
         let Some(rest) = line.strip_prefix("Uid:") else {
             continue;
         };
         let mut uids = rest.split_whitespace();
-        let real_uid = uids.next();
-        let effective_uid = uids.next();
-        return matches!(real_uid, Some("0")) || matches!(effective_uid, Some("0"));
+        let Some(real_uid) = uids.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return true;
+        };
+        let Some(effective_uid) = uids.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return true;
+        };
+        return real_uid == 0 || effective_uid == 0;
     }
-    false
+    true
 }
 
 /// Garante que `nvpanel-ui` nunca execute com privilegios de root.
@@ -56,16 +61,18 @@ mod root_guard_tests {
 
     #[test]
     fn handles_empty_malformed_and_saved_only_uid_status() {
-        assert!(!is_effective_root_status(""));
-        assert!(!is_effective_root_status("Name:\tnvpanel-ui\nState:\tS (sleeping)\n"));
-        assert!(!is_effective_root_status("Uid:\n"));
-        assert!(!is_effective_root_status("Uid:\t   \t\n"));
-        assert!(!is_effective_root_status("Uid:\tnot_a_number\talso_bad\n"));
-        assert!(!is_effective_root_status("Uid:\t00\t1000\t1000\t1000\n"));
-        assert!(!is_effective_root_status("Uid:\t1000\n"));
+        // Fail-closed quando ausente, vazio ou malformado
+        assert!(is_effective_root_status(""));
+        assert!(is_effective_root_status("Name:\tnvpanel-ui\nState:\tS (sleeping)\n"));
+        assert!(is_effective_root_status("Uid:\n"));
+        assert!(is_effective_root_status("Uid:\t   \t\n"));
+        assert!(is_effective_root_status("Uid:\tnot_a_number\talso_bad\n"));
+        assert!(is_effective_root_status("Uid:\t00\t1000\t1000\t1000\n"));
+        assert!(is_effective_root_status("Uid:\t1000\n"));
+        assert!(is_effective_root_status("X-Uid:\t0\t0\t0\t0\n"));
         // Saved UID ou FS UID igual a 0 nao dispara falso positivo quando real e efetivo sao 1000
         assert!(!is_effective_root_status("Uid:\t1000\t1000\t0\t0\n"));
-        // Prefixo diferente nao deve ser confundido com linha Uid:
-        assert!(!is_effective_root_status("X-Uid:\t0\t0\t0\t0\n"));
+        // Prefixo diferente nao deve ser confundido com linha Uid: quando ha linha Uid: valida
+        assert!(!is_effective_root_status("X-Uid:\t0\t0\t0\t0\nUid:\t1000\t1000\t1000\t1000\n"));
     }
 }

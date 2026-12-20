@@ -189,32 +189,25 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<(), ProfileStoreErr
     );
     let tmp_path = path.with_file_name(tmp_name);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|source| ProfileStoreError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.write_all(content.as_bytes())
-        .map_err(|source| ProfileStoreError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.sync_all().map_err(|source| ProfileStoreError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    drop(file);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
 
-    fs::rename(&tmp_path, path).map_err(|source| {
+    if let Err(source) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        ProfileStoreError::Io {
+        return Err(ProfileStoreError::Io {
             path: path.to_path_buf(),
             source,
-        }
-    })?;
+        });
+    }
 
     Ok(())
 }

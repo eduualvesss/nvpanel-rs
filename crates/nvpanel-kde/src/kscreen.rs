@@ -358,9 +358,7 @@ impl KScreenBridge {
         if icc_path.trim().is_empty()
             || !path.is_absolute()
             || icc_path.contains("..")
-            || icc_path.contains('\0')
-            || icc_path.contains('\n')
-            || icc_path.contains('\r')
+            || icc_path.chars().any(char::is_control)
             || icc_path.contains('"')
             || icc_path.contains('\'')
             || path
@@ -1185,12 +1183,24 @@ pub(crate) mod tests {
     async fn validate_icc_path_rejects_cr_control_char() {
         let runner = MockKScreenRunner::new("{}");
         let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
-        assert!(matches!(
-            bridge
-                .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "/valid/bad\r.icc")
-                .await,
-            Err(KScreenError::InvalidIccPath(_))
-        ));
+        for bad in [
+            "/valid/bad\r.icc",
+            "/valid/bad\n.icc",
+            "/valid/bad\0.icc",
+            "/valid/bad\t.icc",
+            "/valid/bad\x1b.icc",
+            "/valid/bad\x7f.icc",
+        ] {
+            assert!(
+                matches!(
+                    bridge
+                        .set_icc_profile("DP-1", ColorProfileTarget::Sdr, bad)
+                        .await,
+                    Err(KScreenError::InvalidIccPath(_))
+                ),
+                "esperado InvalidIccPath para {bad:?}"
+            );
+        }
         assert!(runner.calls().is_empty());
     }
 }

@@ -141,7 +141,8 @@ fn checked_floor_u32(value: f64, ctx: &str) -> Result<u32, CoreError> {
 }
 
 fn checked_floor_u64(value: f64, ctx: &str) -> Result<u64, CoreError> {
-    if !value.is_finite() || value < 0.0 || value > u64::MAX as f64 {
+    // `u64::MAX as f64` arredonda para 2^64 em IEEE-754; rejeita `>=` para impedir saturacao.
+    if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
         return Err(CoreError::InvalidCvtTiming(format!(
             "{ctx} fora da faixa u64: {value}"
         )));
@@ -363,11 +364,37 @@ mod tests {
         assert_eq!(checked_floor_u64(0.0, "ctx").unwrap(), 0);
         assert_eq!(checked_floor_u64(99.99, "ctx").unwrap(), 99);
 
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e20] {
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            u64::MAX as f64,
+            1e20,
+        ] {
             assert!(matches!(
                 checked_floor_u64(bad, "ctx"),
                 Err(CoreError::InvalidCvtTiming(_))
             ));
+        }
+    }
+
+    #[test]
+    fn compute_cvt_timing_accepts_exact_min_and_max_valid_boundaries() {
+        for (w, h, r) in [(320u32, 240u32, 24_000u32), (15_360, 8_640, 540_000)] {
+            for timing in [TimingStandard::Reduced, TimingStandard::Full] {
+                let preview = compute_cvt_timing(w, h, r, timing).unwrap();
+                assert_eq!(preview.width, w);
+                assert_eq!(preview.height, h);
+                assert_eq!(preview.refresh_mhz, r);
+                assert!(preview.h_total > w);
+                assert!(preview.v_total > h);
+                assert!(preview.pixel_clock_khz > 0);
+                assert!(preview.horizontal_freq_hz > 0);
+                assert!(preview.actual_refresh_mhz > 0);
+                assert!(preview.bandwidth_rgb8_mbps > 0);
+                assert!(preview.bandwidth_rgb10_mbps >= preview.bandwidth_rgb8_mbps);
+            }
         }
     }
 

@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -345,21 +345,29 @@ pub async fn reapply_saved_vibrance_on(
         })?
 }
 
+fn is_valid_private_root(value: &OsStr) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let path = Path::new(value);
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 pub fn resolve_config_path_from_env(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
 ) -> Result<PathBuf, ColorStateError> {
-    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+    if let Some(xdg) = xdg_config_home.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(xdg).join("nvpanel").join("kde-color.toml"));
     }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
+    if let Some(home) = home.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(home)
             .join(".config")
             .join("nvpanel")
             .join("kde-color.toml"));
     }
-    if let Some(runtime) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+    if let Some(runtime) = xdg_runtime_dir.filter(|v| is_valid_private_root(v)) {
         return Ok(PathBuf::from(runtime).join("nvpanel").join("kde-color.toml"));
     }
     Err(ColorStateError::NoPrivateDir)
@@ -670,6 +678,23 @@ mod tests {
         );
         assert!(matches!(
             resolve_config_path_from_env(None, Some(OsStr::new("")), None),
+            Err(ColorStateError::NoPrivateDir)
+        ));
+        assert_eq!(
+            resolve_config_path_from_env(
+                Some(OsStr::new("relative/cfg")),
+                Some(OsStr::new("/home/u/../escape")),
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .unwrap(),
+            PathBuf::from("/run/user/1000/nvpanel/kde-color.toml")
+        );
+        assert!(matches!(
+            resolve_config_path_from_env(
+                Some(OsStr::new("relative/cfg")),
+                Some(OsStr::new("relative/home")),
+                Some(OsStr::new("/run/../tmp")),
+            ),
             Err(ColorStateError::NoPrivateDir)
         ));
     }

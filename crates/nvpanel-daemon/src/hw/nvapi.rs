@@ -136,6 +136,7 @@ impl NvApi {
         // SAFETY: IDs validados em `.ref/lact_nvapi.rs` correspondem as assinaturas C
         // `NvAPI_Status NvAPI_Initialize(void)` e `NvAPI_Status NvAPI_Unload(void)`.
         let initialize_fn: InitializeFn = unsafe { transmute(init_ptr) };
+        // SAFETY: `QUERY_NVAPI_UNLOAD` corresponde a assinatura C `NvAPI_Status NvAPI_Unload(void)`.
         let unload_fn: UnloadFn = unsafe { transmute(unload_ptr) };
 
         // SAFETY: Chamada de inicializacao da biblioteca recem carregada.
@@ -304,7 +305,7 @@ fn check_status(call: &'static str, status: NvApiStatus) -> Result<(), NvApiErro
 fn is_mask_bit_set(mask: &[u32; 8], idx: usize) -> bool {
     let word = idx / 32;
     let bit = idx % 32;
-    (mask[word] & (1u32 << bit)) != 0
+    mask.get(word).is_some_and(|w| (w & (1u32 << bit)) != 0)
 }
 
 /// Detecta o divisor de dominio da curva V/F (`2` para `GPC2CLK`, `1` para `GPCCLK`).
