@@ -831,12 +831,10 @@ pub async fn release_lease(lease_id: String) -> Result<(), String> {
     default_client().release_lease(lease_id).await
 }
 
-#[allow(dead_code)]
 pub async fn fetch_daemon_logs() -> Result<Vec<(u64, String, String)>, String> {
     default_client().fetch_daemon_logs().await
 }
 
-#[allow(dead_code)]
 pub async fn apply_vf_curve(point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
     default_client().apply_vf_curve(point_offsets_khz).await
 }
@@ -894,7 +892,6 @@ pub async fn reapply_saved_color() -> Result<u32, String> {
     default_client().reapply_saved_color().await
 }
 
-#[allow(dead_code)]
 pub async fn set_color_output(
     output_name: String,
     color_space: ColorSpaceKind,
@@ -905,7 +902,6 @@ pub async fn set_color_output(
         .await
 }
 
-#[allow(dead_code)]
 pub async fn fetch_kde_logs() -> Result<Vec<(u64, String, String)>, String> {
     default_client().fetch_kde_logs().await
 }

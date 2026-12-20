@@ -84,7 +84,9 @@ pub struct WatcherHandles {
 
 impl WatcherHandles {
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
+        if self.shutdown_tx.send(true).is_err() {
+            debug!("watchers ja haviam encerrado antes do shutdown");
+        }
         for task in self.tasks {
             let abort_handle = task.abort_handle();
             if tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, task)

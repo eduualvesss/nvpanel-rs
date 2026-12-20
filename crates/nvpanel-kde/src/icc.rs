@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+use tracing::warn;
 
 const ICC_HEADER_LEN: usize = 128;
 const ICC_VERSION_2_4: u32 = 0x0240_0000;
@@ -345,7 +346,11 @@ impl IccStore {
         })();
 
         if let Err(source) = write_result {
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %tmp_path.display(), "falha ao remover ICC temporario apos erro de escrita: {rm_err}");
+                }
+            }
             return Err(IccError::Io {
                 path: final_path,
                 source,
@@ -370,10 +375,28 @@ impl IccStore {
         let exact_legacy = format!("{output_name}_{suffix}.icc");
         let versioned_prefix = format!("{output_name}_{suffix}_");
 
-        let Ok(entries) = fs::read_dir(&self.base_dir) else {
-            return;
+        let entries = match fs::read_dir(&self.base_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    dir = %self.base_dir.display(),
+                    "falha ao listar diretorio ICC para limpeza de perfis antigos: {err}"
+                );
+                return;
+            }
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    warn!(
+                        dir = %self.base_dir.display(),
+                        "falha ao ler entrada ao limpar perfis ICC antigos: {err}"
+                    );
+                    continue;
+                }
+            };
             let path = entry.path();
             if keep_path.is_some_and(|keep| keep == path.as_path()) {
                 continue;
@@ -383,7 +406,12 @@ impl IccStore {
             let is_old = name_str == exact_legacy
                 || (name_str.starts_with(&versioned_prefix) && name_str.ends_with(".icc"));
             if is_old {
-                let _ = fs::remove_file(&path);
+                if let Err(err) = fs::remove_file(&path) {
+                    warn!(
+                        path = %path.display(),
+                        "falha ao remover perfil ICC antigo: {err}"
+                    );
+                }
             }
         }
     }

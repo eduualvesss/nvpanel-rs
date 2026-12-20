@@ -5,7 +5,9 @@ use nvpanel_core::{
     compute_cvt_timing, max_cvt_refresh_mhz_for_limits, CustomModeRequest, TimingStandard,
 };
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdidRangeLimits {
@@ -64,17 +66,42 @@ pub fn read_output_edid_limits_from_dir(
     drm_dir: &Path,
     output_name: &str,
 ) -> Option<EdidRangeLimits> {
-    let entries = fs::read_dir(drm_dir).ok()?;
+    let entries = match fs::read_dir(drm_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            debug!(dir = %drm_dir.display(), "diretorio DRM ausente ao ler EDID");
+            return None;
+        }
+        Err(err) => {
+            warn!(dir = %drm_dir.display(), "falha ao listar diretorio DRM para leitura de EDID: {err}");
+            return None;
+        }
+    };
     let suffix = format!("-{output_name}");
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                debug!(dir = %drm_dir.display(), "falha ao ler entrada DRM ao buscar EDID: {err}");
+                continue;
+            }
+        };
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
         if !name.starts_with("card") || !name.ends_with(&suffix) {
             continue;
         }
         let edid_path = entry.path().join("edid");
-        let Ok(bytes) = fs::read(edid_path) else {
-            continue;
+        let bytes = match fs::read(&edid_path) {
+            Ok(b) => b,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                debug!(path = %edid_path.display(), "EDID indisponivel para leitura: {err}");
+                continue;
+            }
+            Err(err) => {
+                warn!(path = %edid_path.display(), "falha ao ler arquivo EDID: {err}");
+                continue;
+            }
         };
         if let Some(limits) = parse_edid_range_limits(&bytes) {
             return Some(limits);

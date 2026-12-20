@@ -237,7 +237,11 @@ impl ColorStateStore {
         })();
 
         if let Err(source) = write_res {
-            let _ = fs::remove_file(&tmp_path);
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %tmp_path.display(), "falha ao remover estado de cor temporario apos erro de escrita: {rm_err}");
+                }
+            }
             return Err(ColorStateError::Io {
                 path: self.path.clone(),
                 source,
@@ -505,6 +509,12 @@ pub async fn reapply_saved_color_on(
                                 last_error = Some(err.to_string());
                             }
                         }
+                    } else {
+                        let msg = format!(
+                            "caminho do perfil ICC gerado para '{output_name}' nao e UTF-8 valido"
+                        );
+                        warn!("{msg}");
+                        last_error = Some(msg);
                     }
                 }
                 Ok(Err(err)) => {

@@ -172,7 +172,16 @@ async fn run_vf_curve() -> Result<()> {
     let points = proxy.get_vf_curve().await.map_err(|err| {
         daemon_dbus_err("falha ao consultar GetVfCurve no nvpanel-daemon", err)
     })?;
-    let diag = proxy.get_diagnostics().await.ok();
+    let diag = match proxy.get_diagnostics().await {
+        Ok(d) => Some(d),
+        Err(err) => {
+            eprintln!(
+                "nvpanel-cli: aviso: {}",
+                daemon_dbus_err("falha ao consultar GetDiagnostics no nvpanel-daemon", err)
+            );
+            None
+        }
+    };
 
     println!("=== Curva V/F (normalizada GPCCLK) ===");
     if let Some(d) = diag {

@@ -13,7 +13,7 @@ use nvpanel_core::{
 };
 use std::sync::Arc;
 use tokio::runtime::Handle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use zbus::fdo;
 
 pub type EdidReader = Arc<dyn Fn(&str) -> Option<EdidRangeLimits> + Send + Sync>;
@@ -103,7 +103,9 @@ impl KdeState {
                         .push("NVKMS", format!("falha ao ler cores em lote: {err}"));
                 }
                 Err(err) => {
-                    debug!("task bloqueante de leitura NVKMS falhou: {err}");
+                    let msg = format!("task bloqueante de leitura NVKMS falhou: {err}");
+                    warn!("{msg}");
+                    self.logs.push("NVKMS", msg);
                 }
             }
         }
@@ -136,12 +138,19 @@ impl KdeState {
 
         let reader = Arc::clone(&self.edid_reader);
         let out_name = req.output_name.clone();
-        let limits = self
+        let limits = match self
             .runtime
             .spawn_blocking(move || (reader)(&out_name))
             .await
-            .ok()
-            .flatten();
+        {
+            Ok(limits) => limits,
+            Err(err) => {
+                let msg = format!("falha interna ao consultar limites EDID de '{}': {err}", req.output_name);
+                warn!("{msg}");
+                self.logs.push("Aviso", msg.clone());
+                return Err(fdo::Error::Failed(msg));
+            }
+        };
 
         if let Some(edid_limits) = limits {
             if let Err(msg) = validate_custom_mode_against_edid(&req, &edid_limits) {
@@ -285,6 +294,7 @@ impl KdeState {
         let _guard = self.color_lock.lock().await;
         let color = Arc::clone(&self.color);
         let store = Arc::clone(&self.color_store);
+        let logs = Arc::clone(&self.logs);
         let output = output_name.to_owned();
 
         // Executa ioctl NVKMS + fsync/rename fora da thread `zruntime` via runtime Tokio injetado.
@@ -292,12 +302,12 @@ impl KdeState {
             .spawn_blocking(move || {
                 color.set_vibrance(&output, value).map_err(color_err_to_fdo)?;
                 if let Err(err) = store.set_output_vibrance(&output, value) {
-                    warn!(
-                        output = %output,
-                        value,
-                        path = %store.path().display(),
-                        "Digital Vibrance aplicado no hardware, mas falhou ao persistir estado: {err}"
+                    let msg = format!(
+                        "Digital Vibrance aplicado no hardware ({output}={value}), mas falhou ao persistir estado em '{}': {err}",
+                        store.path().display()
                     );
+                    warn!("{msg}");
+                    logs.push("Aviso", msg);
                 }
                 Ok::<(), fdo::Error>(())
             })
@@ -361,13 +371,32 @@ impl KdeState {
             let icc_store = Arc::clone(&self.icc_store);
             let store = Arc::clone(&self.color_store);
             let out_owned = output_name.to_owned();
-            let _ = self
+            let persist_res = self
                 .runtime
                 .spawn_blocking(move || {
                     icc_store.cleanup_old_profiles(&out_owned, target, None);
-                    let _ = store.set_output_calibration(&out_owned, target, &calibration);
+                    store.set_output_calibration(&out_owned, target, &calibration)
                 })
                 .await;
+            match persist_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let msg = format!(
+                        "calibracao ICC resetada no KWin ({output_name} target={target:?}), mas falhou ao persistir estado: {err}"
+                    );
+                    warn!("{msg}");
+                    self.logs.push("Aviso", msg);
+                    return Err(color_state_err_to_fdo(err));
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "calibracao ICC resetada no KWin ({output_name} target={target:?}), mas task de persistencia falhou: {err}"
+                    );
+                    warn!("{msg}");
+                    self.logs.push("Aviso", msg.clone());
+                    return Err(fdo::Error::Failed(msg));
+                }
+            }
             let msg = format!("ApplyColorCalibration {output_name} target={target:?} reset");
             info!("{msg}");
             self.logs.push("IPC", msg);
@@ -375,16 +404,25 @@ impl KdeState {
         }
 
         if target == ColorProfileTarget::Hdr {
-            if let Ok(outputs) = self.bridge.list_outputs().await {
-                if let Some(out) = outputs.iter().find(|o| o.name == output_name) {
-                    if !out.hdr_enabled {
-                        let msg = format!(
-                            "HDR esta desativado na saida '{output_name}'. O perfil HDR ICC so entra em efeito com HDR habilitado no KDE."
-                        );
-                        warn!("{msg}");
-                        self.logs.push("Aviso", msg.clone());
-                        return Err(fdo::Error::Failed(msg));
-                    }
+            let outputs = match self.bridge.list_outputs().await {
+                Ok(list) => list,
+                Err(err) => {
+                    let msg = format!(
+                        "falha ao verificar estado HDR da saida '{output_name}' antes de aplicar ICC: {err}"
+                    );
+                    warn!("{msg}");
+                    self.logs.push("Aviso", msg);
+                    return Err(kscreen_err_to_fdo(err));
+                }
+            };
+            if let Some(out) = outputs.iter().find(|o| o.name == output_name) {
+                if !out.hdr_enabled {
+                    let msg = format!(
+                        "HDR esta desativado na saida '{output_name}'. O perfil HDR ICC so entra em efeito com HDR habilitado no KDE."
+                    );
+                    warn!("{msg}");
+                    self.logs.push("Aviso", msg.clone());
+                    return Err(fdo::Error::Failed(msg));
                 }
             }
         }
@@ -418,15 +456,32 @@ impl KdeState {
         let store = Arc::clone(&self.color_store);
         let out_cleanup = output_name.to_owned();
         let keep = generated_path.clone();
-        let _ = self
+        let persist_res = self
             .runtime
             .spawn_blocking(move || {
                 icc_store_cleanup.cleanup_old_profiles(&out_cleanup, target, Some(&keep));
-                if let Err(err) = store.set_output_calibration(&out_cleanup, target, &calibration) {
-                    warn!("falha ao persistir calibracao ICC de {out_cleanup}: {err}");
-                }
+                store.set_output_calibration(&out_cleanup, target, &calibration)
             })
             .await;
+        match persist_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let msg = format!(
+                    "calibracao ICC aplicada no KWin ({output_name} target={target:?}), mas falhou ao persistir estado: {err}"
+                );
+                warn!("{msg}");
+                self.logs.push("Aviso", msg);
+                return Err(color_state_err_to_fdo(err));
+            }
+            Err(err) => {
+                let msg = format!(
+                    "calibracao ICC aplicada no KWin ({output_name} target={target:?}), mas task de persistencia falhou: {err}"
+                );
+                warn!("{msg}");
+                self.logs.push("Aviso", msg.clone());
+                return Err(fdo::Error::Failed(msg));
+            }
+        }
 
         let msg = format!("ApplyColorCalibration {output_name} target={target:?} -> {path_str}");
         info!("{msg}");

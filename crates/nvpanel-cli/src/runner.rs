@@ -117,7 +117,24 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
     let (_connection, proxy) = connect_daemon().await?;
     let caller_pid = std::process::id();
 
-    let profile = proxy.get_profile(&args.profile_name).await.ok();
+    let profile = match proxy.get_profile(&args.profile_name).await {
+        Ok(prof) => Some(prof),
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: {}",
+                format_dbus_error(
+                    "org.nvpanel.Daemon",
+                    "systemctl status nvpanel-daemon.service",
+                    &format!(
+                        "falha ao consultar perfil '{}' antes de iniciar (seguindo sem env_3d/gamescope/vibrance_override)",
+                        args.profile_name
+                    ),
+                    err,
+                )
+            );
+            None
+        }
+    };
     let (program, program_args) = build_command_invocation(args, profile.as_ref())?;
 
     let saved_vibrance: Vec<(String, i32)> = if let Some(ref prof) = profile {
@@ -201,12 +218,23 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
 
 async fn apply_vibrance_override(target_vibrance: i32) -> Vec<(String, i32)> {
     let mut previous = Vec::new();
-    let Ok((_conn, kde)) = connect_kde().await else {
-        eprintln!("nvpanel-run: aviso: org.nvpanel.Kde indisponivel; ignorando vibrance_override");
-        return previous;
+    let (_conn, kde) = match connect_kde().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: org.nvpanel.Kde indisponivel; ignorando vibrance_override: {err:#}"
+            );
+            return previous;
+        }
     };
-    let Ok(outputs) = kde.list_outputs().await else {
-        return previous;
+    let outputs = match kde.list_outputs().await {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: falha ao listar saidas para aplicar vibrance_override: {err}"
+            );
+            return previous;
+        }
     };
     for out in outputs.into_iter().filter(|o| o.connected && o.enabled) {
         let old = out.vibrance;
@@ -224,8 +252,14 @@ async fn apply_vibrance_override(target_vibrance: i32) -> Vec<(String, i32)> {
 }
 
 async fn restore_vibrance_override(previous: &[(String, i32)]) {
-    let Ok((_conn, kde)) = connect_kde().await else {
-        return;
+    let (_conn, kde) = match connect_kde().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: org.nvpanel.Kde indisponivel ao restaurar Digital Vibrance: {err:#}"
+            );
+            return;
+        }
     };
     for (name, old_value) in previous {
         if let Err(err) = kde.set_vibrance(name, *old_value).await {

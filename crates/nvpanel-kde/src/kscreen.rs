@@ -17,6 +17,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::runtime::Handle;
+use tracing::warn;
 
 pub const DEFAULT_KSCREEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -279,19 +280,25 @@ impl KScreenBridge {
             .iter()
             .any(|o| o.color_profile_source.is_empty() || o.hdr_color_profile_source.is_empty());
         if needs_text_enrichment {
-            if let Ok(text_info) = self.query_text_outputs().await {
-                for out in &mut outputs {
-                    if let Some(extra) = text_info.iter().find(|t| t.name == out.name) {
-                        if out.color_profile_source.is_empty() {
-                            out.color_profile_source = extra.color_profile_source.clone();
-                        }
-                        if out.hdr_color_profile_source.is_empty() {
-                            out.hdr_color_profile_source = extra.hdr_color_profile_source.clone();
-                        }
-                        if out.hdr_icc_path.is_empty() && !extra.hdr_icc_path.is_empty() {
-                            out.hdr_icc_path = extra.hdr_icc_path.clone();
+            match self.query_text_outputs().await {
+                Ok(text_info) => {
+                    for out in &mut outputs {
+                        if let Some(extra) = text_info.iter().find(|t| t.name == out.name) {
+                            if out.color_profile_source.is_empty() {
+                                out.color_profile_source = extra.color_profile_source.clone();
+                            }
+                            if out.hdr_color_profile_source.is_empty() {
+                                out.hdr_color_profile_source =
+                                    extra.hdr_color_profile_source.clone();
+                            }
+                            if out.hdr_icc_path.is_empty() && !extra.hdr_icc_path.is_empty() {
+                                out.hdr_icc_path = extra.hdr_icc_path.clone();
+                            }
                         }
                     }
+                }
+                Err(err) => {
+                    warn!("falha ao enriquecer metadados de cor via kscreen-doctor -o: {err}");
                 }
             }
         }
@@ -314,7 +321,9 @@ impl KScreenBridge {
     ) -> Result<(), KScreenError> {
         let outputs = self.list_outputs().await?;
         let Some(output) = outputs.iter().find(|o| o.name == output_name) else {
-            return Ok(());
+            return Err(KScreenError::ModeVerificationFailed(format!(
+                "saida '{output_name}' nao encontrada ao confirmar aplicacao do modo '{expected_mode_id}'"
+            )));
         };
         if output.current_mode_id != expected_mode_id {
             return Err(KScreenError::ModeVerificationFailed(format!(
@@ -430,9 +439,7 @@ impl KScreenBridge {
         target: ColorProfileTarget,
         expected_path: &str,
     ) -> Result<(), KScreenError> {
-        let Ok(text_outputs) = self.query_text_outputs().await else {
-            return Ok(());
-        };
+        let text_outputs = self.query_text_outputs().await?;
         let Some(info) = text_outputs.iter().find(|o| o.name == output_name) else {
             return Ok(());
         };
@@ -474,6 +481,11 @@ impl KScreenBridge {
                     return Err(KScreenError::IccVerificationFailed(format!(
                         "saida '{output_name}' manteve HDR Color profile source: '{}' em vez de 'ICC'",
                         info.hdr_color_profile_source
+                    )));
+                } else if !info.hdr_icc_path.is_empty() && info.hdr_icc_path != expected_path {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' reportou HDR ICC '{}' em vez de '{expected_path}'",
+                        info.hdr_icc_path
                     )));
                 }
             }

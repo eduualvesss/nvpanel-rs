@@ -208,14 +208,14 @@ impl VibranceBackend for RealNvkmsBackend {
             return Err(ColorError::BackendUnavailable);
         };
 
-        if color_space != ColorSpaceKind::Unknown {
-            let cs = match color_space {
-                ColorSpaceKind::Rgb => ColorSpace::Rgb,
-                ColorSpaceKind::YCbCr422 => ColorSpace::YCbCr422,
-                ColorSpaceKind::YCbCr444 => ColorSpace::YCbCr444,
-                ColorSpaceKind::YCbCr420 => ColorSpace::YCbCr420,
-                ColorSpaceKind::Unknown => unreachable!(),
-            };
+        let mapped_space = match color_space {
+            ColorSpaceKind::Rgb => Some(ColorSpace::Rgb),
+            ColorSpaceKind::YCbCr422 => Some(ColorSpace::YCbCr422),
+            ColorSpaceKind::YCbCr444 => Some(ColorSpace::YCbCr444),
+            ColorSpaceKind::YCbCr420 => Some(ColorSpace::YCbCr420),
+            ColorSpaceKind::Unknown => None,
+        };
+        if let Some(cs) = mapped_space {
             client
                 .set_color_space(output_name, cs)
                 .map_err(|err| match err {
@@ -225,12 +225,12 @@ impl VibranceBackend for RealNvkmsBackend {
                 })?;
         }
 
-        if color_range != ColorRangeKind::Unknown {
-            let cr = match color_range {
-                ColorRangeKind::Full => ColorRange::Full,
-                ColorRangeKind::Limited => ColorRange::Limited,
-                ColorRangeKind::Unknown => unreachable!(),
-            };
+        let mapped_range = match color_range {
+            ColorRangeKind::Full => Some(ColorRange::Full),
+            ColorRangeKind::Limited => Some(ColorRange::Limited),
+            ColorRangeKind::Unknown => None,
+        };
+        if let Some(cr) = mapped_range {
             client
                 .set_color_range(output_name, cr)
                 .map_err(|err| match err {
