@@ -179,6 +179,12 @@ impl MockDaemonService {
             core_offset_mhz: 50,
             mem_offset_mhz: 100,
             fan_speeds_percent: vec![45],
+            fan_control_policy: nvpanel_core::FanMode::Auto,
+            fan_rpm: Vec::new(),
+            temp_limit_c: 83,
+            default_temp_limit_c: 83,
+            vram_used_mb: 512,
+            vram_total_mb: 6144,
             active_profile: String::from("stock"),
             active_lease_count: st.leases.len() as u32,
         })
@@ -242,6 +248,11 @@ impl MockDaemonService {
         Ok(st.leases.clone())
     }
 
+    async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
+        self.take_err("get_recent_logs")?;
+        Ok(vec![(1_700_000_000_000, String::from("IPC"), String::from("ok"))])
+    }
+
     async fn apply_profile(
         &self,
         #[zbus(header)] _header: Header<'_>,
@@ -251,6 +262,14 @@ impl MockDaemonService {
         profile
             .validate()
             .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))
+    }
+
+    async fn apply_vf_curve(
+        &self,
+        #[zbus(header)] _header: Header<'_>,
+        _point_offsets_khz: BTreeMap<u8, i32>,
+    ) -> fdo::Result<()> {
+        self.take_err("apply_vf_curve")
     }
 
     async fn apply_saved_profile(
@@ -381,6 +400,10 @@ impl MockKdeService {
             hdr_enabled: false,
             sdr_icc_path: String::new(),
             hdr_icc_path: String::new(),
+            color_profile_source: String::from("sRGB"),
+            hdr_color_profile_source: String::from("EDID"),
+            color_space: nvpanel_core::ColorSpaceKind::Rgb,
+            color_range: nvpanel_core::ColorRangeKind::Full,
             vibrance: st.vibrance,
             modes: vec![DisplayModeInfo {
                 id: String::from("1"),
@@ -493,6 +516,20 @@ impl MockKdeService {
         self.take_err("reapply_saved_color")?;
         Ok(1)
     }
+
+    async fn set_color_output(
+        &self,
+        _output_name: String,
+        _color_space: nvpanel_core::ColorSpaceKind,
+        _color_range: nvpanel_core::ColorRangeKind,
+    ) -> fdo::Result<()> {
+        self.take_err("set_color_output")
+    }
+
+    async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
+        self.take_err("get_recent_logs")?;
+        Ok(vec![(1_700_000_000_000, String::from("NVKMS"), String::from("ok"))])
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -597,6 +634,18 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .expect("delete_profile");
     assert!(daemon_state.lock().unwrap().saved_profiles.is_empty());
 
+    let daemon_logs = client
+        .fetch_daemon_logs()
+        .await
+        .expect("fetch_daemon_logs");
+    assert_eq!(daemon_logs.len(), 1);
+    assert_eq!(daemon_logs[0].1, "IPC");
+
+    client
+        .apply_vf_curve(BTreeMap::new())
+        .await
+        .expect("apply_vf_curve");
+
     // --- KDE (todos os metodos consumidos pela UI via IpcClient) ---
     let kde_snap = client
         .fetch_kde_snapshot()
@@ -675,6 +724,19 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .expect("reapply_saved_color");
     assert_eq!(reapplied, 1);
 
+    client
+        .set_color_output(
+            String::from("DP-1"),
+            nvpanel_core::ColorSpaceKind::Rgb,
+            nvpanel_core::ColorRangeKind::Full,
+        )
+        .await
+        .expect("set_color_output");
+
+    let kde_logs = client.fetch_kde_logs().await.expect("fetch_kde_logs");
+    assert_eq!(kde_logs.len(), 1);
+    assert_eq!(kde_logs[0].1, "NVKMS");
+
     let daemon_calls = daemon_state.lock().unwrap().calls.clone();
     for expected in [
         "get_telemetry",
@@ -684,7 +746,9 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         "get_profile",
         "get_boot_profile",
         "list_leases",
+        "get_recent_logs",
         "apply_profile",
+        "apply_vf_curve",
         "apply_saved_profile",
         "reset_to_stock",
         "save_profile",
@@ -712,6 +776,8 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         "set_vibrance",
         "apply_color_calibration",
         "reapply_saved_color",
+        "set_color_output",
+        "get_recent_logs",
     ] {
         assert!(
             kde_calls.iter().any(|c| c == expected),
@@ -1028,7 +1094,7 @@ fn static_parity_ui_ipc_matches_daemon_and_kde_dbus_interfaces() {
         ui_daemon_map, real_daemon_map,
         "divergencia de contrato D-Bus entre nvpanel-ui/src/ipc.rs (trait Daemon) e nvpanel-daemon/src/dbus_service.rs"
     );
-    assert_eq!(ui_daemon_map.len(), 15);
+    assert_eq!(ui_daemon_map.len(), 17);
 
     let ui_kde = extract_block_methods(&ui_ipc, "trait Kde");
     let real_kde = extract_block_methods(
@@ -1055,5 +1121,5 @@ fn static_parity_ui_ipc_matches_daemon_and_kde_dbus_interfaces() {
         ui_kde_map, real_kde_map,
         "divergencia de contrato D-Bus entre nvpanel-ui/src/ipc.rs (trait Kde) e nvpanel-kde/src/dbus_service.rs"
     );
-    assert_eq!(ui_kde_map.len(), 11);
+    assert_eq!(ui_kde_map.len(), 13);
 }

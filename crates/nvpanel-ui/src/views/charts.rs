@@ -1,27 +1,25 @@
-//! Graficos vetoriais flat (`iced::widget::canvas`) para Curva de Ventoinha e
-//! Curva V/F (somente leitura). Seguem estritamente o design system do projeto:
-//! dark mode flat, cantos retos, zero gradientes, zero sombras e zero branco puro.
-//!
-//! Nota sobre `canvas::Cache`: nao foi adicionado porque `FanCurveChart` e
-//! `VfCurveChart` sao recriados por valor dentro de `view()` a cada renderizacao
-//! sem estado persistente em `NvPanelApp`. Introduzir `canvas::Cache` exigiria
-//! mover estado de renderizacao para `NvPanelApp` sem ganho justificavel para
-//! polilinhas estaticas pequenas (ate 32 pontos de fan e 80 pontos V/F).
+//! Widgets vetoriais flat (`iced::widget::canvas`) do `nvpanel-ui`:
+//! - `RealtimeLineChart` (Tela 2: grid 2x2 de telemetria)
+//! - `InteractiveVfCurveChart` (Tela 4: stock tracejada + ativa `#76b900` + tooltip/drag)
+//! - `InteractiveFanCurveChart` (Tela 5: 5 nos arrastaveis + linha vertical temp atual)
+//! - `ColorPreviewCanvas` (Tela 7: paisagem geometrica + 12 swatches RGBCMY/cinzas ao vivo)
 
-use crate::app::Message;
+use crate::state::Message;
 use crate::theme;
 use iced::alignment;
+use iced::event;
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
-use iced::{Pixels, Point, Rectangle, Renderer, Size, Theme};
-use nvpanel_core::{FanCurvePoint, VfPoint};
+use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke, Text};
+use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use nvpanel_core::{ColorCalibration, FanCurvePoint, VfPoint};
+use std::collections::BTreeMap;
 
-const PAD_LEFT: f32 = 52.0;
-const PAD_RIGHT: f32 = 18.0;
-const PAD_TOP: f32 = 24.0;
-const PAD_BOTTOM: f32 = 28.0;
+const PAD_LEFT: f32 = 48.0;
+const PAD_RIGHT: f32 = 16.0;
+const PAD_TOP: f32 = 18.0;
+const PAD_BOTTOM: f32 = 26.0;
 
-pub(crate) fn map_to_plot(
+pub fn map_to_plot(
     x: f32,
     y: f32,
     x_min: f32,
@@ -45,10 +43,23 @@ pub(crate) fn map_to_plot(
     Point::new(plot.x + tx * plot.width, plot.y + plot.height * (1.0 - ty))
 }
 
+fn unmap_from_plot(
+    p: Point,
+    x_min: f32,
+    x_max: f32,
+    y_min: f32,
+    y_max: f32,
+    plot: Rectangle,
+) -> (f32, f32) {
+    let tx = ((p.x - plot.x) / plot.width).clamp(0.0, 1.0);
+    let ty = (1.0 - (p.y - plot.y) / plot.height).clamp(0.0, 1.0);
+    (x_min + tx * (x_max - x_min), y_min + ty * (y_max - y_min))
+}
+
 fn inner_plot_rect(bounds: Size) -> Option<Rectangle> {
     let width = bounds.width - PAD_LEFT - PAD_RIGHT;
     let height = bounds.height - PAD_TOP - PAD_BOTTOM;
-    if width < 20.0 || height < 20.0 {
+    if width < 24.0 || height < 24.0 {
         return None;
     }
     Some(Rectangle::new(
@@ -57,379 +68,825 @@ fn inner_plot_rect(bounds: Size) -> Option<Rectangle> {
     ))
 }
 
+// =========================================================================
+// 1. Grafico de Linha em Tempo Real (Tela 2)
+// =========================================================================
+
+pub struct RealtimeLineChart {
+    pub values: Vec<f32>,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub unit: &'static str,
+    pub line_color: Color,
+}
+
+impl canvas::Program<Message> for RealtimeLineChart {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let bg = Path::rectangle(Point::ORIGIN, bounds.size());
+        frame.fill(&bg, theme::BG_APP);
+
+        let Some(plot) = inner_plot_rect(bounds.size()) else {
+            return vec![frame.into_geometry()];
+        };
+
+        let y_lo = self.y_min;
+        let y_hi = (self.y_max).max(y_lo + 1.0);
+
+        for i in 0..=4 {
+            let t = i as f32 / 4.0;
+            let val = y_lo + (y_hi - y_lo) * t;
+            let y = plot.y + plot.height * (1.0 - t);
+            let line = Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y));
+            frame.stroke(
+                &line,
+                Stroke::default()
+                    .with_color(theme::CHART_GRID)
+                    .with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: format!("{val:.0}{}", self.unit),
+                position: Point::new(plot.x - 6.0, y),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Right,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+
+        if self.values.len() >= 2 {
+            let max_idx = (self.values.len() - 1) as f32;
+            let pts: Vec<Point> = self
+                .values
+                .iter()
+                .enumerate()
+                .map(|(idx, &v)| {
+                    map_to_plot(idx as f32, v, 0.0, max_idx, y_lo, y_hi, plot)
+                })
+                .collect();
+
+            let fill_color = Color::from_rgba(
+                self.line_color.r,
+                self.line_color.g,
+                self.line_color.b,
+                0.14,
+            );
+            let fill_path = Path::new(|b| {
+                b.move_to(Point::new(pts[0].x, plot.y + plot.height));
+                for &pt in &pts {
+                    b.line_to(pt);
+                }
+                if let Some(last) = pts.last() {
+                    b.line_to(Point::new(last.x, plot.y + plot.height));
+                }
+                b.close();
+            });
+            frame.fill(&fill_path, fill_color);
+
+            let stroke_path = Path::new(|b| {
+                b.move_to(pts[0]);
+                for &pt in pts.iter().skip(1) {
+                    b.line_to(pt);
+                }
+            });
+            frame.stroke(
+                &stroke_path,
+                Stroke::default()
+                    .with_color(self.line_color)
+                    .with_width(1.75),
+            );
+        } else {
+            frame.fill_text(Text {
+                content: String::from("Aguardando amostras de telemetria..."),
+                position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_LABEL),
+                font: theme::font_ui(),
+                horizontal_alignment: alignment::Horizontal::Center,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+
+        let border = Path::rectangle(plot.position(), plot.size());
+        frame.stroke(
+            &border,
+            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+// =========================================================================
+// 2. Curva Tensao / Frequencia Interativa (Tela 4)
+// =========================================================================
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VfChartBounds {
     pub min_mv: f32,
     pub max_mv: f32,
     pub min_mhz: f32,
     pub max_mhz: f32,
-    pub has_offset: bool,
 }
 
-pub fn vf_chart_bounds(points: &[VfPoint]) -> Option<VfChartBounds> {
+pub fn vf_chart_bounds(points: &[VfPoint], staged_offsets: &BTreeMap<u8, i32>) -> Option<VfChartBounds> {
     if points.is_empty() {
         return None;
     }
-
     let mut min_mv = f32::INFINITY;
     let mut max_mv = f32::NEG_INFINITY;
     let mut min_mhz = f32::INFINITY;
     let mut max_mhz = f32::NEG_INFINITY;
-    let mut has_offset = false;
 
     for p in points {
         let mv = p.voltage_uv as f32 / 1000.0;
         let base_mhz = p.base_freq_khz as f32 / 1000.0;
-        let eff_mhz = p.effective_freq_khz as f32 / 1000.0;
-        if p.offset_khz != 0 || p.base_freq_khz != p.effective_freq_khz {
-            has_offset = true;
-        }
+        let eff_khz = effective_vf_khz(p, staged_offsets);
+        let eff_mhz = eff_khz as f32 / 1000.0;
         min_mv = min_mv.min(mv);
         max_mv = max_mv.max(mv);
         min_mhz = min_mhz.min(base_mhz).min(eff_mhz);
         max_mhz = max_mhz.max(base_mhz).max(eff_mhz);
     }
-
     if (max_mv - min_mv).abs() < 1.0 {
         min_mv = (min_mv - 25.0).max(0.0);
         max_mv += 25.0;
     }
-    let mhz_pad = ((max_mhz - min_mhz) * 0.08).max(50.0);
-    min_mhz = (min_mhz - mhz_pad).max(0.0);
-    max_mhz += mhz_pad;
-
+    let pad = ((max_mhz - min_mhz) * 0.1).max(60.0);
     Some(VfChartBounds {
         min_mv,
         max_mv,
-        min_mhz,
-        max_mhz,
-        has_offset,
+        min_mhz: (min_mhz - pad).max(0.0),
+        max_mhz: max_mhz + pad,
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct FanCurveGeometry {
-    pub curve_points: Vec<Point>,
-    pub markers: Vec<Point>,
-    pub critical_bottom: Point,
-    pub critical_top: Point,
-    pub live_marker: Option<Point>,
-}
-
-/// Prepara em passagem unica (apos ordenacao compacta) toda a geometria pura da
-/// curva de ventoinha, testavel sem renderer grafico.
-pub fn build_fan_curve_geometry(
-    points: &[FanCurvePoint],
-    critical_temp_c: u8,
-    live_temp_c: Option<u32>,
-    live_fan_percent: Option<u8>,
-    plot: Rectangle,
-) -> FanCurveGeometry {
-    let crit_temp = f32::from(critical_temp_c.min(100));
-    let critical_bottom = map_to_plot(crit_temp, 0.0, 0.0, 100.0, 0.0, 100.0, plot);
-    let critical_top = map_to_plot(crit_temp, 100.0, 0.0, 100.0, 0.0, 100.0, plot);
-
-    let (curve_points, markers) = if points.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let mut sorted: Vec<(u8, u8)> = Vec::with_capacity(points.len());
-        for p in points {
-            sorted.push((p.temp_c, p.speed_percent));
-        }
-        sorted.sort_by_key(|&(temp_c, _)| temp_c);
-
-        let first = sorted[0];
-        let last = sorted[sorted.len() - 1];
-        let mut curve_points = Vec::with_capacity(sorted.len() + 4);
-        let mut markers = Vec::with_capacity(sorted.len());
-
-        curve_points.push(map_to_plot(
-            0.0,
-            f32::from(first.1.min(100)),
-            0.0,
-            100.0,
-            0.0,
-            100.0,
-            plot,
-        ));
-        for &(temp_c, speed_percent) in &sorted {
-            let pt = map_to_plot(
-                f32::from(temp_c.min(100)),
-                f32::from(speed_percent.min(100)),
-                0.0,
-                100.0,
-                0.0,
-                100.0,
-                plot,
-            );
-            curve_points.push(pt);
-            markers.push(pt);
-        }
-        if critical_temp_c > last.0 {
-            curve_points.push(map_to_plot(
-                crit_temp,
-                f32::from(last.1.min(100)),
-                0.0,
-                100.0,
-                0.0,
-                100.0,
-                plot,
-            ));
-            curve_points.push(map_to_plot(crit_temp, 100.0, 0.0, 100.0, 0.0, 100.0, plot));
-            curve_points.push(map_to_plot(100.0, 100.0, 0.0, 100.0, 0.0, 100.0, plot));
+pub fn effective_vf_khz(p: &VfPoint, staged_offsets: &BTreeMap<u8, i32>) -> u32 {
+    if let Some(&off) = staged_offsets.get(&p.index) {
+        if off >= 0 {
+            p.base_freq_khz.saturating_add(off as u32)
         } else {
-            curve_points.push(map_to_plot(
-                100.0,
-                f32::from(last.1.min(100)),
-                0.0,
-                100.0,
-                0.0,
-                100.0,
-                plot,
-            ));
+            p.base_freq_khz.saturating_sub(off.unsigned_abs())
         }
-        (curve_points, markers)
-    };
-
-    let live_marker = match (live_temp_c, live_fan_percent) {
-        (Some(temp_c), Some(fan_pct)) => Some(map_to_plot(
-            (temp_c as f32).clamp(0.0, 100.0),
-            f32::from(fan_pct.min(100)),
-            0.0,
-            100.0,
-            0.0,
-            100.0,
-            plot,
-        )),
-        _ => None,
-    };
-
-    FanCurveGeometry {
-        curve_points,
-        markers,
-        critical_bottom,
-        critical_top,
-        live_marker,
+    } else {
+        p.effective_freq_khz
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct VfCurveGeometry {
-    pub bounds: VfChartBounds,
-    pub base_points: Vec<Point>,
-    pub effective_points: Vec<Point>,
+pub struct InteractiveVfCurveChart<'a> {
+    pub points: &'a [VfPoint],
+    pub staged_offsets: &'a BTreeMap<u8, i32>,
+    pub selected_idx: Option<usize>,
+    pub editable: bool,
 }
 
-/// Prepara em passagem unica (apos ordenacao por indices sem clonar `VfPoint`)
-/// toda a geometria pura da curva V/F, testavel sem renderer grafico.
-pub fn build_vf_curve_geometry(points: &[VfPoint], plot: Rectangle) -> Option<VfCurveGeometry> {
-    let bounds = vf_chart_bounds(points)?;
+#[derive(Default)]
+pub struct VfDragState {
+    dragging_point_idx: Option<usize>,
+}
 
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by_key(|&idx| points[idx].voltage_uv);
+impl<'a> canvas::Program<Message> for InteractiveVfCurveChart<'a> {
+    type State = VfDragState;
 
-    let mut base_points = Vec::with_capacity(points.len());
-    let mut effective_points = Vec::with_capacity(points.len());
-    for idx in order {
-        let p = &points[idx];
-        let mv = p.voltage_uv as f32 / 1000.0;
-        base_points.push(map_to_plot(
-            mv,
-            p.base_freq_khz as f32 / 1000.0,
-            bounds.min_mv,
-            bounds.max_mv,
-            bounds.min_mhz,
-            bounds.max_mhz,
-            plot,
-        ));
-        effective_points.push(map_to_plot(
-            mv,
-            p.effective_freq_khz as f32 / 1000.0,
-            bounds.min_mv,
-            bounds.max_mv,
-            bounds.min_mhz,
-            bounds.max_mhz,
-            plot,
-        ));
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<Message>) {
+        let Some(plot) = inner_plot_rect(bounds.size()) else {
+            return (event::Status::Ignored, None);
+        };
+        let Some(chart_bounds) = vf_chart_bounds(self.points, self.staged_offsets) else {
+            return (event::Status::Ignored, None);
+        };
+
+        let Some(pos) = cursor.position_in(bounds) else {
+            if matches!(event, canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
+                state.dragging_point_idx = None;
+            }
+            return (event::Status::Ignored, None);
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let mut best: Option<(usize, f32)> = None;
+                for (i, p) in self.points.iter().enumerate() {
+                    let eff_mhz = effective_vf_khz(p, self.staged_offsets) as f32 / 1000.0;
+                    let pt = map_to_plot(
+                        p.voltage_uv as f32 / 1000.0,
+                        eff_mhz,
+                        chart_bounds.min_mv,
+                        chart_bounds.max_mv,
+                        chart_bounds.min_mhz,
+                        chart_bounds.max_mhz,
+                        plot,
+                    );
+                    let dx = pt.x - pos.x;
+                    let dy = pt.y - pos.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 16.0 && best.is_none_or(|(_, bd)| dist < bd) {
+                        best = Some((i, dist));
+                    }
+                }
+                if let Some((idx, _)) = best {
+                    if self.editable {
+                        state.dragging_point_idx = Some(idx);
+                    }
+                    return (event::Status::Captured, Some(Message::VfPointSelected(idx)));
+                }
+                (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if self.editable {
+                    if let Some(idx) = state.dragging_point_idx {
+                        if let Some(p) = self.points.get(idx) {
+                            let (_, new_mhz) = unmap_from_plot(
+                                pos,
+                                chart_bounds.min_mv,
+                                chart_bounds.max_mv,
+                                chart_bounds.min_mhz,
+                                chart_bounds.max_mhz,
+                                plot,
+                            );
+                            let base_mhz = p.base_freq_khz as f32 / 1000.0;
+                            let raw_delta_mhz = new_mhz - base_mhz;
+                            let snapped_mhz = (raw_delta_mhz / 13.0).round() * 13.0;
+                            let offset_khz = (snapped_mhz * 1000.0).round() as i32;
+                            let clamped = offset_khz.clamp(-500_000, 300_000);
+                            return (
+                                event::Status::Captured,
+                                Some(Message::VfPointDragged(p.index, clamped)),
+                            );
+                        }
+                    }
+                }
+                (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging_point_idx.take().is_some() {
+                    return (event::Status::Captured, None);
+                }
+                (event::Status::Ignored, None)
+            }
+            _ => (event::Status::Ignored, None),
+        }
     }
-
-    Some(VfCurveGeometry {
-        bounds,
-        base_points,
-        effective_points,
-    })
-}
-
-pub struct FanCurveChart {
-    pub points: Vec<FanCurvePoint>,
-    pub critical_temp_c: u8,
-    pub hysteresis_c: u8,
-    pub live_temp_c: Option<u32>,
-    pub live_fan_percent: Option<u8>,
-}
-
-impl canvas::Program<Message> for FanCurveChart {
-    type State = ();
 
     fn draw(
         &self,
-        _state: &(),
+        _state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let bg = Path::rectangle(Point::ORIGIN, bounds.size());
-        frame.fill(&bg, theme::BG_MAIN);
-        frame.stroke(
-            &bg,
-            Stroke::default()
-                .with_color(theme::BORDER_SUBTLE)
-                .with_width(1.0),
-        );
+        frame.fill(&Path::rectangle(Point::ORIGIN, bounds.size()), theme::BG_APP);
 
         let Some(plot) = inner_plot_rect(bounds.size()) else {
             return vec![frame.into_geometry()];
         };
-
-        let grid_stroke = Stroke::default()
-            .with_color(theme::BORDER_SUBTLE)
-            .with_width(1.0);
-
-        for pct in [0u8, 25, 50, 75, 100] {
-            let p_left = map_to_plot(0.0, f32::from(pct), 0.0, 100.0, 0.0, 100.0, plot);
-            let p_right = map_to_plot(100.0, f32::from(pct), 0.0, 100.0, 0.0, 100.0, plot);
-            frame.stroke(&Path::line(p_left, p_right), grid_stroke);
+        let Some(cb) = vf_chart_bounds(self.points, self.staged_offsets) else {
             frame.fill_text(Text {
-                content: format!("{pct}%"),
-                position: Point::new(plot.x - 6.0, p_left.y),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(11.0),
+                content: String::from("Nenhum ponto V/F lido via NvAPI."),
+                position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_BODY),
+                font: theme::font_ui(),
+                horizontal_alignment: alignment::Horizontal::Center,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+            return vec![frame.into_geometry()];
+        };
+
+        // Grid
+        for i in 0..=4 {
+            let t = i as f32 / 4.0;
+            let mhz = cb.min_mhz + (cb.max_mhz - cb.min_mhz) * t;
+            let y = plot.y + plot.height * (1.0 - t);
+            frame.stroke(
+                &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
+                Stroke::default().with_color(theme::CHART_GRID).with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: format!("{mhz:.0}"),
+                position: Point::new(plot.x - 6.0, y),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
                 horizontal_alignment: alignment::Horizontal::Right,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+
+            let mv = cb.min_mv + (cb.max_mv - cb.min_mv) * t;
+            let x = plot.x + plot.width * t;
+            frame.stroke(
+                &Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)),
+                Stroke::default().with_color(theme::CHART_GRID).with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: format!("{mv:.0} mV"),
+                position: Point::new(x, plot.y + plot.height + 12.0),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Center,
                 vertical_alignment: alignment::Vertical::Center,
                 ..Text::default()
             });
         }
 
-        for temp in [0u8, 20, 40, 60, 80, 100] {
-            let p_bot = map_to_plot(f32::from(temp), 0.0, 0.0, 100.0, 0.0, 100.0, plot);
-            let p_top = map_to_plot(f32::from(temp), 100.0, 0.0, 100.0, 0.0, 100.0, plot);
-            frame.stroke(&Path::line(p_bot, p_top), grid_stroke);
-            frame.fill_text(Text {
-                content: format!("{temp}C"),
-                position: Point::new(p_bot.x, plot.y + plot.height + 6.0),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(11.0),
-                horizontal_alignment: alignment::Horizontal::Center,
-                vertical_alignment: alignment::Vertical::Top,
-                ..Text::default()
-            });
-        }
-
-        frame.fill_text(Text {
-            content: format!("Histerese: {}C | Critica: {}C", self.hysteresis_c, self.critical_temp_c),
-            position: Point::new(plot.x, 6.0),
-            color: theme::TEXT_SECONDARY,
-            size: Pixels(11.0),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
-
-        let geom = build_fan_curve_geometry(
-            &self.points,
-            self.critical_temp_c,
-            self.live_temp_c,
-            self.live_fan_percent,
-            plot,
-        );
-
-        frame.stroke(
-            &Path::line(geom.critical_bottom, geom.critical_top),
-            Stroke::default()
-                .with_color(theme::ACCENT_DANGER)
-                .with_width(1.5),
-        );
-        frame.fill_text(Text {
-            content: format!("Crit {}C", self.critical_temp_c),
-            position: Point::new((geom.critical_top.x - 4.0).max(plot.x + 2.0), plot.y + 4.0),
-            color: theme::ACCENT_DANGER,
-            size: Pixels(11.0),
-            horizontal_alignment: alignment::Horizontal::Right,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
-
-        if !geom.curve_points.is_empty() {
-            let curve_path = Path::new(|builder| {
-                builder.move_to(geom.curve_points[0]);
-                for &pt in &geom.curve_points[1..] {
-                    builder.line_to(pt);
+        // Curva stock tracejada (#3b4452)
+        let stock_pts: Vec<Point> = self
+            .points
+            .iter()
+            .map(|p| {
+                map_to_plot(
+                    p.voltage_uv as f32 / 1000.0,
+                    p.base_freq_khz as f32 / 1000.0,
+                    cb.min_mv,
+                    cb.max_mv,
+                    cb.min_mhz,
+                    cb.max_mhz,
+                    plot,
+                )
+            })
+            .collect();
+        if stock_pts.len() >= 2 {
+            let stock_path = Path::new(|b| {
+                b.move_to(stock_pts[0]);
+                for &pt in stock_pts.iter().skip(1) {
+                    b.line_to(pt);
                 }
             });
-
             frame.stroke(
-                &curve_path,
-                Stroke::default()
-                    .with_color(theme::ACCENT_PRIMARY)
-                    .with_width(2.0),
+                &stock_path,
+                Stroke {
+                    style: canvas::Style::Solid(theme::CHART_REF_LINE),
+                    width: 1.5,
+                    line_dash: LineDash {
+                        segments: &[5.0, 4.0],
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
             );
+        }
 
-            for &pt in &geom.markers {
-                let marker = Path::rectangle(Point::new(pt.x - 3.0, pt.y - 3.0), Size::new(6.0, 6.0));
-                frame.fill(&marker, theme::ACCENT_PRIMARY);
+        // Curva ativa (#76b900)
+        let active_pts: Vec<Point> = self
+            .points
+            .iter()
+            .map(|p| {
+                map_to_plot(
+                    p.voltage_uv as f32 / 1000.0,
+                    effective_vf_khz(p, self.staged_offsets) as f32 / 1000.0,
+                    cb.min_mv,
+                    cb.max_mv,
+                    cb.min_mhz,
+                    cb.max_mhz,
+                    plot,
+                )
+            })
+            .collect();
+        if active_pts.len() >= 2 {
+            let active_path = Path::new(|b| {
+                b.move_to(active_pts[0]);
+                for &pt in active_pts.iter().skip(1) {
+                    b.line_to(pt);
+                }
+            });
+            frame.stroke(
+                &active_path,
+                Stroke::default().with_color(theme::ACCENT_NV).with_width(2.0),
+            );
+        }
+
+        // Pontos selecionaveis (amostra espacada se > 32 ou selecionado)
+        let step = if active_pts.len() > 40 { 2 } else { 1 };
+        for (i, &pt) in active_pts.iter().enumerate() {
+            let is_sel = self.selected_idx == Some(i);
+            if !is_sel && i % step != 0 {
+                continue;
             }
-        } else {
-            frame.fill_text(Text {
-                content: String::from("Adicione pontos validos para visualizar a curva."),
-                position: Point::new(plot.x + plot.width / 2.0, plot.y + plot.height / 2.0),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(12.0),
-                horizontal_alignment: alignment::Horizontal::Center,
-                vertical_alignment: alignment::Vertical::Center,
-                ..Text::default()
-            });
+            let r = if is_sel { 5.0 } else { 2.8 };
+            let c = if is_sel {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::ACCENT_NV
+            };
+            let dot = Path::circle(pt, r);
+            frame.fill(&dot, c);
+            if is_sel {
+                frame.stroke(
+                    &dot,
+                    Stroke::default().with_color(theme::ACCENT_NV).with_width(2.0),
+                );
+            }
         }
 
-        if let (Some(live), Some(temp_c), Some(fan_pct)) =
-            (geom.live_marker, self.live_temp_c, self.live_fan_percent)
-        {
-            let live_stroke = Stroke::default()
-                .with_color(theme::ACCENT_WARNING)
-                .with_width(1.0);
-            frame.stroke(
-                &Path::line(Point::new(live.x, plot.y), Point::new(live.x, plot.y + plot.height)),
-                live_stroke,
-            );
-            frame.stroke(
-                &Path::line(Point::new(plot.x, live.y), Point::new(plot.x + plot.width, live.y)),
-                live_stroke,
-            );
-            let square =
-                Path::rectangle(Point::new(live.x - 4.0, live.y - 4.0), Size::new(8.0, 8.0));
-            frame.fill(&square, theme::ACCENT_WARNING);
-            frame.fill_text(Text {
-                content: format!("Atual: {temp_c}C / {fan_pct}%"),
-                position: Point::new(plot.x + plot.width, 6.0),
-                color: theme::ACCENT_WARNING,
-                size: Pixels(11.0),
-                horizontal_alignment: alignment::Horizontal::Right,
-                vertical_alignment: alignment::Vertical::Top,
-                ..Text::default()
-            });
+        // Crosshair e tooltip no cursor
+        if let Some(pos) = cursor.position_in(bounds) {
+            if plot.contains(pos) {
+                frame.stroke(
+                    &Path::line(Point::new(pos.x, plot.y), Point::new(pos.x, plot.y + plot.height)),
+                    Stroke {
+                        style: canvas::Style::Solid(theme::BORDER_STRONG),
+                        width: 1.0,
+                        line_dash: LineDash {
+                            segments: &[3.0, 3.0],
+                            offset: 0,
+                        },
+                        ..Stroke::default()
+                    },
+                );
+                let (mv, mhz) = unmap_from_plot(pos, cb.min_mv, cb.max_mv, cb.min_mhz, cb.max_mhz, plot);
+                let tip_text = format!("{mv:.0} mV | {mhz:.0} MHz");
+                let tip_w = 136.0;
+                let tip_x = (pos.x + 10.0).min(plot.x + plot.width - tip_w);
+                let tip_y = (pos.y - 26.0).max(plot.y + 4.0);
+                let tip_box = Path::rounded_rectangle(
+                    Point::new(tip_x, tip_y),
+                    Size::new(tip_w, 20.0),
+                    theme::RADIUS_COMPACT.into(),
+                );
+                frame.fill(&tip_box, theme::BG_PANEL);
+                frame.stroke(
+                    &tip_box,
+                    Stroke::default().with_color(theme::BORDER_STRONG).with_width(1.0),
+                );
+                frame.fill_text(Text {
+                    content: tip_text,
+                    position: Point::new(tip_x + 6.0, tip_y + 10.0),
+                    color: theme::TEXT_PRIMARY,
+                    size: Pixels(theme::TEXT_MICRO),
+                    font: theme::font_mono(),
+                    vertical_alignment: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
         }
 
+        frame.stroke(
+            &Path::rectangle(plot.position(), plot.size()),
+            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+        );
         vec![frame.into_geometry()]
     }
 }
 
-pub struct VfCurveChart {
-    pub points: Vec<VfPoint>,
-    pub clock_domain_divisor: u32,
+// =========================================================================
+// 3. Curva de Ventoinha Interativa (Tela 5)
+// =========================================================================
+
+pub struct InteractiveFanCurveChart<'a> {
+    pub points: &'a [FanCurvePoint],
+    pub critical_temp_c: u8,
+    pub live_temp_c: Option<u32>,
+    pub live_fan_percent: Option<u8>,
 }
 
-impl canvas::Program<Message> for VfCurveChart {
+#[derive(Default)]
+pub struct FanDragState {
+    dragging_idx: Option<usize>,
+}
+
+impl<'a> canvas::Program<Message> for InteractiveFanCurveChart<'a> {
+    type State = FanDragState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (event::Status, Option<Message>) {
+        let Some(plot) = inner_plot_rect(bounds.size()) else {
+            return (event::Status::Ignored, None);
+        };
+        let Some(pos) = cursor.position_in(bounds) else {
+            if matches!(event, canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) {
+                state.dragging_idx = None;
+            }
+            return (event::Status::Ignored, None);
+        };
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let mut hit = None;
+                for (i, p) in self.points.iter().enumerate() {
+                    let pt = map_to_plot(
+                        f32::from(p.temp_c),
+                        f32::from(p.speed_percent),
+                        20.0,
+                        100.0,
+                        0.0,
+                        100.0,
+                        plot,
+                    );
+                    let dx = pt.x - pos.x;
+                    let dy = pt.y - pos.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 16.0 {
+                        hit = Some(i);
+                        break;
+                    }
+                }
+                if let Some(idx) = hit {
+                    state.dragging_idx = Some(idx);
+                    return (event::Status::Captured, None);
+                }
+                (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(idx) = state.dragging_idx {
+                    let (t_f, s_f) = unmap_from_plot(pos, 20.0, 100.0, 0.0, 100.0, plot);
+                    let min_t = if idx == 0 {
+                        20
+                    } else {
+                        self.points[idx - 1].temp_c.saturating_add(2)
+                    };
+                    let max_t = if idx + 1 >= self.points.len() {
+                        self.critical_temp_c.saturating_sub(2).max(min_t)
+                    } else {
+                        self.points[idx + 1].temp_c.saturating_sub(2).max(min_t)
+                    };
+                    let new_temp = (t_f.round() as u8).clamp(min_t, max_t);
+                    let new_speed = (s_f.round() as u8).clamp(0, 100);
+                    return (
+                        event::Status::Captured,
+                        Some(Message::FanCurveNodeDragged(idx, new_temp, new_speed)),
+                    );
+                }
+                (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging_idx.take().is_some() {
+                    return (event::Status::Captured, None);
+                }
+                (event::Status::Ignored, None)
+            }
+            _ => (event::Status::Ignored, None),
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.fill(&Path::rectangle(Point::ORIGIN, bounds.size()), theme::BG_APP);
+
+        let Some(plot) = inner_plot_rect(bounds.size()) else {
+            return vec![frame.into_geometry()];
+        };
+
+        for i in 0..=4 {
+            let t = i as f32 / 4.0;
+            let pct = t * 100.0;
+            let y = plot.y + plot.height * (1.0 - t);
+            frame.stroke(
+                &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
+                Stroke::default().with_color(theme::CHART_GRID).with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: format!("{pct:.0}%"),
+                position: Point::new(plot.x - 6.0, y),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Right,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+
+            let deg = 20.0 + t * 80.0;
+            let x = plot.x + plot.width * t;
+            frame.stroke(
+                &Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)),
+                Stroke::default().with_color(theme::CHART_GRID).with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: format!("{deg:.0} C"),
+                position: Point::new(x, plot.y + plot.height + 12.0),
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Center,
+                vertical_alignment: alignment::Vertical::Center,
+                ..Text::default()
+            });
+        }
+
+        // Linha critica tracejada (#ef4444)
+        let crit_x = map_to_plot(
+            f32::from(self.critical_temp_c.clamp(20, 100)),
+            0.0,
+            20.0,
+            100.0,
+            0.0,
+            100.0,
+            plot,
+        )
+        .x;
+        frame.stroke(
+            &Path::line(Point::new(crit_x, plot.y), Point::new(crit_x, plot.y + plot.height)),
+            Stroke {
+                style: canvas::Style::Solid(theme::SEMANTIC_ERR),
+                width: 1.25,
+                line_dash: LineDash {
+                    segments: &[4.0, 3.0],
+                    offset: 0,
+                },
+                ..Stroke::default()
+            },
+        );
+
+        // Linha vertical da temperatura atual (#f59e0b)
+        if let Some(temp) = self.live_temp_c {
+            let live_x = map_to_plot(
+                (temp as f32).clamp(20.0, 100.0),
+                0.0,
+                20.0,
+                100.0,
+                0.0,
+                100.0,
+                plot,
+            )
+            .x;
+            frame.stroke(
+                &Path::line(Point::new(live_x, plot.y), Point::new(live_x, plot.y + plot.height)),
+                Stroke {
+                    style: canvas::Style::Solid(theme::SEMANTIC_WARN),
+                    width: 1.5,
+                    line_dash: LineDash {
+                        segments: &[5.0, 3.0],
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            if let Some(fan_pct) = self.live_fan_percent {
+                let live_pt = map_to_plot(
+                    (temp as f32).clamp(20.0, 100.0),
+                    f32::from(fan_pct.min(100)),
+                    20.0,
+                    100.0,
+                    0.0,
+                    100.0,
+                    plot,
+                );
+                frame.fill(&Path::circle(live_pt, 4.0), theme::SEMANTIC_WARN);
+            }
+        }
+
+        // Polilinha + area sutil
+        let pts: Vec<Point> = self
+            .points
+            .iter()
+            .map(|p| {
+                map_to_plot(
+                    f32::from(p.temp_c.clamp(20, 100)),
+                    f32::from(p.speed_percent.min(100)),
+                    20.0,
+                    100.0,
+                    0.0,
+                    100.0,
+                    plot,
+                )
+            })
+            .collect();
+
+        if let Some(first) = pts.first() {
+            let fill = Path::new(|b| {
+                b.move_to(Point::new(plot.x, plot.y + plot.height));
+                b.line_to(Point::new(plot.x, first.y));
+                for &pt in &pts {
+                    b.line_to(pt);
+                }
+                if let Some(last) = pts.last() {
+                    b.line_to(Point::new(plot.x + plot.width, last.y));
+                }
+                b.line_to(Point::new(plot.x + plot.width, plot.y + plot.height));
+                b.close();
+            });
+            frame.fill(&fill, theme::ACCENT_NV_FILL);
+
+            let line = Path::new(|b| {
+                b.move_to(Point::new(plot.x, first.y));
+                for &pt in &pts {
+                    b.line_to(pt);
+                }
+                if let Some(last) = pts.last() {
+                    b.line_to(Point::new(crit_x, last.y));
+                }
+                b.line_to(Point::new(crit_x, plot.y));
+                b.line_to(Point::new(plot.x + plot.width, plot.y));
+            });
+            frame.stroke(
+                &line,
+                Stroke::default().with_color(theme::ACCENT_NV).with_width(2.0),
+            );
+        }
+
+        // Nos arrastaveis
+        for (i, &pt) in pts.iter().enumerate() {
+            let active = state.dragging_idx == Some(i);
+            let node = Path::rounded_rectangle(
+                Point::new(pt.x - 5.5, pt.y - 5.5),
+                Size::new(11.0, 11.0),
+                3.0.into(),
+            );
+            frame.fill(
+                &node,
+                if active {
+                    theme::ACCENT_NV_HOVER
+                } else {
+                    theme::ACCENT_NV
+                },
+            );
+            frame.stroke(
+                &node,
+                Stroke::default().with_color(theme::BG_APP).with_width(1.5),
+            );
+            if let Some(p) = self.points.get(i) {
+                frame.fill_text(Text {
+                    content: format!("{}C/{}%", p.temp_c, p.speed_percent),
+                    position: Point::new(pt.x, (pt.y - 14.0).max(plot.y + 8.0)),
+                    color: theme::TEXT_SECONDARY,
+                    size: Pixels(theme::TEXT_MICRO),
+                    font: theme::font_mono(),
+                    horizontal_alignment: alignment::Horizontal::Center,
+                    vertical_alignment: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
+
+        frame.stroke(
+            &Path::rectangle(plot.position(), plot.size()),
+            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+// =========================================================================
+// 4. Pre-visualizacao de Calibracao de Cor em Tempo Real (Tela 7)
+// =========================================================================
+
+pub fn apply_color_preview_rgb(
+    base: Color,
+    vibrance: i32,
+    cal: &ColorCalibration,
+) -> Color {
+    // Mesmo principio de `vcgt`: brilho + contraste + gamma por canal + vibrance.
+    let sat = 1.0 + (vibrance.clamp(-1024, 1023) as f32 / 1024.0) * 0.85;
+    let br = cal.brightness_milli as f32 / 1000.0;
+    let ct = cal.contrast_milli as f32 / 1000.0;
+    let gr = (cal.gamma_r_milli as f32 / 1000.0).max(0.2);
+    let gg = (cal.gamma_g_milli as f32 / 1000.0).max(0.2);
+    let gb = (cal.gamma_b_milli as f32 / 1000.0).max(0.2);
+
+    let luma = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b;
+    let apply_ch = |c: f32, gamma: f32| -> f32 {
+        let s = (luma + (c - luma) * sat).clamp(0.0, 1.0);
+        let bc = ((s - 0.5) * ct + 0.5 + br).clamp(0.0, 1.0);
+        bc.powf(1.0 / gamma).clamp(0.0, 0.98)
+    };
+    Color::from_rgb(
+        apply_ch(base.r, gr),
+        apply_ch(base.g, gg),
+        apply_ch(base.b, gb),
+    )
+}
+
+pub struct ColorPreviewCanvas {
+    pub vibrance: i32,
+    pub calibration: ColorCalibration,
+}
+
+impl canvas::Program<Message> for ColorPreviewCanvas {
     type State = ();
 
     fn draw(
@@ -441,158 +898,89 @@ impl canvas::Program<Message> for VfCurveChart {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let bg = Path::rectangle(Point::ORIGIN, bounds.size());
-        frame.fill(&bg, theme::BG_MAIN);
-        frame.stroke(
-            &bg,
-            Stroke::default()
-                .with_color(theme::BORDER_SUBTLE)
-                .with_width(1.0),
-        );
+        let w = bounds.width;
+        let h = bounds.height;
+        let split_y = h * 0.62;
+        let xf = |c: Color| apply_color_preview_rgb(c, self.vibrance, &self.calibration);
 
-        let Some(plot) = inner_plot_rect(bounds.size()) else {
-            return vec![frame.into_geometry()];
-        };
-
-        let Some(geom) = build_vf_curve_geometry(&self.points, plot) else {
-            frame.fill_text(Text {
-                content: String::from("Nenhum ponto V/F carregado."),
-                position: Point::new(plot.x + plot.width / 2.0, plot.y + plot.height / 2.0),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(12.0),
-                horizontal_alignment: alignment::Horizontal::Center,
-                vertical_alignment: alignment::Vertical::Center,
-                ..Text::default()
-            });
-            return vec![frame.into_geometry()];
-        };
-        let range = &geom.bounds;
-
-        let grid_stroke = Stroke::default()
-            .with_color(theme::BORDER_SUBTLE)
-            .with_width(1.0);
-
-        for step in 0..=4 {
-            let t = step as f32 / 4.0;
-            let y_val = range.min_mhz + t * (range.max_mhz - range.min_mhz);
-            let p_left = map_to_plot(
-                range.min_mv,
-                y_val,
-                range.min_mv,
-                range.max_mv,
-                range.min_mhz,
-                range.max_mhz,
-                plot,
+        // Paisagem geometrica flat reagindo em tempo real (sem gradientes)
+        let sky_bands = [
+            Color::from_rgb(0.14, 0.24, 0.42),
+            Color::from_rgb(0.20, 0.34, 0.56),
+            Color::from_rgb(0.32, 0.48, 0.68),
+            Color::from_rgb(0.56, 0.52, 0.46),
+        ];
+        let band_h = split_y / sky_bands.len() as f32;
+        for (i, &c) in sky_bands.iter().enumerate() {
+            frame.fill(
+                &Path::rectangle(Point::new(0.0, i as f32 * band_h), Size::new(w, band_h + 1.0)),
+                xf(c),
             );
-            let p_right = map_to_plot(
-                range.max_mv,
-                y_val,
-                range.min_mv,
-                range.max_mv,
-                range.min_mhz,
-                range.max_mhz,
-                plot,
-            );
-            frame.stroke(&Path::line(p_left, p_right), grid_stroke);
-            frame.fill_text(Text {
-                content: format!("{y_val:.0}"),
-                position: Point::new(plot.x - 6.0, p_left.y),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(11.0),
-                horizontal_alignment: alignment::Horizontal::Right,
-                vertical_alignment: alignment::Vertical::Center,
-                ..Text::default()
-            });
-
-            let x_val = range.min_mv + t * (range.max_mv - range.min_mv);
-            let p_bot = map_to_plot(
-                x_val,
-                range.min_mhz,
-                range.min_mv,
-                range.max_mv,
-                range.min_mhz,
-                range.max_mhz,
-                plot,
-            );
-            let p_top = map_to_plot(
-                x_val,
-                range.max_mhz,
-                range.min_mv,
-                range.max_mv,
-                range.min_mhz,
-                range.max_mhz,
-                plot,
-            );
-            frame.stroke(&Path::line(p_bot, p_top), grid_stroke);
-            frame.fill_text(Text {
-                content: format!("{x_val:.0}mV"),
-                position: Point::new(p_bot.x, plot.y + plot.height + 6.0),
-                color: theme::TEXT_SECONDARY,
-                size: Pixels(11.0),
-                horizontal_alignment: alignment::Horizontal::Center,
-                vertical_alignment: alignment::Vertical::Top,
-                ..Text::default()
-            });
         }
 
-        let base_path = Path::new(|builder| {
-            for (idx, &pt) in geom.base_points.iter().enumerate() {
-                if idx == 0 {
-                    builder.move_to(pt);
-                } else {
-                    builder.line_to(pt);
-                }
-            }
-        });
-        frame.stroke(
-            &base_path,
-            Stroke::default()
-                .with_color(theme::TEXT_SECONDARY)
-                .with_width(1.5),
+        // Disco solar
+        frame.fill(
+            &Path::circle(Point::new(w * 0.72, split_y * 0.42), (split_y * 0.20).min(28.0)),
+            xf(Color::from_rgb(0.95, 0.72, 0.28)),
         );
 
-        let eff_path = Path::new(|builder| {
-            for (idx, &pt) in geom.effective_points.iter().enumerate() {
-                if idx == 0 {
-                    builder.move_to(pt);
-                } else {
-                    builder.line_to(pt);
-                }
-            }
+        // Montanhas em camadas flat
+        let far_mtn = Path::new(|b| {
+            b.move_to(Point::new(0.0, split_y));
+            b.line_to(Point::new(w * 0.18, split_y * 0.46));
+            b.line_to(Point::new(w * 0.36, split_y * 0.76));
+            b.line_to(Point::new(w * 0.58, split_y * 0.38));
+            b.line_to(Point::new(w * 0.80, split_y * 0.72));
+            b.line_to(Point::new(w, split_y * 0.50));
+            b.line_to(Point::new(w, split_y));
+            b.close();
         });
-        frame.stroke(
-            &eff_path,
-            Stroke::default()
-                .with_color(theme::ACCENT_PRIMARY)
-                .with_width(2.0),
-        );
+        frame.fill(&far_mtn, xf(Color::from_rgb(0.18, 0.29, 0.38)));
 
-        for &pt in &geom.effective_points {
-            let sq = Path::rectangle(Point::new(pt.x - 2.0, pt.y - 2.0), Size::new(4.0, 4.0));
-            frame.fill(&sq, theme::ACCENT_PRIMARY);
+        let near_mtn = Path::new(|b| {
+            b.move_to(Point::new(0.0, split_y));
+            b.line_to(Point::new(w * 0.14, split_y * 0.68));
+            b.line_to(Point::new(w * 0.34, split_y * 0.88));
+            b.line_to(Point::new(w * 0.52, split_y * 0.64));
+            b.line_to(Point::new(w * 0.74, split_y * 0.85));
+            b.line_to(Point::new(w * 0.90, split_y * 0.70));
+            b.line_to(Point::new(w, split_y * 0.82));
+            b.line_to(Point::new(w, split_y));
+            b.close();
+        });
+        frame.fill(&near_mtn, xf(Color::from_rgb(0.16, 0.36, 0.22)));
+
+        // Faixa de 12 swatches (RGBCMY + 6 tons de cinza)
+        let swatches = [
+            Color::from_rgb(0.88, 0.20, 0.20),
+            Color::from_rgb(0.20, 0.78, 0.26),
+            Color::from_rgb(0.20, 0.42, 0.90),
+            Color::from_rgb(0.16, 0.78, 0.84),
+            Color::from_rgb(0.86, 0.24, 0.78),
+            Color::from_rgb(0.92, 0.82, 0.16),
+            Color::from_rgb(0.08, 0.08, 0.08),
+            Color::from_rgb(0.22, 0.22, 0.22),
+            Color::from_rgb(0.38, 0.38, 0.38),
+            Color::from_rgb(0.56, 0.56, 0.56),
+            Color::from_rgb(0.74, 0.74, 0.74),
+            Color::from_rgb(0.90, 0.90, 0.90),
+        ];
+        let sw_h = h - split_y;
+        let sw_w = w / swatches.len() as f32;
+        for (i, &c) in swatches.iter().enumerate() {
+            frame.fill(
+                &Path::rectangle(
+                    Point::new(i as f32 * sw_w, split_y),
+                    Size::new(sw_w + 0.5, sw_h),
+                ),
+                xf(c),
+            );
         }
 
-        let legend = if range.has_offset {
-            format!(
-                "GPCCLK MHz (divisor {}x) | Cinza: Base | Verde: Efetivo",
-                self.clock_domain_divisor.max(1)
-            )
-        } else {
-            format!(
-                "GPCCLK MHz (divisor {}x) | Verde: Efetivo (sem offset)",
-                self.clock_domain_divisor.max(1)
-            )
-        };
-        frame.fill_text(Text {
-            content: legend,
-            position: Point::new(plot.x, 6.0),
-            color: theme::TEXT_SECONDARY,
-            size: Pixels(11.0),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
-
+        frame.stroke(
+            &Path::rectangle(Point::ORIGIN, bounds.size()),
+            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+        );
         vec![frame.into_geometry()]
     }
 }
@@ -602,223 +990,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn map_to_plot_handles_bounds_and_degenerate_ranges() {
-        let plot = Rectangle::new(Point::new(50.0, 20.0), Size::new(200.0, 100.0));
-        let p_min = map_to_plot(0.0, 0.0, 0.0, 100.0, 0.0, 100.0, plot);
-        assert_eq!(p_min, Point::new(50.0, 120.0));
+    fn map_to_plot_and_vf_bounds_work_deterministically() {
+        let plot = Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 50.0));
+        let p0 = map_to_plot(0.0, 0.0, 0.0, 100.0, 0.0, 100.0, plot);
+        let p1 = map_to_plot(100.0, 100.0, 0.0, 100.0, 0.0, 100.0, plot);
+        assert_eq!(p0, Point::new(10.0, 70.0));
+        assert_eq!(p1, Point::new(110.0, 20.0));
 
-        let p_max = map_to_plot(100.0, 100.0, 0.0, 100.0, 0.0, 100.0, plot);
-        assert_eq!(p_max, Point::new(250.0, 20.0));
-
-        let p_deg = map_to_plot(500.0, 1500.0, 500.0, 500.0, 1500.0, 1500.0, plot);
-        assert_eq!(p_deg, Point::new(150.0, 70.0));
+        let pts = vec![VfPoint {
+            index: 0,
+            voltage_uv: 800_000,
+            base_freq_khz: 1_500_000,
+            effective_freq_khz: 1_500_000,
+            offset_khz: 0,
+        }];
+        let staged = BTreeMap::from([(0u8, 52_000i32)]);
+        let b = vf_chart_bounds(&pts, &staged).unwrap();
+        assert!(b.max_mv > b.min_mv);
+        assert!(b.max_mhz > b.min_mhz);
+        assert_eq!(effective_vf_khz(&pts[0], &staged), 1_552_000);
     }
 
     #[test]
-    fn vf_chart_bounds_computes_ranges_and_detects_offsets() {
-        assert!(vf_chart_bounds(&[]).is_none());
-
-        let points = vec![
-            VfPoint {
-                index: 0,
-                voltage_uv: 650_000,
-                base_freq_khz: 1_200_000,
-                effective_freq_khz: 1_200_000,
-                offset_khz: 0,
+    fn apply_color_preview_rgb_clamps_and_responds_to_vibrance_and_gamma() {
+        let sample = Color::from_rgb(0.8, 0.3, 0.2);
+        let base = apply_color_preview_rgb(sample, 0, &ColorCalibration::identity());
+        let vivid = apply_color_preview_rgb(sample, 800, &ColorCalibration::identity());
+        let bright = apply_color_preview_rgb(
+            sample,
+            0,
+            &ColorCalibration {
+                brightness_milli: 150,
+                contrast_milli: 1000,
+                gamma_r_milli: 1300,
+                gamma_g_milli: 1300,
+                gamma_b_milli: 1300,
             },
-            VfPoint {
-                index: 1,
-                voltage_uv: 1_050_000,
-                base_freq_khz: 1_800_000,
-                effective_freq_khz: 1_875_000,
-                offset_khz: 75_000,
-            },
-        ];
-        let b = vf_chart_bounds(&points).unwrap();
-        assert!(b.has_offset);
-        assert!((b.min_mv - 650.0).abs() < 0.01);
-        assert!((b.max_mv - 1050.0).abs() < 0.01);
-        assert!(b.min_mhz < 1200.0);
-        assert!(b.max_mhz > 1875.0);
-    }
-
-    #[test]
-    fn fan_curve_geometry_handles_zero_one_32_points_unsorted_and_clamped_limits() {
-        let plot = Rectangle::new(Point::new(52.0, 24.0), Size::new(400.0, 200.0));
-
-        // 0 pontos
-        let empty = build_fan_curve_geometry(&[], 90, None, None, plot);
-        assert!(empty.curve_points.is_empty());
-        assert!(empty.markers.is_empty());
-        assert!(empty.live_marker.is_none());
-        assert_eq!(empty.critical_top.y, plot.y);
-        assert_eq!(empty.critical_bottom.y, plot.y + plot.height);
-
-        // 1 ponto abaixo da critica -> degrau para 100% na temperatura critica
-        let single = build_fan_curve_geometry(
-            &[FanCurvePoint {
-                temp_c: 50,
-                speed_percent: 40,
-            }],
-            85,
-            Some(120), // acima de 100 deve clampar
-            Some(120), // acima de 100 deve clampar
-            plot,
         );
-        assert_eq!(single.markers.len(), 1);
-        // start(0C,40%) + p(50C,40%) + pre_crit(85C,40%) + crit_100(85C,100%) + end(100C,100%)
-        assert_eq!(single.curve_points.len(), 5);
-        assert_eq!(single.live_marker, Some(Point::new(plot.x + plot.width, plot.y)));
-
-        // 32 pontos fora de ordem + ultimo ponto >= critica (cauda reta ate 100C)
-        let mut pts32 = Vec::new();
-        for i in (0..32u8).rev() {
-            pts32.push(FanCurvePoint {
-                temp_c: 30 + i * 2,
-                speed_percent: (20 + i * 2).min(100),
-            });
-        }
-        let geom32 = build_fan_curve_geometry(&pts32, 90, Some(64), Some(58), plot);
-        assert_eq!(geom32.markers.len(), 32);
-        // ultimo ponto = 92C >= crit 90C -> start + 32 + end(100C, last_speed)
-        assert_eq!(geom32.curve_points.len(), 34);
-        assert!(geom32.live_marker.is_some());
-        for w in geom32.markers.windows(2) {
-            assert!(w[0].x <= w[1].x, "marcadores devem estar ordenados por temperatura");
-        }
-    }
-
-    #[test]
-    fn vf_curve_geometry_handles_zero_one_80_points_and_degenerate_ranges() {
-        let plot = Rectangle::new(Point::new(52.0, 24.0), Size::new(500.0, 240.0));
-
-        // 0 pontos
-        assert!(build_vf_curve_geometry(&[], plot).is_none());
-
-        // 1 ponto (range degenerado em mV e MHz)
-        let single = build_vf_curve_geometry(
-            &[VfPoint {
-                index: 0,
-                voltage_uv: 800_000,
-                base_freq_khz: 1_500_000,
-                effective_freq_khz: 1_500_000,
-                offset_khz: 0,
-            }],
-            plot,
-        )
-        .unwrap();
-        assert!(!single.bounds.has_offset);
-        assert_eq!(single.base_points.len(), 1);
-        assert_eq!(single.effective_points.len(), 1);
-        assert_eq!(single.base_points[0], single.effective_points[0]);
-        assert!(single.bounds.min_mv < 800.0 && single.bounds.max_mv > 800.0);
-
-        // 80 pontos (GTX 1060) em ordem embaralhada
-        let mut pts80 = Vec::with_capacity(80);
-        for i in (0..80u32).rev() {
-            let offset_khz = if i % 2 == 0 { 50_000 } else { 0 };
-            let base = 139_000 + i * 22_000;
-            pts80.push(VfPoint {
-                index: i as u8,
-                voltage_uv: 450_000 + i * 10_000,
-                base_freq_khz: base,
-                effective_freq_khz: (base as i32 + offset_khz) as u32,
-                offset_khz,
-            });
-        }
-        let geom80 = build_vf_curve_geometry(&pts80, plot).unwrap();
-        assert!(geom80.bounds.has_offset);
-        assert_eq!(geom80.base_points.len(), 80);
-        assert_eq!(geom80.effective_points.len(), 80);
-        for w in geom80.effective_points.windows(2) {
-            assert!(w[0].x <= w[1].x, "pontos V/F devem estar ordenados por tensao");
-        }
-    }
-
-    #[test]
-    fn benchmark_chart_geometry_before_vs_after() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let plot = Rectangle::new(Point::new(52.0, 24.0), Size::new(500.0, 240.0));
-        let fan_pts: Vec<FanCurvePoint> = (0..32u8)
-            .rev()
-            .map(|i| FanCurvePoint {
-                temp_c: 30 + i * 2,
-                speed_percent: (20 + i * 2).min(100),
-            })
-            .collect();
-        let vf_pts: Vec<VfPoint> = (0..80u32)
-            .rev()
-            .map(|i| VfPoint {
-                index: i as u8,
-                voltage_uv: 450_000 + i * 10_000,
-                base_freq_khz: 139_000 + i * 22_000,
-                effective_freq_khz: 189_000 + i * 22_000,
-                offset_khz: 50_000,
-            })
-            .collect();
-
-        let iters = 20_000u32;
-
-        // Baseline "antes": clone completo + sort + mapeamento duplicado (Vf: base + eff + markers)
-        let t_fan_before = Instant::now();
-        for _ in 0..iters {
-            let mut sorted = fan_pts.clone();
-            sorted.sort_by_key(|p| p.temp_c);
-            let mut pts = Vec::new();
-            let first = sorted[0];
-            let last = sorted[sorted.len() - 1];
-            pts.push(map_to_plot(0.0, f32::from(first.speed_percent.min(100)), 0.0, 100.0, 0.0, 100.0, plot));
-            for p in &sorted {
-                pts.push(map_to_plot(f32::from(p.temp_c.min(100)), f32::from(p.speed_percent.min(100)), 0.0, 100.0, 0.0, 100.0, plot));
-            }
-            pts.push(map_to_plot(100.0, f32::from(last.speed_percent.min(100)), 0.0, 100.0, 0.0, 100.0, plot));
-            let mut markers = Vec::new();
-            for p in &sorted {
-                markers.push(map_to_plot(f32::from(p.temp_c.min(100)), f32::from(p.speed_percent.min(100)), 0.0, 100.0, 0.0, 100.0, plot));
-            }
-            black_box((pts, markers));
-        }
-        let fan_before_us = t_fan_before.elapsed().as_micros();
-
-        let t_fan_after = Instant::now();
-        for _ in 0..iters {
-            let g = build_fan_curve_geometry(&fan_pts, 90, Some(64), Some(58), plot);
-            black_box(g);
-        }
-        let fan_after_us = t_fan_after.elapsed().as_micros();
-
-        let t_vf_before = Instant::now();
-        for _ in 0..iters {
-            let range = vf_chart_bounds(&vf_pts).unwrap();
-            let mut sorted = vf_pts.clone();
-            sorted.sort_by_key(|p| p.voltage_uv);
-            let mut base = Vec::new();
-            for p in &sorted {
-                base.push(map_to_plot(p.voltage_uv as f32 / 1000.0, p.base_freq_khz as f32 / 1000.0, range.min_mv, range.max_mv, range.min_mhz, range.max_mhz, plot));
-            }
-            let mut eff = Vec::new();
-            for p in &sorted {
-                eff.push(map_to_plot(p.voltage_uv as f32 / 1000.0, p.effective_freq_khz as f32 / 1000.0, range.min_mv, range.max_mv, range.min_mhz, range.max_mhz, plot));
-            }
-            let mut markers = Vec::new();
-            for p in &sorted {
-                markers.push(map_to_plot(p.voltage_uv as f32 / 1000.0, p.effective_freq_khz as f32 / 1000.0, range.min_mv, range.max_mv, range.min_mhz, range.max_mhz, plot));
-            }
-            black_box((base, eff, markers));
-        }
-        let vf_before_us = t_vf_before.elapsed().as_micros();
-
-        let t_vf_after = Instant::now();
-        for _ in 0..iters {
-            let g = build_vf_curve_geometry(&vf_pts, plot);
-            black_box(g);
-        }
-        let vf_after_us = t_vf_after.elapsed().as_micros();
-
-        println!(
-            "CHART_BENCH iters={iters} fan_before_us={fan_before_us} fan_after_us={fan_after_us} vf_before_us={vf_before_us} vf_after_us={vf_after_us}"
-        );
+        assert!(vivid.r >= base.r);
+        assert!(bright.g > base.g);
+        assert!(bright.r <= 0.98 && bright.g <= 0.98 && bright.b <= 0.98);
     }
 }

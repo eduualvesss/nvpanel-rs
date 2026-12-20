@@ -4,7 +4,8 @@ use crate::kde_proxy::connect_kde;
 use crate::proxy::format_dbus_error;
 use anyhow::{bail, Context, Result};
 use nvpanel_core::{
-    ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayModeInfo, TimingStandard,
+    ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
+    DisplayModeInfo, TimingStandard,
 };
 use std::cmp::Ordering;
 
@@ -34,6 +35,11 @@ pub enum DisplayCommand {
     SetVibrance {
         output_name: String,
         value: i32,
+    },
+    SetColorOutput {
+        output_name: String,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
     },
     Calibrate {
         output_name: String,
@@ -111,6 +117,18 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
                 .with_context(|| format!("valor de vibrance invalido: '{}'", args[2]))?;
             Ok(DisplayCommand::SetVibrance { output_name, value })
         }
+        Some("set-color-output") => {
+            if args.len() != 4 {
+                bail!("uso: nvpanel-cli display set-color-output <output> <rgb|ycbcr444|ycbcr422> <full|limited>");
+            }
+            let color_space = ColorSpaceKind::parse_str(&args[2])?;
+            let color_range = ColorRangeKind::parse_str(&args[3])?;
+            Ok(DisplayCommand::SetColorOutput {
+                output_name: args[1].clone(),
+                color_space,
+                color_range,
+            })
+        }
         Some("calibrate") => parse_calibrate(&args[1..]),
         Some("reapply-color") => {
             if args.len() != 1 {
@@ -119,7 +137,7 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
             Ok(DisplayCommand::ReapplyColor)
         }
         _ => bail!(
-            "uso: nvpanel-cli display <list|diagnostics|pending|add-mode|remove-mode|apply-mode|confirm|revert|set-icc|set-vibrance|calibrate|reapply-color>"
+            "uso: nvpanel-cli display <list|diagnostics|pending|add-mode|remove-mode|apply-mode|confirm|revert|set-icc|set-vibrance|set-color-output|calibrate|reapply-color>"
         ),
     }
 }
@@ -378,6 +396,24 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                         out.hdr_icc_path.as_str()
                     }
                 );
+                println!(
+                    "Color Source SDR: {}",
+                    if out.color_profile_source.is_empty() {
+                        "(desconhecido)"
+                    } else {
+                        out.color_profile_source.as_str()
+                    }
+                );
+                println!(
+                    "Color Source HDR: {}",
+                    if out.hdr_color_profile_source.is_empty() {
+                        "(desconhecido)"
+                    } else {
+                        out.hdr_color_profile_source.as_str()
+                    }
+                );
+                println!("Color Space:      {}", out.color_space.as_str());
+                println!("Color Range:      {}", out.color_range.as_str());
                 println!("Digital Vibrance: {}", out.vibrance);
                 let modes = sort_display_modes(&out.modes);
                 println!("Modos ({}):", modes.len());
@@ -551,6 +587,24 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                     kde_dbus_err("falha ao ajustar Digital Vibrance no nvpanel-kde", err)
                 })?;
             println!("Digital Vibrance da saida {output_name} ajustado para {value}.");
+            Ok(())
+        }
+        DisplayCommand::SetColorOutput {
+            output_name,
+            color_space,
+            color_range,
+        } => {
+            proxy
+                .set_color_output(&output_name, color_space, color_range)
+                .await
+                .map_err(|err| {
+                    kde_dbus_err("falha ao configurar saida de cor no nvpanel-kde", err)
+                })?;
+            println!(
+                "Saida de cor de {output_name} configurada para {} / {}.",
+                color_space.as_str(),
+                color_range.as_str()
+            );
             Ok(())
         }
         DisplayCommand::Calibrate {

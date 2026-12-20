@@ -3,9 +3,11 @@
 //! `org.nvpanel.Kde` (Session D-Bus) sem acesso direto a NVML, NvAPI ou NVKMS.
 
 use nvpanel_core::{
-    ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayOutputInfo, GpuProfile,
-    GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
+    ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
+    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
+    SystemDiagnostics, VfPoint,
 };
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -345,6 +347,31 @@ impl IpcClient {
         .await
     }
 
+    pub async fn fetch_daemon_logs(&self) -> Result<Vec<(u64, String, String)>, String> {
+        self.run_daemon_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .get_recent_logs()
+                .await
+                .map_err(|err| daemon_err("falha ao consultar logs do daemon", err))
+        })
+        .await
+    }
+
+    pub async fn apply_vf_curve(
+        &self,
+        point_offsets_khz: BTreeMap<u8, i32>,
+    ) -> Result<(), String> {
+        self.run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .apply_vf_curve(point_offsets_khz)
+                .await
+                .map_err(|err| daemon_err("falha ao aplicar curva V/F no daemon", err))
+        })
+        .await
+    }
+
     // --- Agente KDE (`org.nvpanel.Kde`) ---
 
     pub async fn fetch_kde_snapshot(&self) -> Result<KdeSnapshot, String> {
@@ -498,6 +525,38 @@ impl IpcClient {
         })
         .await
     }
+
+    pub async fn set_color_output(
+        &self,
+        output_name: String,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> Result<(), String> {
+        self.run_kde_call(WRITE_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_kde().await?;
+            proxy
+                .set_color_output(&output_name, color_space, color_range)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao configurar saida de cor em {output_name}"),
+                        err,
+                    )
+                })
+        })
+        .await
+    }
+
+    pub async fn fetch_kde_logs(&self) -> Result<Vec<(u64, String, String)>, String> {
+        self.run_kde_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_kde().await?;
+            proxy
+                .get_recent_logs()
+                .await
+                .map_err(|err| kde_err("falha ao consultar logs do agente KDE", err))
+        })
+        .await
+    }
 }
 
 async fn open_bus_connection(
@@ -619,10 +678,14 @@ trait Daemon {
     fn get_profile(&self, name: &str) -> zbus::Result<GpuProfile>;
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
+    fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
     fn apply_profile(&self, profile: &GpuProfile) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> zbus::Result<()>;
 
     #[zbus(allow_interactive_auth)]
     fn apply_saved_profile(&self, name: &str) -> zbus::Result<()>;
@@ -668,6 +731,13 @@ trait Kde {
         calibration: &ColorCalibration,
     ) -> zbus::Result<String>;
     fn reapply_saved_color(&self) -> zbus::Result<u32>;
+    fn set_color_output(
+        &self,
+        output_name: &str,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> zbus::Result<()>;
+    fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +831,16 @@ pub async fn release_lease(lease_id: String) -> Result<(), String> {
     default_client().release_lease(lease_id).await
 }
 
+#[allow(dead_code)]
+pub async fn fetch_daemon_logs() -> Result<Vec<(u64, String, String)>, String> {
+    default_client().fetch_daemon_logs().await
+}
+
+#[allow(dead_code)]
+pub async fn apply_vf_curve(point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
+    default_client().apply_vf_curve(point_offsets_khz).await
+}
+
 // --- Agente KDE (`org.nvpanel.Kde`) ---
 
 pub async fn fetch_kde_snapshot() -> Result<KdeSnapshot, String> {
@@ -812,6 +892,22 @@ pub async fn apply_color_calibration(
 
 pub async fn reapply_saved_color() -> Result<u32, String> {
     default_client().reapply_saved_color().await
+}
+
+#[allow(dead_code)]
+pub async fn set_color_output(
+    output_name: String,
+    color_space: ColorSpaceKind,
+    color_range: ColorRangeKind,
+) -> Result<(), String> {
+    default_client()
+        .set_color_output(output_name, color_space, color_range)
+        .await
+}
+
+#[allow(dead_code)]
+pub async fn fetch_kde_logs() -> Result<Vec<(u64, String, String)>, String> {
+    default_client().fetch_kde_logs().await
 }
 
 #[cfg(test)]

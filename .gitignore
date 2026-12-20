@@ -2,3 +2,5 @@
 .ref/
 **/*.rs.bk
 *.swp
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.zst

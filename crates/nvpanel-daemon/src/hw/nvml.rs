@@ -3,13 +3,31 @@
 
 use crate::hw::backend::{FanSnapshot, GpuBackend, GpuLimits, HardwareSnapshot, HwError};
 use crate::hw::nvapi::{NvApi, VfCurveReading};
-use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor};
+use nvml_wrapper::enum_wrappers::device::{
+    Clock, PerformanceState, TemperatureSensor, TemperatureThreshold,
+};
 use nvml_wrapper::enums::device::{DeviceArchitecture, FanControlPolicy};
+use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::{Device, Nvml};
-use nvpanel_core::GpuTelemetry;
+use nvpanel_core::{FanMode, GpuTelemetry};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use tracing::warn;
+use tracing::{debug, warn};
+
+fn log_nvml_read<T: Default>(field: &str, res: Result<T, NvmlError>) -> T {
+    match res {
+        Ok(val) => val,
+        Err(NvmlError::NotSupported) => {
+            debug!("NVML leitura '{field}' nao suportada nesta GPU");
+            T::default()
+        }
+        Err(err) => {
+            warn!("NVML falha ao ler '{field}': {err}");
+            T::default()
+        }
+    }
+}
 
 /// Backend real da GPU integrando NVML (obrigatorio) e NvAPI (best-effort).
 pub struct RealGpuBackend {
@@ -114,27 +132,75 @@ impl GpuBackend for RealGpuBackend {
             .nvml
             .sys_driver_version()
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let pstate = dev.performance_state().map(pstate_to_u8).unwrap_or(u8::MAX);
+        let pstate = match dev.performance_state() {
+            Ok(p) => pstate_to_u8(p),
+            Err(err) => {
+                warn!("NVML falha ao ler 'performance_state': {err}");
+                u8::MAX
+            }
+        };
         let temp_c = dev
             .temperature(TemperatureSensor::Gpu)
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let power_draw_mw = dev.power_usage().unwrap_or(0);
-        let power_limit_mw = dev.power_management_limit().unwrap_or(0);
-        let power_default_mw = dev.power_management_limit_default().unwrap_or(0);
+        let power_draw_mw = log_nvml_read("power_usage", dev.power_usage());
+        let power_limit_mw = log_nvml_read("power_management_limit", dev.power_management_limit());
+        let power_default_mw = log_nvml_read(
+            "power_management_limit_default",
+            dev.power_management_limit_default(),
+        );
         let (power_min_mw, power_max_mw) = match dev.power_management_limit_constraints() {
             Ok(c) => (c.min_limit, c.max_limit),
-            Err(_) => (0, 0),
+            Err(err) => {
+                warn!("NVML falha ao ler 'power_management_limit_constraints': {err}");
+                (0, 0)
+            }
         };
-        let core_clock_mhz = dev.clock_info(Clock::Graphics).unwrap_or(0);
-        let mem_clock_mhz = dev.clock_info(Clock::Memory).unwrap_or(0);
-        let core_offset_mhz = dev.gpc_clock_vf_offset().unwrap_or(0);
-        let mem_offset_mhz = dev.mem_clock_vf_offset().unwrap_or(0);
+        let core_clock_mhz = log_nvml_read("clock_info(Graphics)", dev.clock_info(Clock::Graphics));
+        let mem_clock_mhz = log_nvml_read("clock_info(Memory)", dev.clock_info(Clock::Memory));
+        let core_offset_mhz = log_nvml_read("gpc_clock_vf_offset", dev.gpc_clock_vf_offset());
+        let mem_offset_mhz = log_nvml_read("mem_clock_vf_offset", dev.mem_clock_vf_offset());
 
-        let num_fans = dev.num_fans().unwrap_or(0);
+        let (vram_used_mb, vram_total_mb) = match dev.memory_info() {
+            Ok(info) => (info.used / (1024 * 1024), info.total / (1024 * 1024)),
+            Err(err) => {
+                warn!("NVML falha ao ler 'memory_info': {err}");
+                (0, 0)
+            }
+        };
+        let temp_limit_c = log_nvml_read(
+            "temperature_threshold(AcousticCurr)",
+            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+        );
+        let default_temp_limit_c = match dev.temperature_threshold(TemperatureThreshold::AcousticMax)
+        {
+            Ok(v) => v,
+            Err(NvmlError::NotSupported) => temp_limit_c,
+            Err(err) => {
+                warn!("NVML falha ao ler 'temperature_threshold(AcousticMax)': {err}");
+                temp_limit_c
+            }
+        };
+
+        let num_fans = log_nvml_read("num_fans", dev.num_fans());
         let mut fan_speeds_percent = Vec::with_capacity(num_fans as usize);
+        let mut fan_rpm = Vec::with_capacity(num_fans as usize);
+        let mut fan_control_policy = FanMode::Auto;
         for idx in 0..num_fans {
-            let speed = dev.fan_speed(idx).unwrap_or(0).min(100) as u8;
+            let speed = log_nvml_read("fan_speed", dev.fan_speed(idx)).min(100) as u8;
             fan_speeds_percent.push(speed);
+            let rpm = log_nvml_read("fan_speed_rpm", dev.fan_speed_rpm(idx));
+            fan_rpm.push(rpm);
+            if idx == 0 {
+                fan_control_policy = match dev.fan_control_policy(idx) {
+                    Ok(FanControlPolicy::Manual) => FanMode::Manual,
+                    Ok(FanControlPolicy::TemperatureContinousSw) => FanMode::Auto,
+                    Err(NvmlError::NotSupported) => FanMode::Auto,
+                    Err(err) => {
+                        warn!("NVML falha ao ler 'fan_control_policy(0)': {err}");
+                        FanMode::Auto
+                    }
+                };
+            }
         }
 
         Ok(GpuTelemetry {
@@ -154,6 +220,12 @@ impl GpuBackend for RealGpuBackend {
             core_offset_mhz,
             mem_offset_mhz,
             fan_speeds_percent,
+            fan_control_policy,
+            fan_rpm,
+            temp_limit_c,
+            default_temp_limit_c,
+            vram_used_mb,
+            vram_total_mb,
             active_profile: active_profile.to_owned(),
             active_lease_count,
         })
@@ -200,19 +272,25 @@ impl GpuBackend for RealGpuBackend {
         let power_limit_mw = dev
             .power_management_limit()
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let core_offset_mhz = dev.gpc_clock_vf_offset().unwrap_or(0);
-        let mem_offset_mhz = dev.mem_clock_vf_offset().unwrap_or(0);
+        let core_offset_mhz = log_nvml_read("snapshot.gpc_clock_vf_offset", dev.gpc_clock_vf_offset());
+        let mem_offset_mhz = log_nvml_read("snapshot.mem_clock_vf_offset", dev.mem_clock_vf_offset());
 
         let fan_count = dev
             .num_fans()
             .map_err(|err| HwError::Nvml(err.to_string()))?;
         let mut fans = Vec::with_capacity(fan_count as usize);
         for fan_index in 0..fan_count {
-            let manual = matches!(
-                dev.fan_control_policy(fan_index),
-                Ok(FanControlPolicy::Manual)
-            );
-            let speed_percent = dev.fan_speed(fan_index).unwrap_or(0).min(100) as u8;
+            let manual = match dev.fan_control_policy(fan_index) {
+                Ok(FanControlPolicy::Manual) => true,
+                Ok(FanControlPolicy::TemperatureContinousSw) => false,
+                Err(NvmlError::NotSupported) => false,
+                Err(err) => {
+                    warn!("NVML snapshot falha ao ler fan_control_policy({fan_index}): {err}");
+                    false
+                }
+            };
+            let speed_percent =
+                log_nvml_read("snapshot.fan_speed", dev.fan_speed(fan_index)).min(100) as u8;
             fans.push(FanSnapshot {
                 fan_index,
                 manual,
@@ -276,6 +354,40 @@ impl GpuBackend for RealGpuBackend {
         Ok(())
     }
 
+    fn apply_vf_point_offsets(
+        &mut self,
+        point_offsets_khz: &BTreeMap<u8, i32>,
+    ) -> Result<(), HwError> {
+        if !crate::hw::nvapi::VF_WRITE_VALIDATED {
+            return Err(HwError::VfWriteNotValidated);
+        }
+        let reference_max_clock_khz = self
+            .device()
+            .ok()
+            .and_then(|dev| dev.max_clock_info(Clock::Graphics).ok())
+            .map(|mhz| mhz.saturating_mul(1000));
+        let nvapi = self.nvapi.as_ref().ok_or(HwError::NvApiUnavailable)?;
+        nvapi
+            .apply_vf_point_offsets(
+                self.gpu_index as usize,
+                point_offsets_khz,
+                reference_max_clock_khz,
+            )
+            .map_err(HwError::from)
+    }
+
+    fn reset_vf_point_offsets(&mut self) -> Result<(), HwError> {
+        if !crate::hw::nvapi::VF_WRITE_VALIDATED {
+            return Ok(());
+        }
+        if let Some(nvapi) = &self.nvapi {
+            nvapi
+                .reset_vf_point_offsets(self.gpu_index as usize)
+                .map_err(HwError::from)?;
+        }
+        Ok(())
+    }
+
     fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
         let mut first_err: Option<HwError> = None;
 
@@ -328,6 +440,11 @@ impl GpuBackend for RealGpuBackend {
         }
         if let Err(err) = self.set_fan_auto() {
             first_err.get_or_insert(err);
+        }
+        if crate::hw::nvapi::VF_WRITE_VALIDATED {
+            if let Err(err) = self.reset_vf_point_offsets() {
+                first_err.get_or_insert(err);
+            }
         }
         if limits.locked_clocks_supported {
             if let Ok(mut dev) = self.device() {

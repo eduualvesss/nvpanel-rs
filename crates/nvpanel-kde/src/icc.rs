@@ -16,9 +16,16 @@ const D50_Y_FIXED: i32 = 0x0001_0000;
 const D50_Z_FIXED: i32 = 0x0000_D32D;
 
 const WTPT_D50: (f64, f64, f64) = (0.96420288, 1.0, 0.82490540);
-const SRGB_R_XYZ_D50: (f64, f64, f64) = (0.43606567, 0.22248840, 0.01391602);
-const SRGB_G_XYZ_D50: (f64, f64, f64) = (0.38514709, 0.71687317, 0.09707642);
-const SRGB_B_XYZ_D50: (f64, f64, f64) = (0.14306641, 0.06060791, 0.71409607);
+// Primarias sRGB adaptadas para D50 via matriz Bradford (alinhadas ao liblcms2 `cmsCreate_sRGBProfile`).
+const SRGB_R_XYZ_D50: (f64, f64, f64) = (0.43603516, 0.22248840, 0.01391602);
+const SRGB_G_XYZ_D50: (f64, f64, f64) = (0.38511658, 0.71690369, 0.09706116);
+const SRGB_B_XYZ_D50: (f64, f64, f64) = (0.14305115, 0.06060791, 0.71391296);
+// Matriz de adaptacao cromatica Bradford D65 -> D50 (tag `chad`, `sf32` 3x3 row-major).
+const BRADFORD_D65_TO_D50: [f64; 9] = [
+    1.04788208, 0.02291870, -0.05021667,
+    0.02958679, 0.99047852, -0.01707458,
+    -0.00924683, 0.01507568, 0.75167847,
+];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,8 +45,8 @@ pub enum IccError {
 }
 
 /// Gera um perfil ICC v2.4 RGB Display valido em memoria contendo cabecalho D50,
-/// matriz sRGB adaptada para D50 via Bradford, curvas EOTF sRGB (`rTRC`/`gTRC`/`bTRC`)
-/// e tabela `vcgt` (3 canais x 256 entradas u16 big-endian) com brilho, contraste e gama.
+/// tag `chad` (Bradford D65->D50), matriz sRGB adaptada para D50, curvas EOTF sRGB
+/// (`rTRC`/`gTRC`/`bTRC`) e tabela `vcgt` (3 canais x 256 entradas u16 big-endian).
 pub fn build_calibration_icc(
     output_name: &str,
     calibration: &ColorCalibration,
@@ -50,16 +57,18 @@ pub fn build_calibration_icc(
     let desc_data = build_text_description_tag(&format!("nvpanel-rs Calibration ({output_name})"));
     let cprt_data = build_text_tag("nvpanel-rs MIT");
     let wtpt_data = build_xyz_tag(WTPT_D50);
+    let chad_data = build_sf32_matrix_tag(&BRADFORD_D65_TO_D50);
     let rxyz_data = build_xyz_tag(SRGB_R_XYZ_D50);
     let gxyz_data = build_xyz_tag(SRGB_G_XYZ_D50);
     let bxyz_data = build_xyz_tag(SRGB_B_XYZ_D50);
     let srgb_trc = build_srgb_trc_tag();
     let vcgt_data = build_vcgt_tag(calibration);
 
-    let tags: [([u8; 4], Vec<u8>); 10] = [
+    let tags: [([u8; 4], Vec<u8>); 11] = [
         (*b"desc", desc_data),
         (*b"cprt", cprt_data),
         (*b"wtpt", wtpt_data),
+        (*b"chad", chad_data),
         (*b"rXYZ", rxyz_data),
         (*b"gXYZ", gxyz_data),
         (*b"bXYZ", bxyz_data),
@@ -147,6 +156,16 @@ fn build_xyz_tag((x, y, z): (f64, f64, f64)) -> Vec<u8> {
     out.extend_from_slice(&f64_to_s15fixed16(x).to_be_bytes());
     out.extend_from_slice(&f64_to_s15fixed16(y).to_be_bytes());
     out.extend_from_slice(&f64_to_s15fixed16(z).to_be_bytes());
+    out
+}
+
+fn build_sf32_matrix_tag(matrix: &[f64; 9]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44);
+    out.extend_from_slice(b"sf32");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for &val in matrix {
+        out.extend_from_slice(&f64_to_s15fixed16(val).to_be_bytes());
+    }
     out
 }
 
@@ -248,7 +267,25 @@ impl IccStore {
         &self.base_dir
     }
 
-    /// Gera e grava atomicamente `<output_name>_<sdr|hdr>.icc` dentro do diretorio base.
+    /// Calcula hash FNV-1a de 32 bits deterministico sobre os parametros de calibracao
+    /// para versionar o nome do arquivo ICC e forcar reload no KWin 6.
+    pub fn calibration_hash8(calibration: &ColorCalibration) -> String {
+        let mut hash: u32 = 0x811c_9dc5;
+        let feed = |h: &mut u32, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u32::from(b);
+                *h = h.wrapping_mul(0x0100_0193);
+            }
+        };
+        feed(&mut hash, &calibration.brightness_milli.to_le_bytes());
+        feed(&mut hash, &calibration.contrast_milli.to_le_bytes());
+        feed(&mut hash, &calibration.gamma_r_milli.to_le_bytes());
+        feed(&mut hash, &calibration.gamma_g_milli.to_le_bytes());
+        feed(&mut hash, &calibration.gamma_b_milli.to_le_bytes());
+        format!("{hash:08x}")
+    }
+
+    /// Gera e grava atomicamente `<output_name>_<sdr|hdr>_<hash8>.icc` dentro do diretorio base.
     pub fn write_calibration_profile(
         &self,
         output_name: &str,
@@ -262,7 +299,8 @@ impl IccStore {
             ColorProfileTarget::Sdr => "sdr",
             ColorProfileTarget::Hdr => "hdr",
         };
-        let file_name = format!("{output_name}_{suffix}.icc");
+        let hash8 = Self::calibration_hash8(calibration);
+        let file_name = format!("{output_name}_{suffix}_{hash8}.icc");
         if file_name.contains("..")
             || file_name.contains('/')
             || file_name.contains('\\')
@@ -315,6 +353,39 @@ impl IccStore {
         }
 
         Ok(final_path)
+    }
+
+    /// Remove arquivos ICC antigos desta saida/alvo apos o novo perfil ter sido confirmado
+    /// no KWin, mantendo apenas `keep_path` (quando informado).
+    pub fn cleanup_old_profiles(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        keep_path: Option<&Path>,
+    ) {
+        let suffix = match target {
+            ColorProfileTarget::Sdr => "sdr",
+            ColorProfileTarget::Hdr => "hdr",
+        };
+        let exact_legacy = format!("{output_name}_{suffix}.icc");
+        let versioned_prefix = format!("{output_name}_{suffix}_");
+
+        let Ok(entries) = fs::read_dir(&self.base_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if keep_path.is_some_and(|keep| keep == path.as_path()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let is_old = name_str == exact_legacy
+                || (name_str.starts_with(&versioned_prefix) && name_str.ends_with(".icc"));
+            if is_old {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -421,12 +492,12 @@ mod tests {
         assert_eq!(&icc[80..84], b"NVPN");
 
         let count = read_u32_be(&icc, 128);
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
 
         let tags = parse_tag_table(&icc);
         for required in [
-            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
-            b"vcgt",
+            b"desc", b"cprt", b"wtpt", b"chad", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC",
+            b"bTRC", b"vcgt",
         ] {
             let (offset, size) = tags[required];
             assert_eq!(offset % 4, 0, "tag {:?} desalinhada", required);
@@ -543,7 +614,11 @@ mod tests {
             .write_calibration_profile("DP-1", ColorProfileTarget::Sdr, &cal)
             .unwrap();
         assert!(written.is_file());
-        assert_eq!(written.file_name().unwrap(), "DP-1_sdr.icc");
+        let written_name = written.file_name().unwrap().to_string_lossy();
+        assert!(
+            written_name.starts_with("DP-1_sdr_") && written_name.ends_with(".icc"),
+            "nome inesperado: {written_name}"
+        );
 
         // Deve ser aceito pelo validador real de arquivo do KScreenBridge
         let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
@@ -557,10 +632,13 @@ mod tests {
         let calls = runner.calls();
         assert_eq!(
             calls,
-            vec![vec![
-                format!("output.DP-1.iccprofile.{path_str}"),
-                String::from("output.DP-1.colorProfileSource.ICC"),
-            ]]
+            vec![
+                vec![
+                    format!("output.DP-1.iccprofile.{path_str}"),
+                    String::from("output.DP-1.colorProfileSource.ICC"),
+                ],
+                vec![String::from("-o")],
+            ]
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -995,16 +1073,21 @@ mod tests {
         let path1 = store
             .write_calibration_profile("DP-1", ColorProfileTarget::Hdr, &first_cal)
             .unwrap();
-        assert_eq!(path1.file_name().unwrap(), "DP-1_hdr.icc");
+        let name1 = path1.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name1.starts_with("DP-1_hdr_") && name1.ends_with(".icc"));
         let bytes1 = fs::read(&path1).unwrap();
 
         let path2 = store
             .write_calibration_profile("DP-1", ColorProfileTarget::Hdr, &second_cal)
             .unwrap();
-        assert_eq!(path1, path2);
+        assert_ne!(path1, path2);
         let bytes2 = fs::read(&path2).unwrap();
         assert_ne!(bytes1, bytes2);
         verify_and_parse_icc_v2_4(&bytes2).unwrap();
+
+        store.cleanup_old_profiles("DP-1", ColorProfileTarget::Hdr, Some(&path2));
+        assert!(!path1.exists(), "perfil antigo deve ser removido apos cleanup");
+        assert!(path2.exists(), "perfil atual deve ser preservado");
 
         let tmp_entries: Vec<_> = fs::read_dir(&temp_dir)
             .unwrap()

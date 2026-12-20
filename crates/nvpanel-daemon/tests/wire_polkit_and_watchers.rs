@@ -268,6 +268,7 @@ async fn login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false() {
             hysteresis_c: 4,
             critical_temp_c: 85,
         },
+        ..Default::default()
     };
     state
         .apply_profile_as(":1.1", curve_profile)

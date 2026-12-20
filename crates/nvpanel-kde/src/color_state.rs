@@ -2,8 +2,11 @@
 //! seletiva nas saidas conectadas e agendador com debounce seguro para `zruntime`.
 
 use crate::color::ColorController;
+use crate::icc::IccStore;
 use crate::kscreen::{KScreenBridge, KScreenError};
-use nvpanel_core::{validate_output_name, validate_vibrance, CoreError};
+use nvpanel_core::{
+    validate_output_name, validate_vibrance, ColorCalibration, ColorProfileTarget, CoreError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -51,6 +54,10 @@ pub enum ColorStateError {
 pub struct PersistedColorState {
     #[serde(default)]
     pub vibrance: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub sdr_calibration: BTreeMap<String, ColorCalibration>,
+    #[serde(default)]
+    pub hdr_calibration: BTreeMap<String, ColorCalibration>,
 }
 
 impl PersistedColorState {
@@ -59,7 +66,21 @@ impl PersistedColorState {
             validate_output_name(output_name)?;
             validate_vibrance(value)?;
         }
+        for (output_name, cal) in &self.sdr_calibration {
+            validate_output_name(output_name)?;
+            cal.validate()?;
+        }
+        for (output_name, cal) in &self.hdr_calibration {
+            validate_output_name(output_name)?;
+            cal.validate()?;
+        }
         Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vibrance.is_empty()
+            && self.sdr_calibration.is_empty()
+            && self.hdr_calibration.is_empty()
     }
 }
 
@@ -127,6 +148,35 @@ impl ColorStateStore {
 
         let mut state = self.load_unlocked()?;
         state.vibrance.insert(output_name.to_owned(), value);
+        self.save_unlocked(&state)?;
+        Ok(state)
+    }
+
+    /// Atualiza e persiste (ou remove se identidade) a calibracao ICC de uma saida.
+    pub fn set_output_calibration(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        calibration: &ColorCalibration,
+    ) -> Result<PersistedColorState, ColorStateError> {
+        validate_output_name(output_name)?;
+        calibration.validate()?;
+
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ColorStateError::LockPoisoned)?;
+
+        let mut state = self.load_unlocked()?;
+        let map = match target {
+            ColorProfileTarget::Sdr => &mut state.sdr_calibration,
+            ColorProfileTarget::Hdr => &mut state.hdr_calibration,
+        };
+        if calibration.is_identity() {
+            map.remove(output_name);
+        } else {
+            map.insert(output_name.to_owned(), *calibration);
+        }
         self.save_unlocked(&state)?;
         Ok(state)
     }
@@ -343,6 +393,139 @@ pub async fn reapply_saved_vibrance_on(
             attempted: 0,
             last_error: format!("task de reaplicacao de Digital Vibrance falhou: {err}"),
         })?
+}
+
+/// Reaplica Digital Vibrance e calibracoes ICC (SDR/HDR) salvas nas saidas conectadas.
+pub async fn reapply_saved_color_on(
+    runtime: &Handle,
+    store: Arc<ColorStateStore>,
+    icc_store: Arc<IccStore>,
+    bridge: &KScreenBridge,
+    color: Arc<ColorController>,
+) -> Result<u32, ColorStateError> {
+    let saved = runtime
+        .spawn_blocking(move || store.load())
+        .await
+        .map_err(|err| ColorStateError::ReapplyFailed {
+            attempted: 0,
+            last_error: format!("task de leitura do estado de cor falhou: {err}"),
+        })??;
+
+    if saved.is_empty() {
+        return Ok(0);
+    }
+
+    let outputs = bridge.list_outputs().await?;
+    let connected_outputs: BTreeMap<String, bool> = outputs
+        .into_iter()
+        .filter(|out| out.connected)
+        .map(|out| (out.name, out.hdr_enabled))
+        .collect();
+
+    let mut reapplied = 0u32;
+    let mut attempted = 0u32;
+    let mut last_error: Option<String> = None;
+
+    if !saved.vibrance.is_empty() && color.is_available() {
+        let vib_map = saved.vibrance.clone();
+        let connected_names: HashSet<String> = connected_outputs.keys().cloned().collect();
+        let res = runtime
+            .spawn_blocking(move || {
+                let mut ok = 0u32;
+                let mut tries = 0u32;
+                let mut err_msg: Option<String> = None;
+                for (output_name, value) in &vib_map {
+                    if !connected_names.contains(output_name) {
+                        continue;
+                    }
+                    tries += 1;
+                    match color.set_vibrance(output_name, *value) {
+                        Ok(()) => ok += 1,
+                        Err(err) => {
+                            warn!(output = %output_name, value, "falha ao reaplicar vibrance: {err}");
+                            err_msg = Some(err.to_string());
+                        }
+                    }
+                }
+                (tries, ok, err_msg)
+            })
+            .await
+            .map_err(|err| ColorStateError::ReapplyFailed {
+                attempted: 0,
+                last_error: format!("task de reaplicacao NVKMS falhou: {err}"),
+            })?;
+        attempted += res.0;
+        reapplied += res.1;
+        if res.2.is_some() {
+            last_error = res.2;
+        }
+    }
+
+    for (target, map) in [
+        (ColorProfileTarget::Sdr, &saved.sdr_calibration),
+        (ColorProfileTarget::Hdr, &saved.hdr_calibration),
+    ] {
+        for (output_name, cal) in map {
+            let Some(&hdr_enabled) = connected_outputs.get(output_name) else {
+                continue;
+            };
+            if target == ColorProfileTarget::Hdr && !hdr_enabled {
+                debug!(
+                    output = %output_name,
+                    "ignorando reaplicacao de calibracao HDR porque HDR esta desabilitado"
+                );
+                continue;
+            }
+            if cal.is_identity() {
+                continue;
+            }
+            attempted += 1;
+            let icc_store_ref = Arc::clone(&icc_store);
+            let out_owned = output_name.clone();
+            let cal_copy = *cal;
+            let write_res = runtime
+                .spawn_blocking(move || {
+                    icc_store_ref.write_calibration_profile(&out_owned, target, &cal_copy)
+                })
+                .await;
+            match write_res {
+                Ok(Ok(icc_path)) => {
+                    if let Some(path_str) = icc_path.to_str() {
+                        match bridge.set_icc_profile(output_name, target, path_str).await {
+                            Ok(()) => {
+                                icc_store.cleanup_old_profiles(
+                                    output_name,
+                                    target,
+                                    Some(&icc_path),
+                                );
+                                reapplied += 1;
+                            }
+                            Err(err) => {
+                                warn!(output = %output_name, "falha ao reaplicar ICC: {err}");
+                                last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(output = %output_name, "falha ao gerar ICC na reaplicacao: {err}");
+                    last_error = Some(err.to_string());
+                }
+                Err(err) => {
+                    last_error = Some(format!("task ICC falhou: {err}"));
+                }
+            }
+        }
+    }
+
+    if attempted > 0 && reapplied == 0 {
+        return Err(ColorStateError::ReapplyFailed {
+            attempted,
+            last_error: last_error.unwrap_or_else(|| String::from("erro desconhecido")),
+        });
+    }
+
+    Ok(reapplied)
 }
 
 fn is_valid_private_root(value: &OsStr) -> bool {

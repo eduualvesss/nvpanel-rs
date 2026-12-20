@@ -2,8 +2,12 @@
 //! atomico e controlador deterministico de curva de ventoinha.
 
 use crate::hw::backend::{GpuBackend, GpuLimits, HwError};
-use crate::hw::nvapi::{VfCurveReading, VF_WRITE_VALIDATED};
-use nvpanel_core::{CoreMode, FanCurveConfig, FanMode, GpuProfile, GpuTelemetry};
+use crate::hw::nvapi::{
+    NvApiError, VfCurveReading, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
+    VF_WRITE_VALIDATED,
+};
+use nvpanel_core::{CoreMode, FanCurveConfig, FanMode, GpuProfile, GpuTelemetry, VfPoint};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -39,6 +43,10 @@ enum WorkerCommand {
     },
     ReapplyAfterResume {
         profile: Box<GpuProfile>,
+        reply: oneshot::Sender<Result<(), HwError>>,
+    },
+    ApplyVfCurve {
+        point_offsets_khz: BTreeMap<u8, i32>,
         reply: oneshot::Sender<Result<(), HwError>>,
     },
     ResetToStock {
@@ -164,6 +172,18 @@ impl HardwareWorkerHandle {
         rx.await.map_err(|_| HwError::WorkerChannelClosed)?
     }
 
+    pub async fn apply_vf_curve(
+        &self,
+        point_offsets_khz: BTreeMap<u8, i32>,
+    ) -> Result<(), HwError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_control_command(WorkerCommand::ApplyVfCurve {
+            point_offsets_khz,
+            reply,
+        })?;
+        rx.await.map_err(|_| HwError::WorkerChannelClosed)?
+    }
+
     pub async fn reset_to_stock(&self) -> Result<(), HwError> {
         let (reply, rx) = oneshot::channel();
         self.send_control_command(WorkerCommand::ResetToStock { reply })?;
@@ -184,6 +204,8 @@ fn run_worker_loop<B: GpuBackend>(
 ) {
     let mut active_profile_name = String::from("stock");
     let mut active_fan_curve: Option<ActiveFanCurve> = None;
+    let mut stock_vf_baseline: Option<Vec<VfPoint>> = None;
+    let mut active_core_offset_mhz: Option<i32> = None;
     let mut next_tick = Instant::now() + tick_interval;
 
     loop {
@@ -205,7 +227,14 @@ fn run_worker_loop<B: GpuBackend>(
                 active_lease_count,
                 reply,
             }) => {
-                let res = backend.read_telemetry(&active_profile, active_lease_count);
+                let res = backend
+                    .read_telemetry(&active_profile, active_lease_count)
+                    .map(|mut telemetry| {
+                        if active_fan_curve.is_some() {
+                            telemetry.fan_control_policy = FanMode::Curve;
+                        }
+                        telemetry
+                    });
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ReadLimits { reply }) => {
@@ -213,13 +242,24 @@ fn run_worker_loop<B: GpuBackend>(
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ReadVfCurve { reply }) => {
-                let res = backend.read_vf_curve();
+                let res = backend.read_vf_curve().map(|mut reading| {
+                    let core_offset_mhz = match active_core_offset_mhz {
+                        Some(off) => off,
+                        None => backend
+                            .snapshot()
+                            .map(|s| s.core_offset_mhz)
+                            .unwrap_or(0),
+                    };
+                    reconcile_vf_baseline(&mut reading, &mut stock_vf_baseline, core_offset_mhz);
+                    reading
+                });
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ApplyProfile { profile, reply }) => {
                 let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
+                    active_core_offset_mhz = Some(profile.core.offset_mhz);
                 });
                 let _ = reply.send(res);
             }
@@ -236,12 +276,27 @@ fn run_worker_loop<B: GpuBackend>(
                 let res = apply_profile_atomic(&mut backend, &profile).map(|fan_curve| {
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
+                    active_core_offset_mhz = Some(profile.core.offset_mhz);
                 });
+                let _ = reply.send(res);
+            }
+            Ok(WorkerCommand::ApplyVfCurve {
+                point_offsets_khz,
+                reply,
+            }) => {
+                let res = if !VF_WRITE_VALIDATED {
+                    Err(HwError::VfWriteNotValidated)
+                } else if let Err(err) = validate_vf_point_offsets(&point_offsets_khz) {
+                    Err(err)
+                } else {
+                    backend.apply_vf_point_offsets(&point_offsets_khz)
+                };
                 let _ = reply.send(res);
             }
             Ok(WorkerCommand::ResetToStock { reply }) => {
                 active_fan_curve = None;
                 active_profile_name = String::from("stock");
+                active_core_offset_mhz = Some(0);
                 let res = backend.reset_to_stock();
                 let _ = reply.send(res);
             }
@@ -275,13 +330,64 @@ fn safe_shutdown<B: GpuBackend>(backend: &mut B) -> Result<(), HwError> {
     Ok(())
 }
 
+fn validate_vf_point_offsets(point_offsets_khz: &BTreeMap<u8, i32>) -> Result<(), HwError> {
+    for (&index, &offset_khz) in point_offsets_khz {
+        if !(VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ).contains(&offset_khz) {
+            return Err(HwError::NvApi(NvApiError::OffsetOutOfRange {
+                index,
+                offset_khz,
+                min_khz: VF_POINT_OFFSET_MIN_KHZ,
+                max_khz: VF_POINT_OFFSET_MAX_KHZ,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_vf_baseline(
+    reading: &mut VfCurveReading,
+    baseline: &mut Option<Vec<VfPoint>>,
+    core_offset_mhz: i32,
+) {
+    let all_zero_offsets = reading.points.iter().all(|p| p.offset_khz == 0);
+    if core_offset_mhz == 0 && all_zero_offsets && !reading.points.is_empty() {
+        *baseline = Some(reading.points.clone());
+        return;
+    }
+
+    if core_offset_mhz != 0 && all_zero_offsets {
+        let offset_khz = core_offset_mhz.saturating_mul(1000);
+        for pt in &mut reading.points {
+            if let Some(base_pt) = baseline
+                .as_ref()
+                .and_then(|pts| pts.iter().find(|b| b.index == pt.index))
+            {
+                pt.base_freq_khz = base_pt.base_freq_khz;
+                let delta = i64::from(pt.effective_freq_khz) - i64::from(base_pt.base_freq_khz);
+                pt.offset_khz = delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            } else {
+                pt.base_freq_khz = if offset_khz >= 0 {
+                    pt.effective_freq_khz.saturating_sub(offset_khz as u32)
+                } else {
+                    pt.effective_freq_khz
+                        .saturating_add(offset_khz.unsigned_abs())
+                };
+                pt.offset_khz = offset_khz;
+            }
+        }
+    }
+}
+
 fn apply_profile_atomic<B: GpuBackend>(
     backend: &mut B,
     profile: &GpuProfile,
 ) -> Result<Option<ActiveFanCurve>, HwError> {
-    // 1. Trava de escrita na curva V/F.
-    if profile.core.mode == CoreMode::NvApiVfCurve && !VF_WRITE_VALIDATED {
-        return Err(HwError::VfWriteNotValidated);
+    // 1. Trava de escrita na curva V/F e faixa segura.
+    if profile.core.mode == CoreMode::NvApiVfCurve {
+        if !VF_WRITE_VALIDATED {
+            return Err(HwError::VfWriteNotValidated);
+        }
+        validate_vf_point_offsets(&profile.core.point_offsets_khz)?;
     }
 
     // 2. Consulta limites reais da VBIOS e valida locked clocks.
@@ -324,7 +430,18 @@ fn apply_profile_atomic<B: GpuBackend>(
     // 6. Aplicacao ordenada com rollback atomico em caso de erro em qualquer etapa.
     let apply_result: Result<Option<ActiveFanCurve>, HwError> = (|| {
         backend.set_power_limit_mw(target_power_mw)?;
-        backend.set_core_offset_mhz(profile.core.offset_mhz)?;
+        match profile.core.mode {
+            CoreMode::NvmlOffset => {
+                if VF_WRITE_VALIDATED {
+                    backend.reset_vf_point_offsets()?;
+                }
+                backend.set_core_offset_mhz(profile.core.offset_mhz)?;
+            }
+            CoreMode::NvApiVfCurve => {
+                backend.set_core_offset_mhz(profile.core.offset_mhz)?;
+                backend.apply_vf_point_offsets(&profile.core.point_offsets_khz)?;
+            }
+        }
         backend.set_mem_offset_mhz(profile.mem_offset_mhz)?;
 
         match profile.fan.mode {
@@ -536,6 +653,16 @@ mod tests {
                 core_offset_mhz: st.core_offset_mhz,
                 mem_offset_mhz: st.mem_offset_mhz,
                 fan_speeds_percent: vec![st.fan_speed_percent],
+                fan_control_policy: if st.fan_manual {
+                    FanMode::Manual
+                } else {
+                    FanMode::Auto
+                },
+                fan_rpm: Vec::new(),
+                temp_limit_c: 83,
+                default_temp_limit_c: 83,
+                vram_used_mb: 512,
+                vram_total_mb: 6144,
                 active_profile: active_profile.to_owned(),
                 active_lease_count,
             })
@@ -680,6 +807,7 @@ mod tests {
                 speed_percent: 80,
             },
             fan_curve: FanCurveConfig::default(),
+            ..Default::default()
         };
 
         let err = worker.apply_profile(profile).await.unwrap_err();
@@ -791,6 +919,7 @@ mod tests {
                 hysteresis_c: 4,
                 critical_temp_c: 85,
             },
+            ..Default::default()
         };
 
         worker.apply_profile(profile).await.unwrap();
@@ -842,6 +971,7 @@ mod tests {
                 hysteresis_c,
                 critical_temp_c: 85,
             },
+            ..Default::default()
         }
     }
 

@@ -161,7 +161,16 @@ async fn e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc() {
         &["display", "calibrate", "DP-1", "--target", "sdr", "--gamma", "1.2"],
     )
     .await;
-    let expected_icc = work_dir.path().join("icc").join("DP-1_sdr.icc");
+    let icc_dir = work_dir.path().join("icc");
+    let expected_icc = fs::read_dir(&icc_dir)
+        .expect("diretorio icc deve existir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy();
+            n.starts_with("DP-1_sdr_") && n.ends_with(".icc")
+        })
+        .expect("esperava arquivo versionado DP-1_sdr_<hash8>.icc");
     assert!(
         cal_out.contains(&expected_icc.display().to_string()),
         "esperava caminho ICC privado no stdout: {cal_out}"

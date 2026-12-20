@@ -317,6 +317,55 @@ pub fn compute_cvt_timing(
     })
 }
 
+/// Busca a maior taxa inteira em Hz (retornada em mHz) cujo timing CVT permanece
+/// dentro dos limites informados de frequencia horizontal, vertical e pixel clock.
+pub fn max_cvt_refresh_mhz_for_limits(
+    width: u32,
+    height: u32,
+    timing: TimingStandard,
+    max_hfreq_hz: u32,
+    max_vfreq_hz: u32,
+    max_pclk_khz: u64,
+) -> Option<u32> {
+    let mut lo = 24u32;
+    let mut hi = max_vfreq_hz.min(540);
+    if hi < lo {
+        return None;
+    }
+
+    let fits = |hz: u32| -> bool {
+        let Ok(preview) = compute_cvt_timing(width, height, hz * 1000, timing) else {
+            return false;
+        };
+        let h_ok = max_hfreq_hz == 0 || preview.horizontal_freq_hz <= max_hfreq_hz;
+        let p_ok = max_pclk_khz == 0 || preview.pixel_clock_khz <= max_pclk_khz;
+        h_ok && p_ok
+    };
+
+    if !fits(lo) {
+        return None;
+    }
+
+    let mut best = lo;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            best = mid;
+            if mid == u32::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    Some(best * 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

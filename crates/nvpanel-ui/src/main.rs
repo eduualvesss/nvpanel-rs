@@ -3,6 +3,7 @@
 use iced::Size;
 use nvpanel_ui::app::NvPanelApp;
 use nvpanel_ui::ensure_not_root;
+use nvpanel_ui::theme;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -14,11 +15,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let result = iced::application(NvPanelApp::title, NvPanelApp::update, NvPanelApp::view)
+    let font_buffers = theme::load_system_fonts();
+    let mut app = iced::application(NvPanelApp::title, NvPanelApp::update, NvPanelApp::view)
         .subscription(NvPanelApp::subscription)
         .theme(NvPanelApp::theme)
-        .window_size(Size::new(1120.0, 740.0))
-        .run_with(NvPanelApp::new);
+        .default_font(theme::font_ui())
+        .window_size(Size::new(1240.0, 800.0));
+
+    for bytes in font_buffers {
+        app = app.font(bytes);
+    }
+
+    let result = app.run_with(NvPanelApp::new);
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

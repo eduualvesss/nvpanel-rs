@@ -1,0 +1,62 @@
+# Maintainer: nvpanel-rs contributors
+# Empacotamento local incremental (usado por ./install.sh) preservando
+# packaging/arch/PKGBUILD intacto para releases por tag.
+pkgname=nvpanel-rs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Wayland NVIDIA GPU tuning, display, color and per-game profile panel for KDE Plasma 6"
+arch=('x86_64')
+url="https://github.com/eduualvesss/nvpanel-rs"
+license=('MIT')
+depends=('polkit' 'dbus' 'libkscreen' 'nvidia-utils')
+optdepends=('kscreen: KDE Plasma display management module' 'gamescope: Wayland stretched scaling for games')
+makedepends=('rust' 'cargo' 'clang' 'llvm-libs')
+install=nvpanel-rs.install
+options=('!lto')
+source=()
+sha256sums=()
+
+_repo_root() {
+  printf '%s\n' "${NVPANEL_REPO_ROOT:-$(cd "$startdir/../.." && pwd)}"
+}
+
+build() {
+  local root
+  root="$(_repo_root)"
+  cd "$root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+  cargo build --release --workspace
+}
+
+package() {
+  local root target_dir
+  root="$(_repo_root)"
+  target_dir="${CARGO_TARGET_DIR:-$root/target}"
+  cd "$root"
+
+  # Binarios em /usr/bin
+  install -Dm755 "$target_dir/release/nvpanel-daemon" "$pkgdir/usr/bin/nvpanel-daemon"
+  install -Dm755 "$target_dir/release/nvpanel-kde" "$pkgdir/usr/bin/nvpanel-kde"
+  install -Dm755 "$target_dir/release/nvpanel-cli" "$pkgdir/usr/bin/nvpanel-cli"
+  install -Dm755 "$target_dir/release/nvpanel-run" "$pkgdir/usr/bin/nvpanel-run"
+  install -Dm755 "$target_dir/release/nvpanel-ui" "$pkgdir/usr/bin/nvpanel-ui"
+
+  # Units systemd (system e user)
+  install -Dm644 system/systemd/nvpanel-daemon.service "$pkgdir/usr/lib/systemd/system/nvpanel-daemon.service"
+  install -Dm644 system/systemd/user/nvpanel-kde.service "$pkgdir/usr/lib/systemd/user/nvpanel-kde.service"
+
+  # Politicas D-Bus, Polkit e regra udev
+  install -Dm644 system/dbus/org.nvpanel.Daemon.conf "$pkgdir/usr/share/dbus-1/system.d/org.nvpanel.Daemon.conf"
+  install -Dm644 system/polkit/org.nvpanel.daemon.policy "$pkgdir/usr/share/polkit-1/actions/org.nvpanel.daemon.policy"
+  install -Dm644 system/udev/99-nvpanel.rules "$pkgdir/usr/lib/udev/rules.d/99-nvpanel.rules"
+
+  # Integracao desktop (.desktop e icone SVG flat)
+  install -Dm644 system/applications/nvpanel.desktop "$pkgdir/usr/share/applications/nvpanel.desktop"
+  install -Dm644 system/icons/nvpanel.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/nvpanel.svg"
+
+  # Licencas MIT do projeto e componentes de terceiros
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 LICENSE-LACT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-LACT"
+  install -Dm644 LICENSE-NVIDIA-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-NVIDIA-MIT"
+}

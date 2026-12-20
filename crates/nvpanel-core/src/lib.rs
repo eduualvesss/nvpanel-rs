@@ -4,9 +4,14 @@ use thiserror::Error;
 use zbus::zvariant::Type;
 
 pub mod cvt;
+pub mod logs;
 pub mod recovery;
 
-pub use cvt::{compute_cvt_timing, parse_decimal_to_milli, parse_hz_to_mhz, CvtTimingPreview};
+pub use cvt::{
+    compute_cvt_timing, max_cvt_refresh_mhz_for_limits, parse_decimal_to_milli, parse_hz_to_mhz,
+    CvtTimingPreview,
+};
+pub use logs::{LogRingBuffer, DEFAULT_LOG_CAPACITY};
 pub use recovery::{
     bootloader_recovery_guide, bootloader_recovery_sections, bootloader_recovery_summary,
     RecoveryGuideSection,
@@ -62,6 +67,12 @@ pub enum CoreError {
     InvalidColorCalibration(String),
     #[error("erro no calculo de timings CVT: {0}")]
     InvalidCvtTiming(String),
+    #[error("nome de processo invalido '{0}': maximo 128 bytes sem caracteres de controle")]
+    InvalidProcessName(String),
+    #[error("configuracao Gamescope invalida: {0}")]
+    InvalidGamescopeConfig(String),
+    #[error("variavel de ambiente 3D invalida: {0}")]
+    InvalidEnv3d(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -161,9 +172,10 @@ impl Default for CoreTuning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Type)]
 #[repr(u8)]
 pub enum FanMode {
+    #[default]
     Auto = 0,
     Manual = 1,
     Curve = 2,
@@ -398,6 +410,267 @@ impl FanCurveConfig {
     }
 }
 
+pub const MAX_PROCESS_NAME_LEN: usize = 128;
+pub const MAX_ENV_3D_ENTRIES: usize = 64;
+pub const MAX_ENV_3D_VALUE_LEN: usize = 512;
+
+/// Chaves conhecidas de variaveis de ambiente 3D (OpenGL/Vulkan/DXVK/VKD3D) suportadas no Wayland.
+pub const KNOWN_ENV_3D_KEYS: &[(&str, &str)] = &[
+    (
+        "__GL_SHADER_DISK_CACHE_SIZE",
+        "Tamanho maximo em bytes do cache de shaders OpenGL/Vulkan da NVIDIA.",
+    ),
+    (
+        "__GL_THREADED_OPTIMIZATIONS",
+        "Ativa (1) ou desativa (0) otimizacoes multi-thread no driver OpenGL NVIDIA.",
+    ),
+    (
+        "__GL_SYNC_TO_VBLANK",
+        "Ativa (1) ou desativa (0) VSync no driver OpenGL NVIDIA.",
+    ),
+    (
+        "__GL_MaxFramesAllowed",
+        "Limite de quadros pre-renderizados (1..=4) para reduzir latencia OpenGL.",
+    ),
+    (
+        "__GL_YIELD",
+        "Estrategia de espera OpenGL (USLEEP, NOTHING ou padrao).",
+    ),
+    (
+        "DXVK_FRAME_RATE",
+        "Limita taxa de quadros no DXVK (0 = ilimitado).",
+    ),
+    (
+        "DXVK_ASYNC",
+        "Compilacao assincrona de pipelines quando suportada pelo build do DXVK.",
+    ),
+    (
+        "VKD3D_CONFIG",
+        "Opcoes de runtime VKD3D-Proton para jogos DirectX 12.",
+    ),
+    (
+        "NV_PRIME_RENDER_OFFLOAD",
+        "Forca offload de renderizacao na GPU NVIDIA (1).",
+    ),
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[repr(u8)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum ColorSpaceKind {
+    #[default]
+    Unknown = 0,
+    Rgb = 1,
+    YCbCr422 = 2,
+    YCbCr444 = 3,
+    YCbCr420 = 4,
+}
+
+impl ColorSpaceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Rgb => "RGB",
+            Self::YCbCr422 => "YCbCr422",
+            Self::YCbCr444 => "YCbCr444",
+            Self::YCbCr420 => "YCbCr420",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rgb" => Ok(Self::Rgb),
+            "ycbcr422" | "ycbcr4:2:2" => Ok(Self::YCbCr422),
+            "ycbcr444" | "ycbcr4:4:4" => Ok(Self::YCbCr444),
+            "ycbcr420" | "ycbcr4:2:0" => Ok(Self::YCbCr420),
+            other => Err(CoreError::InvalidColorCalibration(format!(
+                "color_space invalido '{other}': use rgb, ycbcr444 ou ycbcr422"
+            ))),
+        }
+    }
+}
+
+impl From<ColorSpaceKind> for u8 {
+    fn from(value: ColorSpaceKind) -> Self {
+        value as u8
+    }
+}
+
+impl TryFrom<u8> for ColorSpaceKind {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Rgb),
+            2 => Ok(Self::YCbCr422),
+            3 => Ok(Self::YCbCr444),
+            4 => Ok(Self::YCbCr420),
+            other => Err(format!("ColorSpaceKind invalido: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[repr(u8)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum ColorRangeKind {
+    #[default]
+    Unknown = 0,
+    Full = 1,
+    Limited = 2,
+}
+
+impl ColorRangeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Full => "Full",
+            Self::Limited => "Limited",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "limited" => Ok(Self::Limited),
+            other => Err(CoreError::InvalidColorCalibration(format!(
+                "color_range invalido '{other}': use full ou limited"
+            ))),
+        }
+    }
+}
+
+impl From<ColorRangeKind> for u8 {
+    fn from(value: ColorRangeKind) -> Self {
+        value as u8
+    }
+}
+
+impl TryFrom<u8> for ColorRangeKind {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Full),
+            2 => Ok(Self::Limited),
+            other => Err(format!("ColorRangeKind invalido: {other}")),
+        }
+    }
+}
+
+/// Configuracao plana de Gamescope para resolucao esticada no Wayland.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct GamescopeConfig {
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub refresh_hz: u32,
+    pub stretch: bool,
+}
+
+impl GamescopeConfig {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(320..=15_360).contains(&self.width) || !(240..=8_640).contains(&self.height) {
+            return Err(CoreError::InvalidGamescopeConfig(format!(
+                "resolucao interna invalida ({}x{}): esperado 320..=15360 x 240..=8640",
+                self.width, self.height
+            )));
+        }
+        if !(320..=15_360).contains(&self.output_width)
+            || !(240..=8_640).contains(&self.output_height)
+        {
+            return Err(CoreError::InvalidGamescopeConfig(format!(
+                "resolucao de saida invalida ({}x{}): esperado 320..=15360 x 240..=8640",
+                self.output_width, self.output_height
+            )));
+        }
+        if self.refresh_hz != 0 && !(24..=540).contains(&self.refresh_hz) {
+            return Err(CoreError::InvalidGamescopeConfig(format!(
+                "taxa de atualizacao invalida ({} Hz): esperado 0 ou 24..=540",
+                self.refresh_hz
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn build_args(&self) -> Result<Vec<String>, CoreError> {
+        self.validate()?;
+        let mut args = vec![
+            String::from("-w"),
+            self.width.to_string(),
+            String::from("-h"),
+            self.height.to_string(),
+            String::from("-W"),
+            self.output_width.to_string(),
+            String::from("-H"),
+            self.output_height.to_string(),
+        ];
+        if self.stretch {
+            args.push(String::from("-S"));
+            args.push(String::from("stretch"));
+        }
+        if self.refresh_hz > 0 {
+            args.push(String::from("-r"));
+            args.push(self.refresh_hz.to_string());
+        }
+        Ok(args)
+    }
+
+    pub fn format_command(&self, game_cmd: &str) -> Result<String, CoreError> {
+        let mut probe = self.clone();
+        probe.enabled = true;
+        let args = probe.build_args()?;
+        let target = if game_cmd.trim().is_empty() {
+            "%command%"
+        } else {
+            game_cmd.trim()
+        };
+        Ok(format!("gamescope {} -- {target}", args.join(" ")))
+    }
+}
+
+pub fn validate_process_name(name: &str) -> Result<(), CoreError> {
+    if name.len() > MAX_PROCESS_NAME_LEN || name.chars().any(char::is_control) {
+        return Err(CoreError::InvalidProcessName(name.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> {
+    if env.len() > MAX_ENV_3D_ENTRIES {
+        return Err(CoreError::InvalidEnv3d(format!(
+            "excede o limite de {MAX_ENV_3D_ENTRIES} variaveis ({})",
+            env.len()
+        )));
+    }
+    for (key, value) in env {
+        let bytes = key.as_bytes();
+        let valid_key = !bytes.is_empty()
+            && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_key {
+            return Err(CoreError::InvalidEnv3d(format!(
+                "chave invalida '{key}'"
+            )));
+        }
+        if value.len() > MAX_ENV_3D_VALUE_LEN || value.chars().any(char::is_control) {
+            return Err(CoreError::InvalidEnv3d(format!(
+                "valor invalido para '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct GpuProfile {
     pub name: String,
@@ -406,6 +679,18 @@ pub struct GpuProfile {
     pub core: CoreTuning,
     pub fan: FanTarget,
     pub fan_curve: FanCurveConfig,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default)]
+    pub auto_switch: bool,
+    #[serde(default)]
+    pub has_vibrance_override: bool,
+    #[serde(default)]
+    pub vibrance_override: i32,
+    #[serde(default)]
+    pub gamescope: GamescopeConfig,
+    #[serde(default)]
+    pub env_3d: BTreeMap<String, String>,
 }
 
 impl Default for GpuProfile {
@@ -417,6 +702,12 @@ impl Default for GpuProfile {
             core: CoreTuning::default(),
             fan: FanTarget::default(),
             fan_curve: FanCurveConfig::default(),
+            process_name: String::new(),
+            auto_switch: false,
+            has_vibrance_override: false,
+            vibrance_override: 0,
+            gamescope: GamescopeConfig::default(),
+            env_3d: BTreeMap::new(),
         }
     }
 }
@@ -440,11 +731,17 @@ impl GpuProfile {
                 speed_percent: 0,
             },
             fan_curve: FanCurveConfig::default(),
+            process_name: String::new(),
+            auto_switch: false,
+            has_vibrance_override: false,
+            vibrance_override: 0,
+            gamescope: GamescopeConfig::default(),
+            env_3d: BTreeMap::new(),
         }
     }
 
     /// Valida invariantes estruturais e faixas conservadoras do perfil
-    /// (nome, ventoinha, curva, limites de pontos V/F e offsets de nucleo/VRAM).
+    /// (nome, ventoinha, curva, limites de pontos V/F, offsets, gamescope e env_3d).
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_profile_name(&self.name)?;
         if self.fan.speed_percent > 100 {
@@ -471,6 +768,12 @@ impl GpuProfile {
                 max: MEM_OFFSET_MAX_MHZ,
             });
         }
+        validate_process_name(&self.process_name)?;
+        if self.has_vibrance_override {
+            validate_vibrance(self.vibrance_override)?;
+        }
+        self.gamescope.validate()?;
+        validate_env_3d(&self.env_3d)?;
         Ok(())
     }
 
@@ -515,6 +818,12 @@ pub struct GpuTelemetry {
     pub core_offset_mhz: i32,
     pub mem_offset_mhz: i32,
     pub fan_speeds_percent: Vec<u8>,
+    pub fan_control_policy: FanMode,
+    pub fan_rpm: Vec<u32>,
+    pub temp_limit_c: u32,
+    pub default_temp_limit_c: u32,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
     pub active_profile: String,
     pub active_lease_count: u32,
 }
@@ -721,6 +1030,10 @@ pub struct DisplayOutputInfo {
     pub hdr_enabled: bool,
     pub sdr_icc_path: String,
     pub hdr_icc_path: String,
+    pub color_profile_source: String,
+    pub hdr_color_profile_source: String,
+    pub color_space: ColorSpaceKind,
+    pub color_range: ColorRangeKind,
     pub vibrance: i32,
     pub modes: Vec<DisplayModeInfo>,
 }
@@ -1120,6 +1433,7 @@ mod tests {
                 hysteresis_c: 3,
                 critical_temp_c: 84,
             },
+            ..Default::default()
         };
 
         let serialized = full_profile.to_toml_string().unwrap();
@@ -1203,6 +1517,7 @@ mod tests {
                     speed_percent: 55,
                 },
                 fan_curve: FanCurveConfig::default(),
+                ..Default::default()
             };
 
             let encoded = zbus::wire::to_bytes(ctxt, &profile).unwrap();
@@ -1319,6 +1634,10 @@ mod tests {
             hdr_enabled: false,
             sdr_icc_path: String::from("/home/user/monitor.icc"),
             hdr_icc_path: String::new(),
+            color_profile_source: String::from("ICC"),
+            hdr_color_profile_source: String::from("EDID"),
+            color_space: ColorSpaceKind::Rgb,
+            color_range: ColorRangeKind::Full,
             vibrance: 256,
             modes: vec![DisplayModeInfo {
                 id: String::from("2"),
@@ -1670,6 +1989,7 @@ mod tests {
                 speed_percent: 55,
             },
             fan_curve: FanCurveConfig::default(),
+            ..Default::default()
         };
         profile.validate().unwrap();
         let profile_toml = profile.to_toml_string().unwrap();
@@ -1744,6 +2064,12 @@ mod tests {
             core_offset_mhz: 75,
             mem_offset_mhz: 100,
             fan_speeds_percent: vec![45],
+            fan_control_policy: FanMode::Manual,
+            fan_rpm: vec![1200],
+            temp_limit_c: 83,
+            default_temp_limit_c: 83,
+            vram_used_mb: 1024,
+            vram_total_mb: 6144,
             active_profile: String::from("jogo_eficiencia"),
             active_lease_count: 1,
         };
@@ -2196,6 +2522,7 @@ mod tests {
                 hysteresis_c: u8::MAX,
                 critical_temp_c: 95,
             },
+            ..Default::default()
         };
         assert!(extreme_profile.validate().is_ok());
 
@@ -2824,5 +3151,111 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn phase_a_backward_compat_toml_gamescope_env3d_color_and_flat_dbus_signatures() {
+        // 1. TOML legado sem novos campos da Fase A continua desserializando com defaults.
+        let legacy_toml = r#"
+name = "legacy_game"
+power_limit_mw = 125000
+mem_offset_mhz = 150
+
+[core]
+mode = "NvmlOffset"
+offset_mhz = 60
+locked_max_clock_mhz = 0
+
+[core.point_offsets_khz]
+
+[fan]
+mode = "Auto"
+speed_percent = 0
+
+[fan_curve]
+hysteresis_c = 3
+critical_temp_c = 85
+
+[[fan_curve.points]]
+temp_c = 40
+speed_percent = 30
+
+[[fan_curve.points]]
+temp_c = 80
+speed_percent = 90
+"#;
+        let parsed = GpuProfile::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(parsed.name, "legacy_game");
+        assert_eq!(parsed.process_name, "");
+        assert!(!parsed.auto_switch);
+        assert!(!parsed.has_vibrance_override);
+        assert_eq!(parsed.vibrance_override, 0);
+        assert!(!parsed.gamescope.enabled);
+        assert!(parsed.env_3d.is_empty());
+
+        // 2. GamescopeConfig: stretch, --no-stretch e validacao de dimensoes/Hz.
+        let gs = GamescopeConfig {
+            enabled: true,
+            width: 1280,
+            height: 1024,
+            output_width: 1920,
+            output_height: 1080,
+            refresh_hz: 180,
+            stretch: true,
+        };
+        assert_eq!(
+            gs.build_args().unwrap(),
+            vec!["-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080", "-S", "stretch", "-r", "180"]
+        );
+        assert_eq!(
+            gs.format_command("%command%").unwrap(),
+            "gamescope -w 1280 -h 1024 -W 1920 -H 1080 -S stretch -r 180 -- %command%"
+        );
+
+        let gs_no_stretch = GamescopeConfig {
+            stretch: false,
+            refresh_hz: 0,
+            ..gs.clone()
+        };
+        assert_eq!(
+            gs_no_stretch.build_args().unwrap(),
+            vec!["-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080"]
+        );
+        assert!(GamescopeConfig { width: 100, ..gs.clone() }.validate().is_err());
+        assert!(GamescopeConfig { output_height: 100, ..gs.clone() }.validate().is_err());
+        assert!(GamescopeConfig { refresh_hz: 1000, ..gs }.validate().is_err());
+
+        // 3. validate_env_3d: aceita chaves validas, rejeita invalida e controle.
+        let ok_env = BTreeMap::from([
+            (String::from("__GL_THREADED_OPTIMIZATIONS"), String::from("1")),
+            (String::from("DXVK_FRAME_RATE"), String::from("180")),
+        ]);
+        assert!(validate_env_3d(&ok_env).is_ok());
+
+        let bad_key = BTreeMap::from([(String::from("1INVALID"), String::from("1"))]);
+        assert!(validate_env_3d(&bad_key).is_err());
+
+        let bad_val = BTreeMap::from([(String::from("DXVK_FRAME_RATE"), String::from("60\n"))]);
+        assert!(validate_env_3d(&bad_val).is_err());
+
+        // 4. ColorSpaceKind e ColorRangeKind parse_str / as_str.
+        assert_eq!(ColorSpaceKind::parse_str("rgb").unwrap(), ColorSpaceKind::Rgb);
+        assert_eq!(ColorSpaceKind::parse_str("YCbCr4:4:4").unwrap(), ColorSpaceKind::YCbCr444);
+        assert_eq!(ColorSpaceKind::parse_str("ycbcr422").unwrap(), ColorSpaceKind::YCbCr422);
+        assert!(ColorSpaceKind::parse_str("invalid").is_err());
+
+        assert_eq!(ColorRangeKind::parse_str("full").unwrap(), ColorRangeKind::Full);
+        assert_eq!(ColorRangeKind::parse_str("Limited").unwrap(), ColorRangeKind::Limited);
+        assert!(ColorRangeKind::parse_str("auto").is_err());
+
+        // 5. Assinaturas D-Bus planas (sem variant 'v').
+        for (name, sig) in [
+            ("GpuProfile", GpuProfile::SIGNATURE.to_string()),
+            ("GpuTelemetry", GpuTelemetry::SIGNATURE.to_string()),
+            ("DisplayOutputInfo", DisplayOutputInfo::SIGNATURE.to_string()),
+            ("GamescopeConfig", GamescopeConfig::SIGNATURE.to_string()),
+        ] {
+            assert!(!sig.contains('v'), "assinatura dinamica em {name}: {sig}");
+        }
     }
 }

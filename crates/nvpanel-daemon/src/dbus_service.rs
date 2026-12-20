@@ -17,8 +17,10 @@ pub use crate::watchers::{
     spawn_name_owner_watcher, spawn_name_owner_watcher_with_shutdown,
 };
 use nvpanel_core::{
-    CoreError, CoreMode, GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint,
+    CoreError, CoreMode, GpuProfile, GpuTelemetry, LeaseInfo, LogRingBuffer, SystemDiagnostics,
+    VfPoint,
 };
+use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -57,6 +59,7 @@ pub struct DaemonState {
     safe_mode_active: bool,
     safe_mode_reason: String,
     vf_clock_divisor: AtomicU32,
+    logs: Arc<LogRingBuffer>,
 }
 
 impl DaemonState {
@@ -90,7 +93,21 @@ impl DaemonState {
             safe_mode_active,
             safe_mode_reason,
             vf_clock_divisor: AtomicU32::new(vf_clock_divisor),
+            logs: Arc::new(LogRingBuffer::default()),
         }
+    }
+
+    pub fn get_recent_logs(&self) -> Vec<(u64, String, String)> {
+        self.logs.snapshot()
+    }
+
+    fn log_event(&self, category: &str, message: impl Into<String>) {
+        let msg = message.into();
+        match category {
+            "Aviso" => warn!(category, "{msg}"),
+            _ => info!(category, "{msg}"),
+        }
+        self.logs.push(category, msg);
     }
 
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
@@ -256,6 +273,13 @@ impl DaemonState {
 
         if !should_apply_now {
             self.invalidate_read_cache();
+            self.log_event(
+                "IPC",
+                format!(
+                    "ApplyProfile '{}' atualizado como base (lease ativo mantem hardware)",
+                    profile.name
+                ),
+            );
             return Ok(());
         }
 
@@ -263,13 +287,24 @@ impl DaemonState {
             if let Ok(mut mgr) = self.leases.lock() {
                 let _ = mgr.set_base_profile(previous_base);
             }
+            self.log_event("Aviso", format!("falha ao adquirir applying.lock: {err}"));
             return Err(watchdog_err_to_fdo(err));
         }
 
+        let profile_name = profile.name.clone();
+        let core_off = profile.core.offset_mhz;
+        let mem_off = profile.mem_offset_mhz;
+        let pwr_mw = profile.power_limit_mw;
         match self.worker.apply_profile(profile).await {
             Ok(()) => {
                 self.invalidate_read_cache();
                 self.lock_coordinator.schedule_release();
+                self.log_event(
+                    "NVML",
+                    format!(
+                        "ApplyProfile '{profile_name}' aplicado (core={core_off:+} MHz, mem={mem_off:+} MHz, power={pwr_mw} mW)"
+                    ),
+                );
                 Ok(())
             }
             Err(err) => {
@@ -280,6 +315,43 @@ impl DaemonState {
                     warn!("falha ao remover applying.lock apos erro de aplicacao: {lock_err}");
                 }
                 self.invalidate_read_cache();
+                self.log_event(
+                    "Aviso",
+                    format!("ApplyProfile '{profile_name}' falhou: {err}"),
+                );
+                Err(hw_err_to_fdo(err))
+            }
+        }
+    }
+
+    pub async fn apply_vf_curve_as(
+        &self,
+        sender: &str,
+        point_offsets_khz: BTreeMap<u8, i32>,
+    ) -> fdo::Result<()> {
+        self.authorize(sender, ACTION_APPLY_PROFILE).await?;
+        let _guard = self.apply_lock.lock().await;
+        if let Err(err) = self.lock_coordinator.acquire() {
+            self.log_event("Aviso", format!("ApplyVfCurve lock falhou: {err}"));
+            return Err(watchdog_err_to_fdo(err));
+        }
+        let count = point_offsets_khz.len();
+        match self.worker.apply_vf_curve(point_offsets_khz).await {
+            Ok(()) => {
+                self.invalidate_read_cache();
+                self.lock_coordinator.schedule_release();
+                self.log_event(
+                    "NVML",
+                    format!("ApplyVfCurve aplicado ({count} pontos)"),
+                );
+                Ok(())
+            }
+            Err(err) => {
+                if let Err(lock_err) = self.lock_coordinator.release_now() {
+                    warn!("falha ao remover applying.lock apos erro em ApplyVfCurve: {lock_err}");
+                }
+                self.invalidate_read_cache();
+                self.log_event("Aviso", format!("ApplyVfCurve falhou: {err}"));
                 Err(hw_err_to_fdo(err))
             }
         }
@@ -299,14 +371,20 @@ impl DaemonState {
             warn!("falha ao liberar applying.lock durante reset_to_stock: {lock_err}");
         }
         self.invalidate_read_cache();
+        match &res {
+            Ok(()) => self.log_event("NVML", "ResetToStock executado com sucesso"),
+            Err(err) => self.log_event("Aviso", format!("ResetToStock falhou: {err}")),
+        }
         res
     }
 
     pub async fn save_profile_as(&self, sender: &str, profile: GpuProfile) -> fdo::Result<()> {
         self.authorize(sender, ACTION_MANAGE_PROFILES).await?;
         profile.validate().map_err(core_err_to_fdo)?;
+        let name = profile.name.clone();
         self.profiles.save(&profile).map_err(profile_err_to_fdo)?;
         self.invalidate_read_cache();
+        self.log_event("IPC", format!("SaveProfile '{name}' salvo"));
         Ok(())
     }
 
@@ -314,6 +392,7 @@ impl DaemonState {
         self.authorize(sender, ACTION_MANAGE_PROFILES).await?;
         self.profiles.delete(name).map_err(profile_err_to_fdo)?;
         self.invalidate_read_cache();
+        self.log_event("IPC", format!("DeleteProfile '{name}' removido"));
         Ok(())
     }
 
@@ -322,10 +401,12 @@ impl DaemonState {
         profile.validate().map_err(core_err_to_fdo)?;
         let limits = self.worker.read_limits().await.map_err(hw_err_to_fdo)?;
         validate_profile_against_limits(&profile, &limits).map_err(hw_err_to_fdo)?;
+        let name = profile.name.clone();
         self.profiles
             .save_boot_profile(&profile)
             .map_err(profile_err_to_fdo)?;
         self.invalidate_read_cache();
+        self.log_event("IPC", format!("SetBootProfile '{name}' definido"));
         Ok(())
     }
 
@@ -383,6 +464,13 @@ impl DaemonState {
 
         self.invalidate_read_cache();
         self.lock_coordinator.schedule_release();
+        self.log_event(
+            "IPC",
+            format!(
+                "AcquireLease id={} profile='{}' pid={pid}",
+                lease_info.lease_id, lease_info.profile_name
+            ),
+        );
         Ok(lease_info)
     }
 
@@ -401,11 +489,16 @@ impl DaemonState {
                     mgr.restore_removed(removed);
                 }
                 self.invalidate_read_cache();
+                self.log_event(
+                    "Aviso",
+                    format!("ReleaseLease id={lease_id} falhou ao restaurar perfil: {err}"),
+                );
                 return Err(hw_err_to_fdo(err));
             }
         }
 
         self.invalidate_read_cache();
+        self.log_event("IPC", format!("ReleaseLease id={lease_id} liberado"));
         Ok(())
     }
 
@@ -417,12 +510,23 @@ impl DaemonState {
             let mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             mgr.effective_profile().clone()
         };
+        let eff_name = effective.name.clone();
 
         self.worker
             .reapply_after_resume(effective)
             .await
-            .map_err(hw_err_to_fdo)?;
+            .map_err(|err| {
+                self.log_event(
+                    "Aviso",
+                    format!("Resume falhou ao reaplicar '{eff_name}': {err}"),
+                );
+                hw_err_to_fdo(err)
+            })?;
         self.invalidate_read_cache();
+        self.log_event(
+            "NVML",
+            format!("Resume reaplicou perfil '{eff_name}' apos suspensao"),
+        );
         Ok(())
     }
 
@@ -452,14 +556,20 @@ impl DaemonState {
         }
 
         if let Some(profile) = restored_profile {
-            info!(
-                "cliente D-Bus '{}' desconectado; restaurando perfil '{}'",
-                name, profile.name
+            self.log_event(
+                "IPC",
+                format!(
+                    "cliente D-Bus '{}' desconectado; restaurando perfil '{}'",
+                    name, profile.name
+                ),
             );
             if let Err(err) = self.worker.apply_profile(profile.clone()).await {
-                error!(
-                    "falha ao restaurar perfil '{}' apos desconexao de '{}': {err}",
-                    profile.name, name
+                self.log_event(
+                    "Aviso",
+                    format!(
+                        "falha ao restaurar perfil '{}' apos desconexao de '{}': {err}",
+                        profile.name, name
+                    ),
                 );
             }
             self.invalidate_read_cache();
@@ -467,10 +577,13 @@ impl DaemonState {
     }
 
     async fn authorize(&self, sender: &str, action_id: &str) -> fdo::Result<()> {
-        self.polkit
-            .authorize(sender, action_id)
-            .await
-            .map_err(polkit_err_to_fdo)
+        self.polkit.authorize(sender, action_id).await.map_err(|err| {
+            self.log_event(
+                "Aviso",
+                format!("Polkit negado para sender='{sender}' action='{action_id}': {err}"),
+            );
+            polkit_err_to_fdo(err)
+        })
     }
 }
 
@@ -517,6 +630,10 @@ impl DaemonService {
         self.state.list_leases()
     }
 
+    async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
+        Ok(self.state.get_recent_logs())
+    }
+
     // --- Metodos mutaveis (com verificacao Polkit obrigatoria) ---
 
     async fn apply_profile(
@@ -526,6 +643,17 @@ impl DaemonService {
     ) -> fdo::Result<()> {
         let sender = extract_sender(&header)?;
         self.state.apply_profile_as(&sender, profile).await
+    }
+
+    async fn apply_vf_curve(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        point_offsets_khz: BTreeMap<u8, i32>,
+    ) -> fdo::Result<()> {
+        let sender = extract_sender(&header)?;
+        self.state
+            .apply_vf_curve_as(&sender, point_offsets_khz)
+            .await
     }
 
     async fn apply_saved_profile(
@@ -801,6 +929,16 @@ mod tests {
                 core_offset_mhz: st.core_offset_mhz,
                 mem_offset_mhz: st.mem_offset_mhz,
                 fan_speeds_percent: vec![st.fan_speed_percent],
+                fan_control_policy: if st.fan_manual {
+                    FanMode::Manual
+                } else {
+                    FanMode::Auto
+                },
+                fan_rpm: Vec::new(),
+                temp_limit_c: 83,
+                default_temp_limit_c: 83,
+                vram_used_mb: 512,
+                vram_total_mb: 6144,
                 active_profile: active_profile.to_owned(),
                 active_lease_count,
             })
@@ -1029,6 +1167,7 @@ mod tests {
                 speed_percent: 0,
             },
             fan_curve: FanCurveConfig::default(),
+            ..Default::default()
         }
     }
 
@@ -1086,6 +1225,13 @@ mod tests {
             fixture
                 .state
                 .acquire_lease_as(":1.42", "saved-gaming", 1234)
+                .await,
+            Err(fdo::Error::AccessDenied(_))
+        ));
+        assert!(matches!(
+            fixture
+                .state
+                .apply_vf_curve_as(":1.42", BTreeMap::new())
                 .await,
             Err(fdo::Error::AccessDenied(_))
         ));

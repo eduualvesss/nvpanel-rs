@@ -217,8 +217,15 @@ fn create_fake_kscreen_script(dir: &Path) -> (PathBuf, PathBuf) {
          if [ \"$#\" -eq 1 ] && [ \"$1\" = \"--json\" ]; then\n\
            cat '{}'\n\
          fi\n\
+         case \"$1\" in\n\
+           output.*.mode.*)\n\
+             mode=\"${{1##*.mode.}}\"\n\
+             sed -i \"s/\\\"currentModeId\\\": \\\"[^\\\"]*\\\"/\\\"currentModeId\\\": \\\"$mode\\\"/\" '{}'\n\
+             ;;\n\
+         esac\n\
          exit 0\n",
         log_path.display(),
+        json_path.display(),
         json_path.display()
     );
     fs::write(&script_path, script).expect("falha ao gravar script fake-kscreen-doctor.sh");
@@ -317,9 +324,9 @@ async fn kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic() 
             .active
     );
 
-    // 4. ApplyMode -> RevertDisplayChange
+    // 4. ApplyMode ("1" -> "2") -> RevertDisplayChange (restaura "1")
     let pending_revert = proxy
-        .apply_mode("DP-1", "1")
+        .apply_mode("DP-1", "2")
         .await
         .expect("segunda ApplyMode deve armar novo rollback");
     assert!(pending_revert.active);
@@ -348,7 +355,7 @@ async fn kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic() 
         .await
         .expect("ApplyColorCalibration customizado deve gerar e aplicar .icc");
     assert!(Path::new(&generated_icc).is_file());
-    assert!(generated_icc.ends_with("DP-1_sdr.icc"));
+    assert!(generated_icc.contains("DP-1_sdr_") && generated_icc.ends_with(".icc"));
 
     let reset_res = proxy
         .apply_color_calibration("DP-1", ColorProfileTarget::Sdr, &ColorCalibration::identity())

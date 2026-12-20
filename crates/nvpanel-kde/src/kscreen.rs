@@ -43,6 +43,10 @@ pub enum KScreenError {
     CommandFailed { exit_code: i32, stderr: String },
     #[error("falha ao interpretar JSON de kscreen-doctor: {0}")]
     JsonParse(String),
+    #[error("falha ao verificar aplicacao de perfil ICC no KWin: {0}")]
+    IccVerificationFailed(String),
+    #[error("KWin rejeitou ou nao aplicou o modo solicitado: {0}")]
+    ModeVerificationFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +273,56 @@ impl KScreenBridge {
     pub async fn list_outputs(&self) -> Result<Vec<DisplayOutputInfo>, KScreenError> {
         let args = vec![String::from("--json")];
         let output = self.exec_checked(&args).await?;
-        parse_kscreen_outputs(&output.stdout)
+        let mut outputs = parse_kscreen_outputs(&output.stdout)?;
+
+        let needs_text_enrichment = outputs
+            .iter()
+            .any(|o| o.color_profile_source.is_empty() || o.hdr_color_profile_source.is_empty());
+        if needs_text_enrichment {
+            if let Ok(text_info) = self.query_text_outputs().await {
+                for out in &mut outputs {
+                    if let Some(extra) = text_info.iter().find(|t| t.name == out.name) {
+                        if out.color_profile_source.is_empty() {
+                            out.color_profile_source = extra.color_profile_source.clone();
+                        }
+                        if out.hdr_color_profile_source.is_empty() {
+                            out.hdr_color_profile_source = extra.hdr_color_profile_source.clone();
+                        }
+                        if out.hdr_icc_path.is_empty() && !extra.hdr_icc_path.is_empty() {
+                            out.hdr_icc_path = extra.hdr_icc_path.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(outputs)
+    }
+
+    pub async fn query_text_outputs(&self) -> Result<Vec<TextOutputInfo>, KScreenError> {
+        let args = vec![String::from("-o")];
+        let output = self.exec_checked(&args).await?;
+        Ok(parse_kscreen_text_outputs(&output.stdout))
+    }
+
+    /// Rele o estado atual da saida no KWin para confirmar que o modo solicitado foi
+    /// realmente aplicado (o KWin pode rejeitar o framebuffer mantendo exit code 0).
+    pub async fn verify_current_mode(
+        &self,
+        output_name: &str,
+        expected_mode_id: &str,
+    ) -> Result<(), KScreenError> {
+        let outputs = self.list_outputs().await?;
+        let Some(output) = outputs.iter().find(|o| o.name == output_name) else {
+            return Ok(());
+        };
+        if output.current_mode_id != expected_mode_id {
+            return Err(KScreenError::ModeVerificationFailed(format!(
+                "saida '{output_name}' permaneceu no modo '{}' em vez de '{}' (o KWin/driver pode ter rejeitado o timing)",
+                output.current_mode_id, expected_mode_id
+            )));
+        }
+        Ok(())
     }
 
     pub async fn add_custom_mode(&self, req: &CustomModeRequest) -> Result<(), KScreenError> {
@@ -330,6 +383,7 @@ impl KScreenBridge {
                 ],
             };
             self.exec_checked(&reset_args).await?;
+            self.verify_icc_state(output_name, target, "").await?;
             return Ok(());
         }
 
@@ -350,6 +404,80 @@ impl KScreenBridge {
         };
 
         self.exec_checked(&args).await?;
+
+        // Reverifica estado real no KWin; se `colorProfileSource` ainda nao virou ICC,
+        // envia uma segunda chamada explicita apenas para a fonte de cor antes de falhar.
+        if let Err(first_err) = self.verify_icc_state(output_name, target, icc_path).await {
+            let source_retry = match target {
+                ColorProfileTarget::Sdr => {
+                    vec![format!("output.{output_name}.colorProfileSource.ICC")]
+                }
+                ColorProfileTarget::Hdr => {
+                    vec![format!("output.{output_name}.hdrColorProfileSource.ICC")]
+                }
+            };
+            self.exec_checked(&source_retry).await?;
+            self.verify_icc_state(output_name, target, icc_path)
+                .await
+                .map_err(|_| first_err)?;
+        }
+        Ok(())
+    }
+
+    async fn verify_icc_state(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        expected_path: &str,
+    ) -> Result<(), KScreenError> {
+        let Ok(text_outputs) = self.query_text_outputs().await else {
+            return Ok(());
+        };
+        let Some(info) = text_outputs.iter().find(|o| o.name == output_name) else {
+            return Ok(());
+        };
+
+        match target {
+            ColorProfileTarget::Sdr => {
+                if expected_path.is_empty() {
+                    if info.color_profile_source.eq_ignore_ascii_case("ICC") {
+                        return Err(KScreenError::IccVerificationFailed(format!(
+                            "saida '{output_name}' permaneceu em Color profile source: ICC apos reset"
+                        )));
+                    }
+                } else if !info.color_profile_source.is_empty()
+                    && !info.color_profile_source.eq_ignore_ascii_case("ICC")
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' manteve Color profile source: '{}' em vez de 'ICC' (arquivo '{expected_path}')",
+                        info.color_profile_source
+                    )));
+                } else if !info.icc_profile_path.is_empty()
+                    && info.icc_profile_path != expected_path
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' reportou ICC '{}' em vez de '{expected_path}'",
+                        info.icc_profile_path
+                    )));
+                }
+            }
+            ColorProfileTarget::Hdr => {
+                if expected_path.is_empty() {
+                    if info.hdr_color_profile_source.eq_ignore_ascii_case("ICC") {
+                        return Err(KScreenError::IccVerificationFailed(format!(
+                            "saida '{output_name}' permaneceu em HDR Color profile source: ICC apos reset"
+                        )));
+                    }
+                } else if !info.hdr_color_profile_source.is_empty()
+                    && !info.hdr_color_profile_source.eq_ignore_ascii_case("ICC")
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' manteve HDR Color profile source: '{}' em vez de 'ICC'",
+                        info.hdr_color_profile_source
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -402,6 +530,69 @@ impl KScreenBridge {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextOutputInfo {
+    pub name: String,
+    pub current_mode_id: String,
+    pub icc_profile_path: String,
+    pub color_profile_source: String,
+    pub hdr_icc_path: String,
+    pub hdr_color_profile_source: String,
+}
+
+/// Interpreta a saida textual de `kscreen-doctor -o` para capturar campos omitidos
+/// por `kscreen-doctor --json` (como `Color profile source` e `HDR Color profile source`).
+pub fn parse_kscreen_text_outputs(raw_stdout: &str) -> Vec<TextOutputInfo> {
+    let cleaned = strip_ansi(raw_stdout);
+    let mut outputs: Vec<TextOutputInfo> = Vec::new();
+    let mut current: Option<TextOutputInfo> = None;
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Output:") {
+            if let Some(prev) = current.take() {
+                outputs.push(prev);
+            }
+            let mut parts = rest.split_whitespace();
+            let _id = parts.next();
+            if let Some(name) = parts.next() {
+                current = Some(TextOutputInfo {
+                    name: name.to_owned(),
+                    ..TextOutputInfo::default()
+                });
+            }
+            continue;
+        }
+
+        let Some(info) = current.as_mut() else {
+            continue;
+        };
+
+        if let Some(val) = line.strip_prefix("ICC profile:") {
+            info.icc_profile_path = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("Color profile source:") {
+            info.color_profile_source = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("HDR ICC profile:") {
+            info.hdr_icc_path = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("HDR color profile source:") {
+            info.hdr_color_profile_source = val.trim().to_owned();
+        } else if let Some(modes_rest) = line.strip_prefix("Modes:") {
+            for token in modes_rest.split_whitespace() {
+                if token.ends_with('*') {
+                    if let Some((mode_id, _)) = token.split_once(':') {
+                        info.current_mode_id = mode_id.to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(last) = current {
+        outputs.push(last);
+    }
+    outputs
+}
+
 #[derive(Debug, Deserialize)]
 struct RawKScreenDoc {
     #[serde(default)]
@@ -431,6 +622,10 @@ struct RawOutput {
     icc_profile_path: Option<String>,
     #[serde(default, alias = "hdrIccProfile")]
     hdr_icc_profile_path: Option<String>,
+    #[serde(default)]
+    color_profile_source: Option<String>,
+    #[serde(default)]
+    hdr_color_profile_source: Option<String>,
     #[serde(default)]
     modes: Vec<RawMode>,
     #[serde(default)]
@@ -518,6 +713,10 @@ fn parse_kscreen_outputs(raw_stdout: &str) -> Result<Vec<DisplayOutputInfo>, KSc
             hdr_enabled: raw.hdr,
             sdr_icc_path: raw.icc_profile_path.unwrap_or_default(),
             hdr_icc_path: raw.hdr_icc_profile_path.unwrap_or_default(),
+            color_profile_source: raw.color_profile_source.unwrap_or_default(),
+            hdr_color_profile_source: raw.hdr_color_profile_source.unwrap_or_default(),
+            color_space: nvpanel_core::ColorSpaceKind::Unknown,
+            color_range: nvpanel_core::ColorRangeKind::Unknown,
             vibrance: 0,
             modes,
         });
@@ -575,6 +774,7 @@ pub(crate) mod tests {
     pub(crate) struct MockKScreenRunner {
         pub(crate) available: bool,
         pub(crate) json_stdout: Mutex<String>,
+        pub(crate) text_stdout: Mutex<String>,
         pub(crate) recorded_calls: Mutex<Vec<Vec<String>>>,
         pub(crate) fail_next_write: Mutex<bool>,
     }
@@ -584,6 +784,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 available: true,
                 json_stdout: Mutex::new(json_stdout.into()),
+                text_stdout: Mutex::new(String::new()),
                 recorded_calls: Mutex::new(Vec::new()),
                 fail_next_write: Mutex::new(false),
             })
@@ -613,6 +814,16 @@ pub(crate) mod tests {
                     });
                 }
 
+                if args_owned.len() == 1 && args_owned[0] == "-o" {
+                    let stdout = self.text_stdout.lock().unwrap().clone();
+                    return Ok(CommandOutput {
+                        stdout,
+                        stderr: String::new(),
+                        success: true,
+                        exit_code: 0,
+                    });
+                }
+
                 let mut fail = self.fail_next_write.lock().unwrap();
                 if *fail {
                     *fail = false;
@@ -622,6 +833,21 @@ pub(crate) mod tests {
                         success: false,
                         exit_code: 1,
                     });
+                }
+
+                // Simula transicao real de currentModeId no KWin ao aplicar modo.
+                if args_owned.len() == 1 {
+                    if let Some(rest) = args_owned[0].strip_prefix("output.") {
+                        if let Some((_out, mode_id)) = rest.split_once(".mode.") {
+                            let mut json = self.json_stdout.lock().unwrap();
+                            if let Some(pos) = json.find("\"currentModeId\": \"") {
+                                let start = pos + "\"currentModeId\": \"".len();
+                                if let Some(end_rel) = json[start..].find('"') {
+                                    json.replace_range(start..start + end_rel, mode_id);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Ok(CommandOutput {
@@ -740,7 +966,10 @@ pub(crate) mod tests {
         assert_eq!(hdmi.sdr_icc_path, "");
         assert_eq!(hdmi.hdr_icc_path, "");
 
-        assert_eq!(runner.calls(), vec![vec![String::from("--json")]]);
+        assert_eq!(
+            runner.calls(),
+            vec![vec![String::from("--json")], vec![String::from("-o")]]
+        );
     }
 
     #[tokio::test]
@@ -821,18 +1050,22 @@ pub(crate) mod tests {
                     "output.DP-1.iccprofile./home/user/colors/monitor.icc",
                     "output.DP-1.colorProfileSource.ICC",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.hdrIccProfile./home/user/colors/monitor_hdr.ICM",
                     "output.DP-1.hdrColorProfileSource.ICC",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.iccprofile.",
                     "output.DP-1.colorProfileSource.sRGB",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.hdrIccProfile.",
                     "output.DP-1.hdrColorProfileSource.EDID",
                 ],
+                vec!["-o"],
             ]
         );
     }
@@ -871,7 +1104,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let calls = runner.calls();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 8);
         // Reset SDR limpa iccprofile e restaura colorProfileSource na mesma invocacao execve
         assert_eq!(
             calls[0],
@@ -880,29 +1113,33 @@ pub(crate) mod tests {
                 String::from("output.DP-1.colorProfileSource.sRGB"),
             ]
         );
+        assert_eq!(calls[1], vec![String::from("-o")]);
         // Reset HDR limpa hdrIccProfile e restaura hdrColorProfileSource.EDID na mesma invocacao
         assert_eq!(
-            calls[1],
+            calls[2],
             vec![
                 String::from("output.DP-1.hdrIccProfile."),
                 String::from("output.DP-1.hdrColorProfileSource.EDID"),
             ]
         );
+        assert_eq!(calls[3], vec![String::from("-o")]);
         // Fluxo de aplicacao de arquivo .icc/.icm segue intacto
         assert_eq!(
-            calls[2],
+            calls[4],
             vec![
                 String::from("output.DP-1.iccprofile./tmp/cal_sdr.icc"),
                 String::from("output.DP-1.colorProfileSource.ICC"),
             ]
         );
+        assert_eq!(calls[5], vec![String::from("-o")]);
         assert_eq!(
-            calls[3],
+            calls[6],
             vec![
                 String::from("output.DP-1.hdrIccProfile./tmp/cal_hdr.icm"),
                 String::from("output.DP-1.hdrColorProfileSource.ICC"),
             ]
         );
+        assert_eq!(calls[7], vec![String::from("-o")]);
     }
 
     #[tokio::test]
@@ -1092,9 +1329,68 @@ pub(crate) mod tests {
             .set_icc_profile("DP-1", ColorProfileTarget::Sdr, real_icc.to_str().unwrap())
             .await
             .unwrap();
-        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(runner.calls().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_kscreen_text_outputs_extracts_color_profile_sources_and_paths() {
+        let sample = "\x1b[01;32mOutput: \x1b[0;0m1 DP-1 555-uuid\n\
+            \tenabled\n\
+            \tconnected\n\
+            \tICC profile: /home/user/.local/share/nvpanel/icc/DP-1_sdr_abcd1234.icc\n\
+            \tColor profile source: ICC\n\
+            \tHDR color profile source: EDID\n\
+            \tHDR ICC profile: /home/user/hdr.icc\n";
+        let parsed = parse_kscreen_text_outputs(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "DP-1");
+        assert_eq!(parsed[0].color_profile_source, "ICC");
+        assert_eq!(parsed[0].hdr_color_profile_source, "EDID");
+        assert_eq!(
+            parsed[0].icc_profile_path,
+            "/home/user/.local/share/nvpanel/icc/DP-1_sdr_abcd1234.icc"
+        );
+        assert_eq!(parsed[0].hdr_icc_path, "/home/user/hdr.icc");
+    }
+
+    #[tokio::test]
+    async fn set_icc_profile_retries_source_and_fails_when_kwin_keeps_srgb() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-kscreen-verify-icc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let icc = dir.join("DP-1_sdr_11223344.icc");
+        std::fs::write(&icc, b"icc-dummy").unwrap();
+
+        let runner = MockKScreenRunner::new("{}");
+        *runner.text_stdout.lock().unwrap() = String::from(
+            "Output: 1 DP-1\n\tICC profile: none\n\tColor profile source: sRGB\n",
+        );
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        let err = bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, icc.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KScreenError::IccVerificationFailed(_)));
+        // Verifica tentativa inicial + retry explicito de colorProfileSource.ICC
+        let calls = runner.calls();
+        assert!(calls.iter().any(|c| c == &vec![String::from("output.DP-1.colorProfileSource.ICC")]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_current_mode_returns_error_when_mode_did_not_change() {
+        let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+        let err = bridge.verify_current_mode("DP-1", "1").await.unwrap_err();
+        assert!(matches!(err, KScreenError::ModeVerificationFailed(_)));
+        assert!(bridge.verify_current_mode("DP-1", "2").await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

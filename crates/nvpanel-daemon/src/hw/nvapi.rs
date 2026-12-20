@@ -25,6 +25,12 @@ const QUERY_NVAPI_UNLOAD: u32 = 0xd22b_dd7e;
 const QUERY_NVAPI_ENUM_PHYSICAL_GPUS: u32 = 0xe5ac_921f;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_INFO: u32 = 0x507b_4b59;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_STATUS: u32 = 0x2153_7ad4;
+const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_CONTROL: u32 = 0x23f1_b133;
+const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_SET_CONTROL: u32 = 0x0733_e009;
+
+/// Limites conservadores de offset por ponto na curva V/F (GPCCLK nominal em kHz).
+pub const VF_POINT_OFFSET_MIN_KHZ: i32 = -500_000;
+pub const VF_POINT_OFFSET_MAX_KHZ: i32 = 300_000;
 
 /// Limiar de fallback (3500 MHz em kHz) usado apenas quando nao ha clock maximo
 /// nominal de referencia (ex.: NVML `max_clock_info(Clock::Graphics)`).
@@ -80,6 +86,13 @@ pub enum NvApiError {
     NoGpusFound,
     #[error("indice de GPU fisica invalido: {index} (disponiveis: {available})")]
     InvalidGpuIndex { index: usize, available: usize },
+    #[error("offset de ponto V/F fora da faixa segura ({min_khz}..={max_khz} kHz): idx={index} offset={offset_khz} kHz")]
+    OffsetOutOfRange {
+        index: u8,
+        offset_khz: i32,
+        min_khz: i32,
+        max_khz: i32,
+    },
 }
 
 /// Handle RAII somente leitura para consultas NvAPI.
@@ -203,6 +216,107 @@ impl NvApi {
         ))
     }
 
+    /// Le a struct `ClockClientClkVfPointsControlV1` (9248 bytes no heap) para a GPU `gpu_index`.
+    pub fn read_vf_control(
+        &self,
+        gpu_index: usize,
+    ) -> Result<(Box<ClockClientClkVfPointsInfoV1>, Box<ClockClientClkVfPointsControlV1>), NvApiError>
+    {
+        let handle = *self
+            .gpu_handles
+            .get(gpu_index)
+            .ok_or(NvApiError::InvalidGpuIndex {
+                index: gpu_index,
+                available: self.gpu_handles.len(),
+            })?;
+        let info = self.clock_client_clk_vf_points_get_info(handle)?;
+        let control = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
+        Ok((info, control))
+    }
+
+    /// Aplica offsets por ponto V/F (em kHz nominais `GPCCLK`) com validacao de faixa,
+    /// snapshot pre-escrita e rollback automatico em caso de erro em `SetControl`.
+    /// O chamador deve verificar `VF_WRITE_VALIDATED` fora do teste empirico dedicado.
+    pub fn apply_vf_point_offsets(
+        &self,
+        gpu_index: usize,
+        point_offsets_khz: &std::collections::BTreeMap<u8, i32>,
+        reference_max_clock_khz: Option<u32>,
+    ) -> Result<(), NvApiError> {
+        for (&idx, &offset_khz) in point_offsets_khz {
+            if !(VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ).contains(&offset_khz) {
+                return Err(NvApiError::OffsetOutOfRange {
+                    index: idx,
+                    offset_khz,
+                    min_khz: VF_POINT_OFFSET_MIN_KHZ,
+                    max_khz: VF_POINT_OFFSET_MAX_KHZ,
+                });
+            }
+        }
+
+        let handle = *self
+            .gpu_handles
+            .get(gpu_index)
+            .ok_or(NvApiError::InvalidGpuIndex {
+                index: gpu_index,
+                available: self.gpu_handles.len(),
+            })?;
+        let info = self.clock_client_clk_vf_points_get_info(handle)?;
+        let status = self.clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)?;
+        let raw_points = extract_vf_points(&info, &status);
+        let divisor = detect_clock_domain_divisor(&raw_points, reference_max_clock_khz) as i32;
+
+        let snapshot = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
+        let mut next = snapshot.clone();
+
+        for (&idx_u8, &nominal_khz) in point_offsets_khz {
+            let idx = usize::from(idx_u8);
+            if idx >= NVAPI_VF_POINTS_COUNT || !is_mask_bit_set(&info.vf_points_mask, idx) {
+                continue;
+            }
+            if info.vf_points[idx].type_ != CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG {
+                continue;
+            }
+            let scaled = nominal_khz.saturating_mul(divisor);
+            next.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+            next.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
+                freq_offset_khz: scaled,
+            };
+        }
+
+        if let Err(err) = self.clock_client_clk_vf_points_set_control(handle, next.as_mut()) {
+            let mut rollback = snapshot;
+            let _ = self.clock_client_clk_vf_points_set_control(handle, rollback.as_mut());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Zera todos os offsets por ponto V/F programaveis da GPU.
+    pub fn reset_vf_point_offsets(&self, gpu_index: usize) -> Result<(), NvApiError> {
+        let handle = *self
+            .gpu_handles
+            .get(gpu_index)
+            .ok_or(NvApiError::InvalidGpuIndex {
+                index: gpu_index,
+                available: self.gpu_handles.len(),
+            })?;
+        let info = self.clock_client_clk_vf_points_get_info(handle)?;
+        let mut control =
+            self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
+        for idx in 0..NVAPI_VF_POINTS_COUNT {
+            if is_mask_bit_set(&info.vf_points_mask, idx)
+                && info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
+            {
+                control.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+                control.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
+                    freq_offset_khz: 0,
+                };
+            }
+        }
+        self.clock_client_clk_vf_points_set_control(handle, control.as_mut())
+    }
+
     fn enum_physical_gpus(&self) -> Result<Vec<NvPhysicalGpuHandle>, NvApiError> {
         let ptr = resolve_interface(
             self.query_interface_fn,
@@ -251,6 +365,34 @@ impl NvApi {
             QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_STATUS,
         )?;
         Ok(data)
+    }
+
+    fn clock_client_clk_vf_points_get_control(
+        &self,
+        handle: NvPhysicalGpuHandle,
+        vf_points_mask: [u32; 8],
+    ) -> Result<Box<ClockClientClkVfPointsControlV1>, NvApiError> {
+        let mut data = ClockClientClkVfPointsControlV1::new_boxed(vf_points_mask);
+        self.physical_gpu_query(
+            handle,
+            data.as_mut(),
+            "NvAPI_GPU_ClockClientClkVfPointsGetControl",
+            QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_CONTROL,
+        )?;
+        Ok(data)
+    }
+
+    fn clock_client_clk_vf_points_set_control(
+        &self,
+        handle: NvPhysicalGpuHandle,
+        data: &mut ClockClientClkVfPointsControlV1,
+    ) -> Result<(), NvApiError> {
+        self.physical_gpu_query(
+            handle,
+            data,
+            "NvAPI_GPU_ClockClientClkVfPointsSetControl",
+            QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_SET_CONTROL,
+        )
     }
 
     fn physical_gpu_query<T>(
@@ -493,6 +635,48 @@ pub struct ClockClientClkVfPointInfoV1 {
     pub rsvd: [u8; 16],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ClockClientClkVfPointsControlV1 {
+    pub version: u32,
+    pub vf_points_mask: [u32; 8],
+    pub rsvd: [u8; 32],
+    pub vf_points: [ClockClientClkVfPointControlV1; NVAPI_VF_POINTS_COUNT],
+}
+
+impl ClockClientClkVfPointsControlV1 {
+    /// Aloca a struct de 9.248 bytes diretamente na heap, evitando uso de stack.
+    pub fn new_boxed(vf_points_mask: [u32; 8]) -> Box<Self> {
+        // SAFETY: Struct `#[repr(C)]` composta apenas por inteiros primitivos, arrays e
+        // union de mesmo layout de bytes; padrao de bytes zerados e totalmente valido.
+        let mut boxed = unsafe { Box::<Self>::new_zeroed().assume_init() };
+        boxed.version = make_version::<Self>(1);
+        boxed.vf_points_mask = vf_points_mask;
+        boxed
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ClockClientClkVfPointControlV1 {
+    pub type_: u32,
+    pub rsvd: [u8; 16],
+    pub data: ClockClientClkVfPointControlDataV1,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ClockClientClkVfPointControlDataV1 {
+    pub prog: ClockClientClkVfPointControlProgV1,
+    pub rsvd: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ClockClientClkVfPointControlProgV1 {
+    pub freq_offset_khz: i32,
+}
+
 #[allow(clippy::cast_possible_truncation)]
 const fn make_version<T>(version: usize) -> u32 {
     (mem::size_of::<T>() | (version << 16)) as u32
@@ -508,6 +692,7 @@ mod tests {
     fn ffi_struct_sizes_match_nvapi_abi() {
         assert_eq!(mem::size_of::<ClockClientClkVfPointsInfoV1>(), 6188);
         assert_eq!(mem::size_of::<ClockClientClkVfPointsStatusV3>(), 88844);
+        assert_eq!(mem::size_of::<ClockClientClkVfPointsControlV1>(), 9248);
     }
 
     #[test]
@@ -757,5 +942,86 @@ mod tests {
                 point.index
             );
         }
+    }
+
+    #[test]
+    #[ignore = "teste empirico controlado de escrita V/F com restauracao imediata (executar manualmente com --ignored)"]
+    fn real_hardware_nvapi_vf_write_safe_smoke_test() {
+        let reference_max_clock_khz = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
+            nvml.device_by_index(0)
+                .ok()
+                .and_then(|dev| {
+                    dev.max_clock_info(nvml_wrapper::enum_wrappers::device::Clock::Graphics)
+                        .ok()
+                })
+                .and_then(|mhz| mhz.checked_mul(1000))
+        });
+
+        let api = NvApi::new().expect("falha ao inicializar NvAPI");
+        let handle = api.gpu_handles[0];
+        let (info, original_ctrl) = api
+            .read_vf_control(0)
+            .expect("falha ao ler VfPointsGetControl");
+        let reading_before = api
+            .read_vf_curve_with_reference(0, reference_max_clock_khz)
+            .expect("falha ao ler curva antes da escrita");
+
+        // Escolhe um ponto intermediario programavel valido.
+        let target_idx = reading_before
+            .points
+            .iter()
+            .find(|p| p.index >= 25)
+            .or_else(|| reading_before.points.first())
+            .expect("curva V/F vazia")
+            .index;
+        let orig_raw_offset = unsafe { original_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
+        println!(
+            "VF WRITE SMOKE: divisor={}x target_idx={target_idx} orig_raw_offset_khz={orig_raw_offset}",
+            reading_before.clock_domain_divisor
+        );
+
+        // Guard RAII para restauracao imediata do snapshot original em qualquer saida/panico.
+        struct RestoreGuard<'a> {
+            api: &'a NvApi,
+            handle: NvPhysicalGpuHandle,
+            snapshot: Box<ClockClientClkVfPointsControlV1>,
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                let res = self
+                    .api
+                    .clock_client_clk_vf_points_set_control(self.handle, self.snapshot.as_mut());
+                println!("VF WRITE SMOKE RESTORE: {res:?}");
+            }
+        }
+        let _guard = RestoreGuard {
+            api: &api,
+            handle,
+            snapshot: original_ctrl.clone(),
+        };
+
+        // 1) Teste de escrita no-op (delta identico ao snapshot original)
+        let mut noop = original_ctrl.clone();
+        api.clock_client_clk_vf_points_set_control(handle, noop.as_mut())
+            .expect("SetControl no-op falhou");
+        println!("VF WRITE SMOKE: SetControl no-op OK (rc=0)");
+
+        // 2) Escrita minima reversivel (+13 MHz nominal no ponto selecionado)
+        let delta_raw = 13_000 * (reading_before.clock_domain_divisor as i32);
+        let mut test_ctrl = original_ctrl.clone();
+        test_ctrl.vf_points[usize::from(target_idx)].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        test_ctrl.vf_points[usize::from(target_idx)].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: orig_raw_offset.saturating_add(delta_raw),
+        };
+        api.clock_client_clk_vf_points_set_control(handle, test_ctrl.as_mut())
+            .expect("SetControl +13MHz falhou");
+
+        let after_ctrl = api
+            .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
+            .expect("GetControl pos-escrita falhou");
+        let after_raw_offset =
+            unsafe { after_ctrl.vf_points[usize::from(target_idx)].data.prog.freq_offset_khz };
+        println!("VF WRITE SMOKE: after_raw_offset_khz={after_raw_offset}");
+        assert_eq!(after_raw_offset, orig_raw_offset.saturating_add(delta_raw));
     }
 }

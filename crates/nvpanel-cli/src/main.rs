@@ -2,9 +2,11 @@
 
 use anyhow::{bail, Context, Result};
 use nvpanel_cli::display::{execute_display_command, parse_display_args};
+use nvpanel_cli::kde_proxy::connect_kde;
 use nvpanel_cli::proxy::{connect_daemon, format_dbus_error};
 use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
 use nvpanel_cli::tools::{run_cvt_command, run_recovery_guide_command};
+use nvpanel_core::{FanMode, GamescopeConfig};
 
 fn daemon_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
     format_dbus_error(
@@ -24,6 +26,8 @@ async fn main() -> Result<()> {
         Some("vf-curve") => run_vf_curve().await,
         Some("profiles") => run_profiles(&args[1..]).await,
         Some("leases") => run_leases().await,
+        Some("logs") => run_logs(&args[1..]).await,
+        Some("gamescope") => run_gamescope(&args[1..]),
         Some("reset") => run_reset().await,
         Some("display") => {
             let cmd = parse_display_args(&args[1..])?;
@@ -56,6 +60,8 @@ fn print_usage() {
     println!("  nvpanel-cli profiles apply <name>");
     println!("  nvpanel-cli profiles delete <name>");
     println!("  nvpanel-cli leases");
+    println!("  nvpanel-cli logs [--daemon|--kde]");
+    println!("  nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]");
     println!("  nvpanel-cli reset");
     println!("  nvpanel-cli run --profile <name> -- <cmd> [args...]");
     println!("  nvpanel-cli display list");
@@ -68,6 +74,7 @@ fn print_usage() {
     println!("  nvpanel-cli display revert");
     println!("  nvpanel-cli display set-icc <output> <sdr|hdr> <path|--reset>");
     println!("  nvpanel-cli display set-vibrance <output> <value>");
+    println!("  nvpanel-cli display set-color-output <output> <rgb|ycbcr444|ycbcr422> <full|limited>");
     println!("  nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]");
     println!("  nvpanel-cli display reapply-color");
     println!("  nvpanel-cli cvt <width> <height> <refresh_hz> [--timing reduced|full]");
@@ -100,7 +107,20 @@ async fn run_status() -> Result<()> {
     println!("Perfil ativo:     {}", telemetry.active_profile);
     println!("Leases ativos:    {}", telemetry.active_lease_count);
     println!("P-State:          {}", format_pstate(telemetry.pstate));
-    println!("Temperatura:      {} C", telemetry.temp_c);
+    println!(
+        "Temperatura:      {} C (limite {} C / padrao {} C)",
+        telemetry.temp_c, telemetry.temp_limit_c, telemetry.default_temp_limit_c
+    );
+    println!(
+        "VRAM:             {} MiB / {} MiB",
+        telemetry.vram_used_mb, telemetry.vram_total_mb
+    );
+    let fan_policy = match telemetry.fan_control_policy {
+        FanMode::Auto => "Auto",
+        FanMode::Manual => "Manual",
+        FanMode::Curve => "Curve",
+    };
+    println!("Fan Policy:       {fan_policy}");
     println!(
         "Consumo / Limite: {:.1} W / {:.1} W (padrao {:.1} W | faixa {:.1} W .. {:.1} W)",
         f64::from(telemetry.power_draw_mw) / 1000.0,
@@ -265,6 +285,105 @@ async fn run_leases() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn run_logs(args: &[String]) -> Result<()> {
+    let (show_daemon, show_kde) = match args.first().map(String::as_str) {
+        None => (true, true),
+        Some("--daemon") if args.len() == 1 => (true, false),
+        Some("--kde") if args.len() == 1 => (false, true),
+        _ => bail!("uso: nvpanel-cli logs [--daemon|--kde]"),
+    };
+
+    if show_daemon {
+        println!("=== Logs nvpanel-daemon ===");
+        match connect_daemon().await {
+            Ok((_conn, proxy)) => match proxy.get_recent_logs().await {
+                Ok(entries) if entries.is_empty() => println!("(nenhum evento recente)"),
+                Ok(entries) => {
+                    for (ts_ms, cat, msg) in entries {
+                        println!("[{ts_ms}] [{cat}] {msg}");
+                    }
+                }
+                Err(err) => println!(
+                    "Erro: {}",
+                    daemon_dbus_err("falha ao consultar GetRecentLogs", err)
+                ),
+            },
+            Err(err) => println!("Daemon indisponivel: {err}"),
+        }
+    }
+
+    if show_kde {
+        if show_daemon {
+            println!();
+        }
+        println!("=== Logs nvpanel-kde ===");
+        match connect_kde().await {
+            Ok((_conn, proxy)) => match proxy.get_recent_logs().await {
+                Ok(entries) if entries.is_empty() => println!("(nenhum evento recente)"),
+                Ok(entries) => {
+                    for (ts_ms, cat, msg) in entries {
+                        println!("[{ts_ms}] [{cat}] {msg}");
+                    }
+                }
+                Err(err) => println!(
+                    "Erro: {}",
+                    format_dbus_error(
+                        "org.nvpanel.Kde",
+                        "systemctl --user status nvpanel-kde.service",
+                        "falha ao consultar GetRecentLogs",
+                        err,
+                    )
+                ),
+            },
+            Err(err) => println!("Agente KDE indisponivel: {err}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn run_gamescope(args: &[String]) -> Result<()> {
+    if args.len() < 5 {
+        bail!("uso: nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]");
+    }
+    let width: u32 = args[0].parse().context("largura interna invalida")?;
+    let height: u32 = args[1].parse().context("altura interna invalida")?;
+    let output_width: u32 = args[2].parse().context("largura de saida invalida")?;
+    let output_height: u32 = args[3].parse().context("altura de saida invalida")?;
+    let refresh_hz: u32 = args[4].parse().context("taxa Hz invalida")?;
+
+    let mut stretch = true;
+    let mut cmd_parts: Vec<String> = Vec::new();
+    let mut idx = 5;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--no-stretch" => {
+                stretch = false;
+                idx += 1;
+            }
+            "--" => {
+                cmd_parts.extend(args[idx + 1..].iter().cloned());
+                break;
+            }
+            other => bail!("opcao desconhecida para gamescope: {other}"),
+        }
+    }
+
+    let cfg = GamescopeConfig {
+        enabled: true,
+        width,
+        height,
+        output_width,
+        output_height,
+        refresh_hz,
+        stretch,
+    };
+    let target = cmd_parts.join(" ");
+    let line = cfg.format_command(&target)?;
+    println!("{line}");
     Ok(())
 }
 

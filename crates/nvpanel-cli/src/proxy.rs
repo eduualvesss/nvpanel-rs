@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use nvpanel_core::{GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint};
+use std::collections::BTreeMap;
 use zbus::Connection;
 
 #[zbus::proxy(
@@ -18,10 +19,14 @@ pub trait Daemon {
     fn get_profile(&self, name: &str) -> zbus::Result<GpuProfile>;
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
+    fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
     fn apply_profile(&self, profile: &GpuProfile) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> zbus::Result<()>;
 
     #[zbus(allow_interactive_auth)]
     fn apply_saved_profile(&self, name: &str) -> zbus::Result<()>;

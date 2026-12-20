@@ -81,6 +81,17 @@ pub trait GpuBackend: Send {
 
     fn set_fan_auto(&mut self) -> Result<(), HwError>;
 
+    fn apply_vf_point_offsets(
+        &mut self,
+        _point_offsets_khz: &std::collections::BTreeMap<u8, i32>,
+    ) -> Result<(), HwError> {
+        Err(HwError::VfWriteNotValidated)
+    }
+
+    fn reset_vf_point_offsets(&mut self) -> Result<(), HwError> {
+        Ok(())
+    }
+
     fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError>;
 
     fn reset_to_stock(&mut self) -> Result<(), HwError>;

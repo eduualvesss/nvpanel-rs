@@ -66,6 +66,15 @@ cargo run -p nvpanel-cli --bin nvpanel-cli -- display set-icc DP-1 sdr --reset
 - Reset restaura a imagem original e limpa o campo `ICC SDR` para `(nenhum / sRGB)`.
 - Zero erros ou panicos nos logs de `nvpanel-kde` (`journalctl --user -u nvpanel-kde.service -n 50`).
 
+### Evidencia empirica coletada (Fase A, 2026-12-20)
+
+- Causa raiz anterior confirmada: o perfil ICC v2.4 legado nao continha tag `chad` (matriz Bradford D65->D50) e reutilizava sempre o mesmo caminho (`DP-1_sdr.icc`), fazendo o KWin 6.8.4 manter `Color profile source: sRGB`.
+- Apos adicionar a tag `chad` alinhada ao `liblcms2` e versionar o caminho com hash curto (`DP-1_sdr_<hash8>.icc`), o probe real com `nvpanel_kde::icc::IccStore::write_calibration_profile("DP-1", Sdr, gamma=1.35)` em KWin 6.8.4 resultou em:
+  - Arquivo gerado: `/tmp/nvpanel-icc-probe/DP-1_sdr_63ae2a45.icc`.
+  - Apos `kscreen-doctor output.DP-1.iccprofile.<path> output.DP-1.colorProfileSource.ICC`: `Color profile source: ICC` e zero erros de ICC no `journalctl --user -u plasma-kwin_wayland`.
+  - Apos reset (`iccprofile.` + `colorProfileSource.sRGB`): `ICC profile: none` e `Color profile source: sRGB`.
+- Pendente apenas confirmacao visual subjetiva presencial pelo usuario apos instalar o pacote via `./install.sh`.
+
 ---
 
 ## 2. P1-2: Resume Pos-Suspensao (`S3` / `s2idle`)
@@ -144,6 +153,19 @@ cargo test -p nvpanel-nvkms -- --ignored --nocapture
 - Todos os passos acima concluidos sem travamento de driver (`Xid`), sem reinicializacao forcada e sem divergencia de escala `GPC2CLK`/`GPCCLK`.
 - Rollback automatico confirmado em caso de erro parcial.
 - Autorizacao explicita do mantenedor em incremento dedicado antes de alterar `VF_WRITE_VALIDATED` para `true`.
+
+### Evidencia empirica coletada (Fase A, 2026-12-20)
+
+- As chamadas `NvAPI_GPU_ClockClientClkVfPointsGetControl` (`0x23f1b133`, struct 9.248 bytes) e `NvAPI_GPU_ClockClientClkVfPointsSetControl` (`0x0733e009`) foram portadas com validacao de faixa (`-500_000..=300_000` kHz), snapshot e rollback automatico em `crates/nvpanel-daemon/src/hw/nvapi.rs`.
+- Execucao de `cargo test -p nvpanel-daemon real_hardware_nvapi_vf_write_safe_smoke_test -- --ignored --nocapture` como usuario nao-root (`eduardo`) em GTX 1060 6GB (`580.196.11`):
+  - `GetControl`: sucesso (`divisor=2x target_idx=25 orig_raw_offset_khz=0`).
+  - `SetControl` (escrita no-op `+0 kHz`): `status: -137` (`0xffffff77`, `NVAPI_INVALID_USER_PRIVILEGE`).
+- **Decisao:** `VF_WRITE_VALIDATED` permanece `false` ate execucao validada como `root` (mesmo contexto do `nvpanel-daemon`).
+- Comando para teste controlado interativo como `root` (no Fish shell):
+
+```fish
+sudo target/debug/build/nvpanel-daemon/14d5ce90db611a2e/out/nvpanel_daemon-14d5ce90db611a2e real_hardware_nvapi_vf_write_safe_smoke_test --ignored --nocapture
+```
 
 ---
 

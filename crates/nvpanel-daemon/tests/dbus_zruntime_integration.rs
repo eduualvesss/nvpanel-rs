@@ -172,6 +172,16 @@ impl GpuBackend for IntegrationMockBackend {
             core_offset_mhz: st.core_offset_mhz,
             mem_offset_mhz: st.mem_offset_mhz,
             fan_speeds_percent: vec![st.fan_speed_percent],
+            fan_control_policy: if st.fan_manual {
+                FanMode::Manual
+            } else {
+                FanMode::Auto
+            },
+            fan_rpm: Vec::new(),
+            temp_limit_c: 83,
+            default_temp_limit_c: 83,
+            vram_used_mb: 512,
+            vram_total_mb: 6144,
             active_profile: active_profile.to_owned(),
             active_lease_count,
         })
@@ -304,6 +314,7 @@ fn make_profile(name: &str, power_mw: u32, core_mhz: i32, mem_mhz: i32) -> GpuPr
             speed_percent: 0,
         },
         fan_curve: FanCurveConfig::default(),
+        ..Default::default()
     }
 }
 

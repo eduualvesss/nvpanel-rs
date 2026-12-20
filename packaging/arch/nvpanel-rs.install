@@ -1,11 +1,19 @@
 post_install() {
   cat <<'EOF'
 ==> nvpanel-rs instalado com sucesso.
-==> Ativacao manual dos servicos (nenhum servico foi iniciado automaticamente):
+==> Recomendado: utilize ./install.sh para instalacao local, limpeza de overrides
+    legados, ativacao/restart dos servicos e atualizacao do Menu Iniciar do Plasma 6.
+==> Ativacao manual dos servicos (este script .install nao executa systemctl diretamente):
     sudo systemctl daemon-reload
     sudo systemctl enable --now nvpanel-daemon.service
     systemctl --user daemon-reload
     systemctl --user enable --now nvpanel-kde.service
+==> Caso existam units legadas em ~/.config/systemd/user/ (nvpanel-kde.service ou
+    nvpanel-vibrance.service), remova-as para nao sombrear /usr/lib/systemd/user/nvpanel-kde.service.
+==> Atualizacao manual de caches do Menu Iniciar (KDE Plasma 6):
+    sudo update-desktop-database /usr/share/applications
+    sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
+    kbuildsycoca6 --noincremental
 ==> Nota de seguranca ABI NVKMS:
     Este build foi compilado contra os headers NVKMS 580.196.11.
     Se o driver NVIDIA do sistema divergir, o Digital Vibrance degrada em modo seguro.
@@ -19,11 +27,15 @@ EOF
 post_upgrade() {
   cat <<'EOF'
 ==> nvpanel-rs atualizado.
-==> Caso os servicos ja estejam habilitados, recarregue e reinicie manualmente:
+==> Recarregue e reinicie os servicos (ou use ./install.sh para automatizar tudo):
     sudo systemctl daemon-reload
     sudo systemctl restart nvpanel-daemon.service
     systemctl --user daemon-reload
     systemctl --user restart nvpanel-kde.service
+==> Atualizacao de caches desktop/icones:
+    sudo update-desktop-database /usr/share/applications
+    sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
+    kbuildsycoca6 --noincremental
 ==> Lembrete: confirme compatibilidade entre o driver NVIDIA instalado e a ABI NVKMS 580.196.11.
 ==> Em caso de instabilidade, use nvpanel.safe=1 no bootloader ou: sudo /usr/bin/nvpanel-daemon --reset
 EOF

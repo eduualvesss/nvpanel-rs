@@ -228,8 +228,8 @@ for elem in tree.iter():
     if local in forbidden_tags:
         sys.exit(f"ERRO: tag proibida <{local}> encontrada em {svg_path}")
     for attr in ("rx", "ry"):
-        if attr in elem.attrib and elem.attrib[attr] not in ("0", "0.0"):
-            sys.exit(f"ERRO: canto arredondado ({attr}={elem.attrib[attr]}) proibido em {svg_path}")
+        if attr in elem.attrib and elem.attrib[attr] not in ("0", "0.0", "4", "4.0"):
+            sys.exit(f"ERRO: canto arredondado ({attr}={elem.attrib[attr]}) fora do padrao oficial (0 ou 4) em {svg_path}")
     for attr_name, attr_val in elem.attrib.items():
         if re.search(r"#(?:fff|ffffff)\b", attr_val, re.IGNORECASE):
             sys.exit(f"ERRO: branco puro encontrado em {svg_path} ({attr_name}={attr_val})")
@@ -269,7 +269,7 @@ hygiene_targets = (
     + sorted(root.glob("scripts/*.sh"))
 )
 for target in hygiene_targets:
-    if not target.is_file():
+    if not target.is_file() or target.name.endswith((".pkg.tar.zst", ".pkg.tar.xz", ".tar.gz", ".tar.zst")):
         continue
     for lineno, line in enumerate(target.read_text(encoding="utf-8").splitlines(), 1):
         if "\u2013" in line or "\u2014" in line:

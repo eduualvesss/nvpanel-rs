@@ -359,6 +359,155 @@ impl NvkmsClient {
 
         Err(NvkmsError::OutputNotFound(output_name.to_owned()))
     }
+
+    /// Aplica o espaco de cor (`RGB`, `YCbCr422`, `YCbCr444`) na saida via
+    /// `NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE`.
+    pub fn set_color_space(
+        &self,
+        output_name: &str,
+        color_space: ColorSpace,
+    ) -> Result<(), NvkmsError> {
+        let raw_value = match color_space {
+            ColorSpace::Rgb => i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB),
+            ColorSpace::YCbCr422 => {
+                i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr422)
+            }
+            ColorSpace::YCbCr444 => {
+                i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr444)
+            }
+            ColorSpace::YCbCr420 => {
+                return Err(NvkmsError::AttributeUnsupported {
+                    output: output_name.to_owned(),
+                    attribute: String::from("REQUESTED_COLOR_SPACE(YCbCr420)"),
+                });
+            }
+        };
+        self.set_intbits_or_enum_dpy_attribute(
+            output_name,
+            ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE,
+            raw_value,
+            "REQUESTED_COLOR_SPACE",
+        )
+    }
+
+    /// Aplica o intervalo dinamico de cor (`Full` ou `Limited`) na saida via
+    /// `NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE`.
+    pub fn set_color_range(
+        &self,
+        output_name: &str,
+        color_range: ColorRange,
+    ) -> Result<(), NvkmsError> {
+        let raw_value = match color_range {
+            ColorRange::Full => i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL),
+            ColorRange::Limited => i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED),
+        };
+        self.set_intbits_or_enum_dpy_attribute(
+            output_name,
+            ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE,
+            raw_value,
+            "REQUESTED_COLOR_RANGE",
+        )
+    }
+
+    fn set_intbits_or_enum_dpy_attribute(
+        &self,
+        output_name: &str,
+        attribute: ffi::NvKmsDpyAttribute,
+        value: i64,
+        attribute_label: &'static str,
+    ) -> Result<(), NvkmsError> {
+        validate_output_name(output_name)?;
+
+        let guard = self.transport.lock().map_err(|_| NvkmsError::LockPoisoned)?;
+        let transport: &dyn NvkmsTransport = guard.as_ref();
+
+        let mut drm_type_counters: HashMap<&'static str, u32> = HashMap::new();
+        let mut any_device_ok = false;
+        let mut last_error: Option<NvkmsError> = None;
+
+        for &rm_device_id in &self.rm_device_ids {
+            let dev = match DeviceGuard::alloc(transport, rm_device_id) {
+                Ok(dev) => {
+                    any_device_ok = true;
+                    dev
+                }
+                Err(err @ NvkmsError::AbiMismatch { .. }) => return Err(err),
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+
+            let displays = enumerate_device_displays(
+                transport,
+                &dev,
+                rm_device_id,
+                &mut drm_type_counters,
+            )?;
+            if let Some(target) = displays.into_iter().find(|d| d.output_name == output_name) {
+                let valid = query_dpy_attribute_valid_values(
+                    transport,
+                    dev.device_handle(),
+                    target.disp_handle,
+                    target.dpy_id,
+                    attribute,
+                )?;
+                if valid.writable == 0 {
+                    return Err(NvkmsError::AttributeUnsupported {
+                        output: output_name.to_owned(),
+                        attribute: attribute_label.to_owned(),
+                    });
+                }
+                if valid.type_ == ffi::NV_KMS_ATTRIBUTE_TYPE_INTBITS {
+                    // SAFETY: `valid.type_ == NV_KMS_ATTRIBUTE_TYPE_INTBITS` ativa `u.bits`.
+                    let bits = unsafe { valid.u.bits.ints };
+                    let bit_idx = u32::try_from(value).ok();
+                    let supported = bit_idx
+                        .filter(|&idx| idx < 32)
+                        .is_some_and(|idx| (bits & (1u32 << idx)) != 0);
+                    if !supported {
+                        return Err(NvkmsError::AttributeUnsupported {
+                            output: output_name.to_owned(),
+                            attribute: format!("{attribute_label}({value})"),
+                        });
+                    }
+                } else if valid.type_ == ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE {
+                    // SAFETY: `valid.type_ == NV_KMS_ATTRIBUTE_TYPE_RANGE` ativa `u.range`.
+                    let range = unsafe { valid.u.range };
+                    if value < range.min || value > range.max {
+                        return Err(NvkmsError::AttributeUnsupported {
+                            output: output_name.to_owned(),
+                            attribute: format!("{attribute_label}({value})"),
+                        });
+                    }
+                }
+
+                let mut set_params = zeroed_box::<ffi::NvKmsSetDpyAttributeParams>();
+                set_params.request.deviceHandle = dev.device_handle();
+                set_params.request.dispHandle = target.disp_handle;
+                set_params.request.dpyId = ffi::NVDpyId {
+                    opaqueDpyId: target.dpy_id,
+                };
+                set_params.request.attribute = attribute;
+                set_params.request.value = value;
+
+                ioctl_typed(
+                    transport,
+                    ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE,
+                    &mut *set_params,
+                )?;
+                return Ok(());
+            }
+        }
+
+        if !any_device_ok {
+            if let Some(err) = last_error {
+                return Err(err);
+            }
+        }
+
+        Err(NvkmsError::OutputNotFound(output_name.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1790,5 +1939,165 @@ mod tests {
         assert_eq!(caps.vibrance_min, DIGITAL_VIBRANCE_MIN);
         assert_eq!(caps.vibrance_max, DIGITAL_VIBRANCE_MAX);
         assert!(caps.vibrance_min < 0 && caps.vibrance_max > 0);
+    }
+
+    #[test]
+    fn set_color_space_and_range_validate_writable_intbits_range_and_write() {
+        struct ColorAttrMock {
+            writable: u8,
+            attr_type: ffi::NvKmsAttributeType,
+            intbits: u32,
+            range: (i64, i64),
+            last_set: Arc<StdMutex<Option<(ffi::NvKmsDpyAttribute, i64)>>>,
+        }
+
+        impl NvkmsTransport for ColorAttrMock {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                match cmd {
+                    ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                        let p = as_mut_struct::<ffi::NvKmsAllocDeviceParams>(payload);
+                        p.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                        p.reply.deviceHandle = 1;
+                        p.reply.numDisps = 1;
+                        p.reply.dispHandles[0] = 10;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_FREE_DEVICE => Ok(()),
+                    ffi::NVKMS_IOCTL_QUERY_DISP => {
+                        let p = as_mut_struct::<ffi::NvKmsQueryDispParams>(payload);
+                        p.reply.validDpys.opaqueDpyIdList = 0x100;
+                        p.reply.numConnectors = 1;
+                        p.reply.connectorHandles[0] = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA => {
+                        let p = as_mut_struct::<ffi::NvKmsQueryConnectorStaticDataParams>(payload);
+                        p.reply.dpyId.opaqueDpyId = 0x100;
+                        p.reply.isDP = 1;
+                        p.reply.type_ = ffi::NVKMS_CONNECTOR_TYPE_DP;
+                        p.reply.typeIndex = 0;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA => {
+                        let p = as_mut_struct::<ffi::NvKmsQueryConnectorDynamicDataParams>(payload);
+                        p.reply.detectComplete = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
+                        let p = as_mut_struct::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                        p.reply.connectorHandle = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
+                        let p = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                        p.reply.connected = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
+                        let p = as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                        p.reply.common.readable = 1;
+                        p.reply.common.writable = self.writable;
+                        p.reply.common.type_ = self.attr_type;
+                        if self.attr_type == ffi::NV_KMS_ATTRIBUTE_TYPE_INTBITS {
+                            p.reply.common.u.bits.ints = self.intbits;
+                        } else if self.attr_type == ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE {
+                            p.reply.common.u.range.min = self.range.0;
+                            p.reply.common.u.range.max = self.range.1;
+                        }
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => Err(NvkmsError::IoctlFailed {
+                        cmd,
+                        errno: libc::EPERM,
+                        message: String::from("ignorado"),
+                    }),
+                    ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE => {
+                        let p = as_mut_struct::<ffi::NvKmsSetDpyAttributeParams>(payload);
+                        *self.last_set.lock().unwrap() = Some((p.request.attribute, p.request.value));
+                        Ok(())
+                    }
+                    other => panic!("cmd inesperado: {other}"),
+                }
+            }
+        }
+
+        // 1. writable == 0 rejeitado
+        let last = Arc::new(StdMutex::new(None));
+        let client = NvkmsClient::with_transport(
+            Box::new(ColorAttrMock {
+                writable: 0,
+                attr_type: ffi::NV_KMS_ATTRIBUTE_TYPE_INTBITS,
+                intbits: 0b111,
+                range: (0, 2),
+                last_set: Arc::clone(&last),
+            }),
+            vec![0],
+        );
+        assert!(matches!(
+            client.set_color_space("DP-1", ColorSpace::Rgb),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+        assert!(last.lock().unwrap().is_none());
+
+        // 2. INTBITS sem bit para YCbCr444 rejeitado; bit RGB aceito
+        let last = Arc::new(StdMutex::new(None));
+        let rgb_only_bit = 1u32 << ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB;
+        let client = NvkmsClient::with_transport(
+            Box::new(ColorAttrMock {
+                writable: 1,
+                attr_type: ffi::NV_KMS_ATTRIBUTE_TYPE_INTBITS,
+                intbits: rgb_only_bit,
+                range: (0, 0),
+                last_set: Arc::clone(&last),
+            }),
+            vec![0],
+        );
+        assert!(matches!(
+            client.set_color_space("DP-1", ColorSpace::YCbCr444),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+        assert!(last.lock().unwrap().is_none());
+
+        client.set_color_space("DP-1", ColorSpace::Rgb).unwrap();
+        assert_eq!(
+            *last.lock().unwrap(),
+            Some((
+                ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE,
+                i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB),
+            ))
+        );
+
+        // 3. YCbCr420 rejeitado explicitamente
+        assert!(matches!(
+            client.set_color_space("DP-1", ColorSpace::YCbCr420),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+
+        // 4. RANGE fora da faixa rejeitado; valor valido aceito para color_range
+        let last = Arc::new(StdMutex::new(None));
+        let client = NvkmsClient::with_transport(
+            Box::new(ColorAttrMock {
+                writable: 1,
+                attr_type: ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE,
+                intbits: 0,
+                range: (0, 0),
+                last_set: Arc::clone(&last),
+            }),
+            vec![0],
+        );
+        assert!(matches!(
+            client.set_color_range("DP-1", ColorRange::Limited),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+        assert!(last.lock().unwrap().is_none());
+
+        client.set_color_range("DP-1", ColorRange::Full).unwrap();
+        assert_eq!(
+            *last.lock().unwrap(),
+            Some((
+                ffi::NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE,
+                i64::from(ffi::NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL),
+            ))
+        );
     }
 }
