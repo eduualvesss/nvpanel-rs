@@ -7,6 +7,19 @@
 
 set -euo pipefail
 
+require_cmd() {
+  local cmd="$1"
+  local hint="${2:-}"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    if [ -n "$hint" ]; then
+      echo "Erro: dependencia obrigatoria ausente: '$cmd' ($hint)." >&2
+    else
+      echo "Erro: dependencia obrigatoria ausente: '$cmd'." >&2
+    fi
+    exit 1
+  fi
+}
+
 BUILD_ONLY=0
 for arg in "$@"; do
   case "$arg" in
@@ -22,10 +35,21 @@ for arg in "$@"; do
   esac
 done
 
+require_cmd makepkg "instale o pacote base-devel"
+if [ "$BUILD_ONLY" -eq 0 ]; then
+  require_cmd pacman "ambiente Arch/CachyOS obrigatorio"
+  require_cmd systemctl "systemd obrigatorio"
+  require_cmd udevadm "systemd/udev obrigatorio"
+  if [ "$EUID" -ne 0 ]; then
+    require_cmd sudo "necessario para instalar o pacote e recarregar servicos do sistema"
+  fi
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$REPO_ROOT/packaging/arch"
 export NVPANEL_REPO_ROOT="$REPO_ROOT"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export PKGEXT='.pkg.tar.zst'
 
 if command -v mold >/dev/null 2>&1; then
@@ -42,11 +66,16 @@ if command -v sccache >/dev/null 2>&1; then
   export RUSTC_WRAPPER=sccache
 fi
 
-echo "==> [1/5] Compilando e gerando pacote nativo .pkg.tar.zst (cache incremental em $CARGO_TARGET_DIR)..."
+echo "==> [1/5] Compilando e gerando pacote nativo .pkg.tar.zst (cache em $CARGO_TARGET_DIR, jobs=$CARGO_BUILD_JOBS)..."
 cd "$PKG_DIR"
 makepkg -f -p PKGBUILD.local --nodeps
 
-PKG_FILE="$(ls -1t "$PKG_DIR"/nvpanel-rs-*.pkg.tar.zst | head -n 1)"
+PKG_FILE=""
+while IFS= read -r -d '' entry; do
+  PKG_FILE="${entry#* }"
+  break
+done < <(find "$PKG_DIR" -maxdepth 1 -type f -name 'nvpanel-rs-*.pkg.tar.zst' -printf '%T@ %p\0' | sort -z -rn)
+
 if [ -z "$PKG_FILE" ] || [ ! -f "$PKG_FILE" ]; then
   echo "Erro: pacote .pkg.tar.zst nao encontrado apos makepkg." >&2
   exit 1

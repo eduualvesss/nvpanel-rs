@@ -26,7 +26,16 @@ build() {
   cd "$root"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-  cargo build --release --workspace
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+  cargo build --release --no-default-features --workspace
+
+  # Garantia de seguranca: binario de producao nunca pode conter test-backend.
+  if command -v strings >/dev/null 2>&1; then
+    if strings "$CARGO_TARGET_DIR/release/nvpanel-daemon" | grep -Eq 'NVPANEL_TEST_BACKEND_ACTIVE|FaultInjectingBackend'; then
+      echo "Erro: nvpanel-daemon de producao contem simbolos de test-backend." >&2
+      return 1
+    fi
+  fi
 }
 
 package() {

@@ -14,6 +14,8 @@ post_install() {
     sudo update-desktop-database /usr/share/applications
     sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
     kbuildsycoca6 --noincremental
+==> Nota opcional (jogos em Wayland):
+    Instale gamescope para stretched scaling via nvpanel-run --profile <nome> -- %command%.
 ==> Nota de seguranca ABI NVKMS:
     Este build foi compilado contra os headers NVKMS 580.196.11.
     Se o driver NVIDIA do sistema divergir, o Digital Vibrance degrada em modo seguro.
