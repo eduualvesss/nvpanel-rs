@@ -1,86 +1,86 @@
 # nvpanel-rs
 
-Central nativa e open-source em Rust para GPUs NVIDIA no KDE Plasma 6 (Wayland), substituindo o `nvidia-settings` com isolamento estrito de privilegios, tuning seguro de GPU, controle nativo de cor (Digital Vibrance + ICC), gerenciamento de display e perfis temporarios por jogo (`nvpanel-run`).
+A native, open-source Rust control center for NVIDIA GPUs on KDE Plasma 6 (Wayland), replacing `nvidia-settings` with strict privilege isolation, safe GPU tuning, native color control (Digital Vibrance + ICC), display management, and temporary per-game profiles (`nvpanel-run`).
 
-Alvo primario validado: Arch Linux / CachyOS (`linux-cachyos-lts`), KDE Plasma 6 (Wayland), NVIDIA GTX 1060 6GB (Pascal / GP106) e driver `580.196.11`.
+Primary validated target: Arch Linux / CachyOS (`linux-cachyos-lts`), KDE Plasma 6 (Wayland), NVIDIA GTX 1060 6GB (Pascal / GP106), and driver `580.196.11`.
 
-## Arquitetura e Isolamento de Privilegios
+## Architecture and Privilege Isolation
 
-O projeto separa responsabilidades em tres fronteiras de processo, comunicando-se exclusivamente por contratos D-Bus planos (`zbus 6.7`, sem `Option<T>` nem enums heterogeneos na fronteira IPC):
+The project separates responsibilities across three process boundaries, communicating exclusively through flat D-Bus contracts (`zbus 6.7`, with no `Option<T>` or heterogeneous enums on the IPC boundary):
 
 1. **`nvpanel-daemon` (root, `systemd` system service, `org.nvpanel.Daemon`)**
-   - Controla NVML (`libnvidia-ml.so.1`) e NvAPI (`libnvidia-api.so.1`) em thread dedicada com fila limitada (`sync_channel(64)`), prioridade do tick termico de 1s (anti-starvation) e cache TTL de `250ms` invalidado em qualquer mutacao ou resume.
-   - Autorizacao Polkit fail-closed (`allow_any=no`, `allow_inactive=no`) com 3 acoes:
+   - Controls NVML (`libnvidia-ml.so.1`) and NvAPI (`libnvidia-api.so.1`) on a dedicated hardware thread with a bounded queue (`sync_channel(64)`), priority for the 1s thermal tick (anti-starvation), and a `250ms` TTL read cache invalidated immediately on any mutation or resume.
+   - Fail-closed Polkit authorization (`allow_any=no`, `allow_inactive=no`) with 3 actions:
      - `org.nvpanel.daemon.apply-profile` (`auth_admin_keep`)
      - `org.nvpanel.daemon.manage-profiles` (`auth_admin_keep`)
-     - `org.nvpanel.daemon.acquire-lease` (`allow_active=yes`, restrito a perfis ja salvos em `/etc/nvpanel/profiles/`, com revalidacao live de VBIOS, limites anti-DoS e PID real resolvido via `GetConnectionUnixProcessID`).
-   - Curva de ventoinha multi-fan com histerese, trava critica em 100% e fail-safe apos 3 erros consecutivos de leitura de temperatura.
-   - Watchdog anti-bootloop (`/var/lib/nvpanel/applying.lock` gerenciado por geracao, flag de kernel `nvpanel.safe=1`, perfil exclusivo `/etc/nvpanel/boot.toml` e `ExecStopPost --reset` preservando o lock em crashes via `SERVICE_RESULT`).
-   - Watchers resilientes para `NameOwnerChanged` (limpeza de leases apos `SIGKILL`) e `org.freedesktop.login1` `PrepareForSleep(false)` (reaplicacao pos-suspensao).
+     - `org.nvpanel.daemon.acquire-lease` (`allow_active=yes`, restricted to profiles already saved under `/etc/nvpanel/profiles/`, with live VBIOS revalidation, anti-DoS limits, and real caller PID resolution via `GetConnectionUnixProcessID`).
+   - Multi-fan curve control with hysteresis, 100% critical temperature override, and fail-safe activation after 3 consecutive temperature read failures.
+   - Anti-bootloop watchdog (`/var/lib/nvpanel/applying.lock` managed by monotonic generation, `nvpanel.safe=1` kernel flag, dedicated `/etc/nvpanel/boot.toml` boot profile, and `ExecStopPost --reset` preserving the lock on crashes via `SERVICE_RESULT`).
+   - Resilient watchers for `NameOwnerChanged` (lease cleanup after `SIGKILL`) and `org.freedesktop.login1` `PrepareForSleep(false)` (post-suspend reapplication).
 
-2. **`nvpanel-kde` (usuario comum, `systemd --user`, `org.nvpanel.Kde`)**
-   - Ponte para `kscreen-doctor` via `execve` direto (sem shell), com timeout de 10s (`kill_on_drop`), suporte a modos customizados, calibracao ICC SDR/HDR e rollback automatico de display em 15s (inclusive em `SIGTERM`/`SIGINT`).
-   - Controle nativo de Digital Vibrance (`-1024..=1023`) sobre `/dev/nvidia-modeset` sem root via `nvpanel-nvkms`, com trava dupla de ABI contra a versao compilada (`580.196.11`).
-   - Gerador puro em Rust de perfis ICC v2.4 (D50, matriz sRGB Bradford, curvas TRC e `vcgt` 3x256 u16) e persistencia atomica privada em diretorios XDG (sem fallback em `/tmp`).
-   - Reaplicacao automatica de cor com debounce (`800ms`) via netlink `NETLINK_KOBJECT_UEVENT` (recuperacao de `ENOBUFS`) e `login1` `PrepareForSleep(false)`.
+2. **`nvpanel-kde` (unprivileged user, `systemd --user`, `org.nvpanel.Kde`)**
+   - Bridge to `kscreen-doctor` via direct `execve` (no shell), with a 10s timeout (`kill_on_drop`), support for custom modes, SDR/HDR ICC calibration, and automatic 15-second display rollback (including on `SIGTERM`/`SIGINT`).
+   - Rootless native Digital Vibrance control (`-1024..=1023`) over `/dev/nvidia-modeset` via `nvpanel-nvkms`, protected by a dual ABI lock against the compiled header version (`580.196.11`).
+   - Pure-Rust ICC v2.4 profile generator (D50, sRGB Bradford matrix, TRC curves, and 3x256 u16 `vcgt` LUT) with atomic private persistence in XDG directories (no `/tmp` fallback).
+   - Automatic debounced color reapplication (`800ms`) driven by `NETLINK_KOBJECT_UEVENT` (with `ENOBUFS` recovery) and `login1` `PrepareForSleep(false)`.
 
-3. **`nvpanel-ui` (`iced 0.13`) e `nvpanel-cli` / `nvpanel-run` (usuario comum)**
-   - Nunca executam como root (`nvpanel-ui` verifica `/proc/self/status` no startup e aborta se UID/EUID for `0`) e nao dependem diretamente de bibliotecas privilegiadas ou de hardware (`nvpanel-daemon`, `nvpanel-kde`, `nvpanel-nvkms`, `nvml-wrapper`, `libloading`, `libc`; `libc` em ambos e `libloading` em `nvpanel-ui` via `iced`/`wgpu`/`wayland-sys` aparecem apenas transitivamente).
-   - Interface grafica dark-mode flat com cantos retos (`border.radius = 0.0`), conexoes D-Bus cacheadas com timeout e degradacao independente entre `org.nvpanel.Daemon` e `org.nvpanel.Kde`.
+3. **`nvpanel-ui` (`iced 0.13`) and `nvpanel-cli` / `nvpanel-run` (unprivileged user)**
+   - Never run as root (`nvpanel-ui` checks `/proc/self/status` on startup in fail-closed mode and aborts if UID/EUID is `0`) and do not directly depend on privileged or hardware crates (`nvpanel-daemon`, `nvpanel-kde`, `nvpanel-nvkms`, `nvml-wrapper`, `libloading`, `libc`; `libc` in both and `libloading` in `nvpanel-ui` via `iced`/`wgpu`/`wayland-sys` appear only transitively).
+   - Flat dark-mode desktop UI with square corners (`border.radius = 0.0`), cached D-Bus connections with explicit timeouts, and independent degradation between `org.nvpanel.Daemon` and `org.nvpanel.Kde`.
 
-## Estrutura do Workspace
+## Workspace Layout
 
 ```text
 nvpanel-rs/
 ├── crates/
-│   ├── nvpanel-core/       # Contratos D-Bus planos, schemas TOML e validadores
-│   ├── nvpanel-nvkms/      # Bindings bindgen (headers MIT 580.196.11) e ioctl NVKMS
-│   ├── nvpanel-daemon/     # Servico privilegiado: NVML, NvAPI, fan curve, watchdog, Polkit, leases
-│   ├── nvpanel-kde/        # Agente de sessao: kscreen-doctor, rollback 15s, ICC v2.4, NVKMS, watchers
-│   ├── nvpanel-ui/         # Interface desktop em iced 0.13 (desprivilegiada)
-│   └── nvpanel-cli/        # Cliente D-Bus puro (nvpanel-cli) e lancador por jogo (nvpanel-run)
-├── headers/nvidia-580.196.11/  # Subconjunto minimo MIT de NVIDIA/open-gpu-kernel-modules
-├── system/                 # Units systemd, politica D-Bus, politica Polkit, regras udev, .desktop e icone SVG
-├── packaging/arch/         # Empacotamento Arch Linux / CachyOS (PKGBUILD e nvpanel-rs.install)
-├── scripts/                # Gate de CI local (ci-check.sh) e revendorizacao de headers
-└── docs/                   # Arquitetura consolidada (v2), contexto, runbook empirico e historico de alteracoes
+│   ├── nvpanel-core/       # Flat D-Bus contracts, TOML schemas, and shared validators
+│   ├── nvpanel-nvkms/      # bindgen bindings (MIT 580.196.11 headers) and NVKMS ioctl client
+│   ├── nvpanel-daemon/     # Privileged service: NVML, NvAPI, fan curve, watchdog, Polkit, leases
+│   ├── nvpanel-kde/        # Session agent: kscreen-doctor, 15s rollback, ICC v2.4, NVKMS, watchers
+│   ├── nvpanel-ui/         # Unprivileged desktop UI in iced 0.13
+│   └── nvpanel-cli/        # Pure D-Bus CLI (nvpanel-cli) and per-game launcher (nvpanel-run)
+├── headers/nvidia-580.196.11/  # Minimal MIT subset from NVIDIA/open-gpu-kernel-modules
+├── system/                 # systemd units, D-Bus policy, Polkit policy, udev rules, .desktop, and SVG icon
+├── packaging/arch/         # Arch Linux / CachyOS packaging (PKGBUILD and nvpanel-rs.install)
+├── scripts/                # Local CI gate (ci-check.sh) and header revendor script
+└── docs/                   # Consolidated architecture (v2), project context, empirical runbook, and changelogs
 ```
 
-## Status do Roadmap
+## Roadmap Status
 
-- [x] **Fase 0:** validacao empirica em hardware (GTX 1060 6GB + driver `580.196.11`), normalizacao `GPC2CLK -> GPCCLK` na NvAPI e contratos base em `nvpanel-core`.
-- [x] **Fase 1 (1A + 1B):** motor interno do `nvpanel-daemon`, servidor System D-Bus, Polkit fail-closed, watchdog anti-bootloop, `nvpanel-cli` puro e `nvpanel-run`.
-- [x] **Fase 2 (2A + 2B + 2C):** agente de sessao `nvpanel-kde`, rollback 15s, `nvpanel-nvkms` (`580.196.11`, trava dupla de ABI), gerador ICC v2.4 e watchers `login1`/DRM netlink.
-- [x] **Fase 3A + Hardening (Incrementos 8, 8.1, 8.2 e Check Pre-Fase 3B):** fundacao da `nvpanel-ui` (`Visao Geral` e `Display e Cor`), testes de integracao reais com `dbus-daemon` privado, remediacao integral da auditoria de seguranca/concorrencia e refinamento WCAG AA (`155 passed / 0 failed / 1 ignored`, 0 warnings).
-- [x] **Fase 3B (Incremento 9 + Gate Pre-Fase 4):** abas `Performance` (Power Limit, offsets, editor de fan curve, grafico V/F somente leitura), `Perfis e Jogos` (gestao de perfis, boot, leases e `nvpanel-run`) e `Diagnostico` na `nvpanel-ui` com graficos vetoriais flat em `iced::widget::canvas` (`168 passed / 0 failed / 1 ignored`, 0 warnings).
-- [x] **Fase 4 (Incremento 10 - Escopo Automatizavel):** calculadora deterministica CVT 1.2 / CVT-RB (`nvpanel-core`, preview na UI e `nvpanel-cli cvt`), guia de recuperacao de bootloader somente leitura (`nvpanel-core`, card na aba `Diagnostico` e `nvpanel-cli recovery-guide`), sonda somente leitura NvAPI (`--ignored`), `LICENSE` raiz, `.desktop`, icone SVG flat, empacotamento Arch/CachyOS (`packaging/arch/PKGBUILD` + `nvpanel-rs.install`), validacao de empacotamento em `scripts/ci-check.sh` (5 etapas) e runbook `docs/VALIDACAO_EMPIRICA_FASE4.md` (`178 passed / 0 failed / 2 ignored`, 0 warnings).
-- [x] **Certificacao Final E2E e Auditoria Profunda Automatizada:** suites E2E reais em `dbus-daemon` privado (`system` e `session`), rajadas concorrentes (cache TTL, invalidacao em mutacao, `color_lock`, limites `16`/`64` e rollback transacional), wire Polkit/`login1`/`NameOwnerChanged`, testes de subprocesso (`nvpanel-cli`, `nvpanel-run`, `nvpanel-daemon --reset` seguro para nao-root), cobertura headless das 89 variantes `Message::*` e funcoes puras de graficos/tema (`249 passed / 0 failed / 2 ignored` em debug e release, 0 warnings, 3 rodadas anti-flake em `--release` verdes e `0 PARCIAL` no inventario de cobertura por inspecao). Unica ressalva de ferramenta: `cargo-llvm-cov` ausente no ambiente.
-- [ ] **Checklist Presencial Pre-Release (`docs/VALIDACAO_EMPIRICA_FASE4.md`):** validacao visual `vcgt` no KWin 6 (P1-1), resume pos-suspensao `S3`/`s2idle` no daemon (P1-2) e validacao empirica dedicada de escrita V/F na GTX 1060 (P1-3; `VF_WRITE_VALIDATED` mantido `false`).
+- [x] **Phase 0:** empirical hardware validation (GTX 1060 6GB + driver `580.196.11`), NvAPI `GPC2CLK -> GPCCLK` normalization, and core contracts in `nvpanel-core`.
+- [x] **Phase 1 (1A + 1B):** `nvpanel-daemon` core engine, System D-Bus server, fail-closed Polkit authorization, anti-bootloop watchdog, pure D-Bus `nvpanel-cli`, and `nvpanel-run`.
+- [x] **Phase 2 (2A + 2B + 2C):** `nvpanel-kde` session agent, 15s display rollback, `nvpanel-nvkms` (`580.196.11`, dual ABI lock), ICC v2.4 generator, and `login1`/DRM netlink watchers.
+- [x] **Phase 3A + Hardening (Increments 8, 8.1, 8.2, and Pre-Phase 3B Check):** `nvpanel-ui` foundation (`Overview` and `Display & Color` tabs), real private `dbus-daemon` integration tests, full security/concurrency audit remediation, and WCAG AA refinement (`155 passed / 0 failed / 1 ignored`, 0 warnings).
+- [x] **Phase 3B (Increment 9 + Pre-Phase 4 Gate):** `Performance` (Power Limit, offsets, fan curve editor, read-only V/F chart), `Profiles & Games` (profile CRUD, boot profile, leases, and `nvpanel-run` helpers), and `Diagnostics` tabs in `nvpanel-ui` with flat vector charts in `iced::widget::canvas` (`168 passed / 0 failed / 1 ignored`, 0 warnings).
+- [x] **Phase 4 (Increment 10 - Automatable Scope):** deterministic CVT 1.2 / CVT-RB calculator (`nvpanel-core`, UI preview, and `nvpanel-cli cvt`), read-only bootloader recovery guide (`nvpanel-core`, `Diagnostics` card, and `nvpanel-cli recovery-guide`), read-only NvAPI smoke probe (`--ignored`), root `LICENSE`, `.desktop` entry, flat SVG icon, Arch/CachyOS packaging (`packaging/arch/PKGBUILD` + `nvpanel-rs.install`), 5-stage packaging validation in `scripts/ci-check.sh`, and empirical runbook `docs/VALIDACAO_EMPIRICA_FASE4.md` (`178 passed / 0 failed / 2 ignored`, 0 warnings).
+- [x] **Final E2E Certification and Deep Automated Audit:** real private `dbus-daemon` E2E suites (`system` and `session`), concurrent burst tests (TTL cache, mutation invalidation, `color_lock`, `16`/`64` lease limits, and transactional rollback), Polkit/`login1`/`NameOwnerChanged` wire tests, subprocess tests (`nvpanel-cli`, `nvpanel-run`, non-root-safe `nvpanel-daemon --reset`), headless coverage of all 89 `Message::*` variants and pure chart/theme functions (`249 passed / 0 failed / 2 ignored` in both debug and release, 0 warnings, 3/3 `--release` anti-flake runs green, and zero partial entries in the inspection coverage inventory). Only tooling caveat: `cargo-llvm-cov` is not installed in the local environment.
+- [ ] **Pre-Release Hands-On Hardware Checklist (`docs/VALIDACAO_EMPIRICA_FASE4.md`):** visual `vcgt` verification on KWin 6 (P1-1), real `S3`/`s2idle` suspend/resume verification on `nvpanel-daemon` (P1-2), and dedicated empirical V/F write validation on GTX 1060 (P1-3; `VF_WRITE_VALIDATED` remains `false`).
 
-## Requisitos de Build e Execucao
+## Build and Runtime Requirements
 
 - Rust Stable (Edition 2021)
-- `clang` e `llvm` (para `bindgen` no crate `nvpanel-nvkms`)
-- `dbus-daemon` (para os testes de integracao D-Bus privado)
-- KDE Plasma 6 com `kscreen-doctor` (para recursos de display e ICC)
-- Driver NVIDIA `580.196.11` com `/dev/nvidia-modeset` acessivel (para Digital Vibrance nativo; caso a versao divirja, o agente degrada de forma segura sem crashar)
+- `clang` and `llvm` (for `bindgen` in `nvpanel-nvkms`)
+- `dbus-daemon` (for private D-Bus integration tests)
+- KDE Plasma 6 with `kscreen-doctor` (for display and ICC features)
+- NVIDIA driver `580.196.11` with accessible `/dev/nvidia-modeset` (for native Digital Vibrance; if the driver version diverges, the agent degrades safely without crashing)
 
-## Validacao e Testes Locais
+## Local Validation and Testing
 
-O projeto possui um gate automatizado em `scripts/ci-check.sh` (5 etapas) que executa lint da invariante `zruntime`, checagem de isolamento de linkagem em `nvpanel-ui`/`nvpanel-cli`, validacao estatica de scripts/empacotamento Arch/`.desktop`/`.svg`, `clippy -D warnings` e toda a suite sem tocar em hardware real:
+The repository includes an automated 5-stage local CI gate in `scripts/ci-check.sh` that checks the `zruntime` invariant, link isolation for `nvpanel-ui`/`nvpanel-cli`, static validation of scripts/Arch packaging/`.desktop`/`.svg`, `clippy -D warnings`, and the full test suite without touching real hardware:
 
 ```fish
 ./scripts/ci-check.sh
 ```
 
-Para executar as sondas somente leitura de hardware contra `/dev/nvidia-modeset` e `libnvidia-api.so.1`:
+To run the read-only hardware probes against `/dev/nvidia-modeset` and `libnvidia-api.so.1`:
 
 ```fish
 cargo test -p nvpanel-nvkms -- --ignored --nocapture
 cargo test -p nvpanel-daemon real_hardware_nvapi_vf_readonly_smoke_test -- --ignored --nocapture
 ```
 
-Para usar os utilitarios puros somente leitura (sem D-Bus nem acesso ao sistema):
+To use the pure read-only CLI utilities (no D-Bus or system access required):
 
 ```fish
 cargo run -p nvpanel-cli --bin nvpanel-cli -- cvt 1920 1080 180
@@ -88,15 +88,15 @@ cargo run -p nvpanel-cli --bin nvpanel-cli -- cvt 1920 1080 180 --timing full
 cargo run -p nvpanel-cli --bin nvpanel-cli -- recovery-guide
 ```
 
-## Uso em Desenvolvimento (sem instalar no sistema)
+## Development Usage (Without System Installation)
 
-Subir o agente de sessao `nvpanel-kde` em um terminal:
+Start the `nvpanel-kde` session agent in one terminal:
 
 ```fish
 cargo run -p nvpanel-kde
 ```
 
-Consultar diagnostico, listar saidas, ajustar Digital Vibrance ou calibracao ICC em outro terminal:
+Inspect diagnostics, list outputs, adjust Digital Vibrance, or apply ICC calibration from another terminal:
 
 ```fish
 cargo run -p nvpanel-cli --bin nvpanel-cli -- display diagnostics
@@ -107,33 +107,33 @@ cargo run -p nvpanel-cli --bin nvpanel-cli -- display calibrate DP-1 --gamma 1.0
 cargo run -p nvpanel-cli --bin nvpanel-cli -- display calibrate DP-1 --reset
 ```
 
-Abrir a interface grafica `nvpanel-ui` (degrada normalmente caso `nvpanel-daemon` esteja offline):
+Launch the desktop UI `nvpanel-ui` (degrades gracefully if `nvpanel-daemon` is offline):
 
 ```fish
 cargo run -p nvpanel-ui
 ```
 
-Execucao por jogo com lease temporario (ex.: opcoes de inicializacao da Steam quando o daemon estiver ativo):
+Per-game execution with a temporary lease (e.g., Steam launch options when the daemon is running):
 
 ```text
-nvpanel-run --profile <nome-do-perfil> -- %command%
+nvpanel-run --profile <profile-name> -- %command%
 ```
 
-## Notas de Seguranca e Hardware
+## Safety and Hardware Notes
 
-- **`VF_WRITE_VALIDATED`:** permanece `false` em tempo de compilacao ate validacao empirica dedicada de escrita na tabela V/F da arquitetura Pascal.
-- **Trava de ABI NVKMS:** `nvpanel-nvkms` compara `/proc/driver/nvidia/version` com a constante compilada `NVKMS_HEADER_VERSION` (`580.196.11`) e nunca copia `/proc/driver/nvidia/version` para `AllocDevice::versionString`. Ao atualizar o driver, utilize `scripts/revendor-nvidia-headers.sh <versao> <checkout>` e recompile.
-- **Scale de VRAM em Pascal:** `GpuProfile.mem_offset_mhz` armazena o valor bruto da API NVML (mantendo simetria `get == set`), onde o delta real em MCLK corresponde a aproximadamente `0.5x` na GDDR5/Pascal.
+- **`VF_WRITE_VALIDATED`:** remains `false` at compile time until dedicated empirical V/F table write validation is completed on Pascal hardware.
+- **NVKMS ABI Lock:** `nvpanel-nvkms` compares `/proc/driver/nvidia/version` against the compiled constant `NVKMS_HEADER_VERSION` (`580.196.11`) and never copies `/proc/driver/nvidia/version` into `AllocDevice::versionString`. When upgrading the NVIDIA driver, run `scripts/revendor-nvidia-headers.sh <version> <checkout>` and rebuild.
+- **VRAM Offset Scale on Pascal:** `GpuProfile.mem_offset_mhz` stores the raw NVML API value (preserving `get == set` symmetry), where the effective MCLK delta is approximately `0.5x` on GDDR5/Pascal GPUs.
 
-## Documentacao Tecnica
+## Technical Documentation
 
-- Arquitetura consolidada e modelo de ameaca: `docs/arquitetura_nvpanel_rs_v2.md`
-- Contexto tecnico e estado atual: `docs/CONTEXTO_PROJETO.md`
-- Runbook de validacoes presenciais e empacotamento local: `docs/VALIDACAO_EMPIRICA_FASE4.md`
-- Historico detalhado por incremento: `docs/alteracoes/`
+- Consolidated architecture and threat model: `docs/arquitetura_nvpanel_rs_v2.md`
+- Technical context and current status: `docs/CONTEXTO_PROJETO.md`
+- Hands-on empirical validation and local packaging runbook: `docs/VALIDACAO_EMPIRICA_FASE4.md`
+- Detailed increment history: `docs/alteracoes/`
 
-## Licencas
+## Licenses
 
-- Codigo do projeto: MIT (`LICENSE`)
-- Structs e IDs NvAPI adaptados do LACT: MIT (`LICENSE-LACT`)
-- Headers NVKMS vendorizados de `NVIDIA/open-gpu-kernel-modules` (`580.196.11`): MIT (`LICENSE-NVIDIA-MIT`)
+- Project source code: MIT (`LICENSE`)
+- NvAPI structs and IDs adapted from LACT: MIT (`LICENSE-LACT`)
+- Vendored NVKMS headers from `NVIDIA/open-gpu-kernel-modules` (`580.196.11`): MIT (`LICENSE-NVIDIA-MIT`)
