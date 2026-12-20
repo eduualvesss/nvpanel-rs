@@ -34,7 +34,7 @@ nvml-wrapper = "0.13"
 libloading = "0.9"
 libc = "0.2"
 bindgen = "0.71"
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio", "fira-sans"] }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
