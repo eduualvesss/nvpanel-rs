@@ -8,14 +8,16 @@ publish = false
 
 [dependencies]
 nvpanel-core.workspace = true
-nvpanel-kde = { path = "../crates/nvpanel-kde" }
-nvpanel-ui = { path = "../crates/nvpanel-ui" }
-libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tokio.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+libloading.workspace = true
+nvpanel-kde = { path = "../crates/nvpanel-kde" }
+nvpanel-ui = { path = "../crates/nvpanel-ui" }
 
 [lints]
 workspace = true
