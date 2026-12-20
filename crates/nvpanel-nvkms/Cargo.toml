@@ -12,3 +12,6 @@ tracing.workspace = true
 
 [build-dependencies]
 bindgen.workspace = true
+
+[lints]
+workspace = true

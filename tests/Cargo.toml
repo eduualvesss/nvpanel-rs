@@ -1,0 +1,21 @@
+[package]
+name = "nvpanel-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nvpanel-core.workspace = true
+nvpanel-kde = { path = "../crates/nvpanel-kde" }
+nvpanel-ui = { path = "../crates/nvpanel-ui" }
+libloading.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

@@ -7,6 +7,7 @@ members = [
     "crates/nvpanel-kde",
     "crates/nvpanel-ui",
     "crates/nvpanel-cli",
+    "tests",
 ]
 
 [workspace.package]
@@ -34,6 +35,13 @@ libloading = "0.9"
 libc = "0.2"
 bindgen = "0.71"
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio", "fira-sans"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.dev]
 debug = "line-tables-only"

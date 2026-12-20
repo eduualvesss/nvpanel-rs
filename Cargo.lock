@@ -1846,10 +1846,26 @@ dependencies = [
  "libloading 0.9.1",
  "nvml-wrapper",
  "nvpanel-core",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
+name = "nvpanel-e2e"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.9.1",
+ "nvpanel-core",
+ "nvpanel-kde",
+ "nvpanel-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
  "zbus",
 ]
 

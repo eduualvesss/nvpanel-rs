@@ -4,6 +4,7 @@ use thiserror::Error;
 use zbus::zvariant::Type;
 
 pub mod cvt;
+pub mod dbus_contract;
 pub mod logs;
 pub mod recovery;
 
