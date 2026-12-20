@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="nvpanel">
+  <!-- Moldura externa dark-mode flat com cantos retos -->
+  <rect x="2" y="2" width="60" height="60" fill="#121417" stroke="#4A5566" stroke-width="2"/>
+  <!-- Painel interno -->
+  <rect x="8" y="8" width="48" height="48" fill="#181B20" stroke="#2E3540" stroke-width="1.5"/>
+  <!-- Barra superior de status -->
+  <rect x="8" y="8" width="48" height="10" fill="#20242B"/>
+  <rect x="13" y="11" width="12" height="4" fill="#5CB85C"/>
+  <rect x="41" y="12" width="10" height="2" fill="#4A5566"/>
+  <!-- Grade discreta de telemetria -->
+  <line x1="14" y1="30" x2="50" y2="30" stroke="#2E3540" stroke-width="1"/>
+  <line x1="14" y1="40" x2="50" y2="40" stroke="#2E3540" stroke-width="1"/>
+  <line x1="26" y1="22" x2="26" y2="50" stroke="#2E3540" stroke-width="1"/>
+  <line x1="38" y1="22" x2="38" y2="50" stroke="#2E3540" stroke-width="1"/>
+  <!-- Curva de controle plana com cantos retos -->
+  <polyline points="14,47 26,41 38,31 50,24" fill="none" stroke="#5CB85C" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"/>
+  <!-- Nos da curva -->
+  <rect x="12" y="45" width="4" height="4" fill="#E6E9EF"/>
+  <rect x="24" y="39" width="4" height="4" fill="#E6E9EF"/>
+  <rect x="36" y="29" width="4" height="4" fill="#E6E9EF"/>
+  <rect x="48" y="22" width="4" height="4" fill="#5CB85C"/>
+</svg>

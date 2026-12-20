@@ -8,6 +8,11 @@ use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if matches!(args.first().map(String::as_str), Some("--help") | Some("-h")) {
+        println!("Uso: nvpanel-run --profile <name> -- <cmd> [args...]");
+        return;
+    }
+
     let parsed = match parse_run_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {

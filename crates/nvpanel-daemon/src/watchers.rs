@@ -185,6 +185,17 @@ pub fn spawn_login1_resume_watcher(
     state: Arc<DaemonState>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    spawn_login1_resume_watcher_with_address(state, shutdown_rx, None)
+}
+
+/// Variante de `spawn_login1_resume_watcher` que aceita um endereco D-Bus explicito
+/// (`Some(addr)`) para testes de integracao em barramento privado efemero.
+/// Quando `system_bus_address` e `None`, conecta em `Connection::system()`.
+pub fn spawn_login1_resume_watcher_with_address(
+    state: Arc<DaemonState>,
+    shutdown_rx: watch::Receiver<bool>,
+    system_bus_address: Option<String>,
+) -> JoinHandle<()> {
     let runtime = state.runtime_handle();
     runtime.spawn(async move {
         let mut shutdown_rx = Some(shutdown_rx);
@@ -196,7 +207,12 @@ pub fn spawn_login1_resume_watcher(
                 break;
             }
 
-            let system_conn = match Connection::system().await {
+            let conn_result = match system_bus_address.as_deref() {
+                Some(addr) => zbus::connection::Builder::address(addr).build().await,
+                None => Connection::system().await,
+            };
+
+            let system_conn = match conn_result {
                 Ok(conn) => conn,
                 Err(err) => {
                     warn!(

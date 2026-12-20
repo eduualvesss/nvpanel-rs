@@ -874,4 +874,109 @@ mod tests {
             Err(IccError::NoPrivateDir)
         ));
     }
+
+    #[test]
+    fn rejects_out_of_range_calibration_and_unsafe_base_dir_without_creating_files() {
+        let out_of_range_cases = [
+            ColorCalibration {
+                brightness_milli: 501,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                brightness_milli: -501,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                contrast_milli: 499,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                contrast_milli: 2001,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                gamma_r_milli: 499,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                gamma_g_milli: 3001,
+                ..ColorCalibration::identity()
+            },
+            ColorCalibration {
+                gamma_b_milli: 0,
+                ..ColorCalibration::identity()
+            },
+        ];
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "nvpanel-icc-invalid-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = IccStore::new(base_dir.clone());
+
+        for bad in &out_of_range_cases {
+            assert!(matches!(
+                build_calibration_icc("DP-1", bad),
+                Err(IccError::Core(CoreError::InvalidColorCalibration(_)))
+            ));
+            assert!(matches!(
+                store.write_calibration_profile("DP-1", ColorProfileTarget::Sdr, bad),
+                Err(IccError::Core(CoreError::InvalidColorCalibration(_)))
+            ));
+        }
+        assert!(!base_dir.exists(), "nenhum diretorio deve ser criado em erro");
+
+        let unsafe_store = IccStore::new(PathBuf::from("/safe/../escape"));
+        assert!(matches!(
+            unsafe_store.write_calibration_profile(
+                "DP-1",
+                ColorProfileTarget::Sdr,
+                &ColorCalibration::identity()
+            ),
+            Err(IccError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
+    fn icc_store_writes_hdr_and_overwrites_atomically_without_tmp_residue() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nvpanel-icc-hdr-atomic-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = IccStore::new(temp_dir.clone());
+
+        let first_cal = ColorCalibration {
+            gamma_r_milli: 1200,
+            ..ColorCalibration::identity()
+        };
+        let second_cal = ColorCalibration {
+            gamma_b_milli: 1400,
+            ..ColorCalibration::identity()
+        };
+
+        let path1 = store
+            .write_calibration_profile("DP-1", ColorProfileTarget::Hdr, &first_cal)
+            .unwrap();
+        assert_eq!(path1.file_name().unwrap(), "DP-1_hdr.icc");
+        let bytes1 = fs::read(&path1).unwrap();
+
+        let path2 = store
+            .write_calibration_profile("DP-1", ColorProfileTarget::Hdr, &second_cal)
+            .unwrap();
+        assert_eq!(path1, path2);
+        let bytes2 = fs::read(&path2).unwrap();
+        assert_ne!(bytes1, bytes2);
+        verify_and_parse_icc_v2_4(&bytes2).unwrap();
+
+        let tmp_entries: Vec<_> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_entries.is_empty(), "residuo .tmp.* encontrado: {tmp_entries:?}");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

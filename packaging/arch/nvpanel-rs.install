@@ -1,0 +1,30 @@
+post_install() {
+  cat <<'EOF'
+==> nvpanel-rs instalado com sucesso.
+==> Ativacao manual dos servicos (nenhum servico foi iniciado automaticamente):
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now nvpanel-daemon.service
+    systemctl --user daemon-reload
+    systemctl --user enable --now nvpanel-kde.service
+==> Nota de seguranca ABI NVKMS:
+    Este build foi compilado contra os headers NVKMS 580.196.11.
+    Se o driver NVIDIA do sistema divergir, o Digital Vibrance degrada em modo seguro.
+    Para atualizar headers, execute scripts/revendor-nvidia-headers.sh <versao> <checkout> e recompile.
+==> Recuperacao de emergencia (modo seguro):
+    Adicione nvpanel.safe=1 na linha de parametros do kernel (systemd-boot ou GRUB)
+    ou execute: sudo /usr/bin/nvpanel-daemon --reset
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> nvpanel-rs atualizado.
+==> Caso os servicos ja estejam habilitados, recarregue e reinicie manualmente:
+    sudo systemctl daemon-reload
+    sudo systemctl restart nvpanel-daemon.service
+    systemctl --user daemon-reload
+    systemctl --user restart nvpanel-kde.service
+==> Lembrete: confirme compatibilidade entre o driver NVIDIA instalado e a ABI NVKMS 580.196.11.
+==> Em caso de instabilidade, use nvpanel.safe=1 no bootloader ou: sudo /usr/bin/nvpanel-daemon --reset
+EOF
+}

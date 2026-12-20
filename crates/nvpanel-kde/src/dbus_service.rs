@@ -2,7 +2,7 @@
 //! perfis ICC, calibracao de cor, rollback automatico de 15s e Digital Vibrance na sessao KDE.
 
 use crate::color::{ColorController, ColorError};
-use crate::color_state::{reapply_saved_vibrance, ColorStateError, ColorStateStore};
+use crate::color_state::{reapply_saved_vibrance_on, ColorStateError, ColorStateStore};
 use crate::icc::{IccError, IccStore};
 use crate::kscreen::{validate_mode_id, KScreenBridge, KScreenError};
 use crate::rollback::{DisplayRollbackManager, RevertPlan, RollbackError};
@@ -66,16 +66,20 @@ impl KdeState {
             .map_err(kscreen_err_to_fdo)?;
 
         if self.color.is_available() {
-            match self.color.get_all_vibrances() {
-                Ok(vibrances) => {
+            let color = Arc::clone(&self.color);
+            match self.runtime.spawn_blocking(move || color.get_all_vibrances()).await {
+                Ok(Ok(vibrances)) => {
                     for output in &mut outputs {
                         if let Some(&value) = vibrances.get(&output.name) {
                             output.vibrance = value;
                         }
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     debug!("falha ao ler Digital Vibrance em lote no NVKMS: {err}");
+                }
+                Err(err) => {
+                    debug!("task bloqueante de leitura NVKMS falhou: {err}");
                 }
             }
         }
@@ -248,9 +252,17 @@ impl KdeState {
             return Ok(String::new());
         }
 
+        let icc_store = Arc::clone(&self.icc_store);
+        let output_owned = output_name.to_owned();
         let generated_path = self
-            .icc_store
-            .write_calibration_profile(output_name, target, &calibration)
+            .runtime
+            .spawn_blocking(move || {
+                icc_store.write_calibration_profile(&output_owned, target, &calibration)
+            })
+            .await
+            .map_err(|err| {
+                fdo::Error::Failed(format!("falha interna ao gravar perfil ICC: {err}"))
+            })?
             .map_err(icc_err_to_fdo)?;
 
         let path_str = generated_path.to_str().ok_or_else(|| {
@@ -267,9 +279,14 @@ impl KdeState {
 
     pub async fn reapply_saved_color(&self) -> fdo::Result<u32> {
         let _guard = self.color_lock.lock().await;
-        reapply_saved_vibrance(&self.color_store, &self.bridge, &self.color)
-            .await
-            .map_err(color_state_err_to_fdo)
+        reapply_saved_vibrance_on(
+            &self.runtime,
+            Arc::clone(&self.color_store),
+            &self.bridge,
+            Arc::clone(&self.color),
+        )
+        .await
+        .map_err(color_state_err_to_fdo)
     }
 }
 

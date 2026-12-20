@@ -53,4 +53,19 @@ mod root_guard_tests {
             "Name:\tnvpanel-ui\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert!(!is_effective_root_status(normal_user));
     }
+
+    #[test]
+    fn handles_empty_malformed_and_saved_only_uid_status() {
+        assert!(!is_effective_root_status(""));
+        assert!(!is_effective_root_status("Name:\tnvpanel-ui\nState:\tS (sleeping)\n"));
+        assert!(!is_effective_root_status("Uid:\n"));
+        assert!(!is_effective_root_status("Uid:\t   \t\n"));
+        assert!(!is_effective_root_status("Uid:\tnot_a_number\talso_bad\n"));
+        assert!(!is_effective_root_status("Uid:\t00\t1000\t1000\t1000\n"));
+        assert!(!is_effective_root_status("Uid:\t1000\n"));
+        // Saved UID ou FS UID igual a 0 nao dispara falso positivo quando real e efetivo sao 1000
+        assert!(!is_effective_root_status("Uid:\t1000\t1000\t0\t0\n"));
+        // Prefixo diferente nao deve ser confundido com linha Uid:
+        assert!(!is_effective_root_status("X-Uid:\t0\t0\t0\t0\n"));
+    }
 }

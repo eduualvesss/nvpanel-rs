@@ -263,6 +263,88 @@ pub async fn reapply_saved_vibrance(
     Ok(reapplied)
 }
 
+/// Variante segura para `zruntime`: executa leitura do TOML e ioctls NVKMS
+/// dentro de `runtime.spawn_blocking`, mantendo apenas `bridge.list_outputs()`
+/// no caminho assincrono.
+pub async fn reapply_saved_vibrance_on(
+    runtime: &Handle,
+    store: Arc<ColorStateStore>,
+    bridge: &KScreenBridge,
+    color: Arc<ColorController>,
+) -> Result<u32, ColorStateError> {
+    let saved = runtime
+        .spawn_blocking(move || store.load())
+        .await
+        .map_err(|err| ColorStateError::ReapplyFailed {
+            attempted: 0,
+            last_error: format!("task de leitura do estado de cor falhou: {err}"),
+        })??;
+
+    if saved.vibrance.is_empty() {
+        return Ok(0);
+    }
+
+    if !color.is_available() {
+        warn!(
+            abi_status = %color.abi_status(),
+            "reaplicacao de Digital Vibrance ignorada: backend NVKMS indisponivel"
+        );
+        return Ok(0);
+    }
+
+    let outputs = bridge.list_outputs().await?;
+    let connected_names: HashSet<String> = outputs
+        .into_iter()
+        .filter(|out| out.connected)
+        .map(|out| out.name)
+        .collect();
+
+    runtime
+        .spawn_blocking(move || {
+            let mut attempted = 0u32;
+            let mut reapplied = 0u32;
+            let mut last_error: Option<String> = None;
+            for (output_name, value) in &saved.vibrance {
+                if !connected_names.contains(output_name) {
+                    debug!(
+                        output = %output_name,
+                        "saida salva nao esta conectada no momento; ignorando reaplicacao"
+                    );
+                    continue;
+                }
+
+                attempted += 1;
+                match color.set_vibrance(output_name, *value) {
+                    Ok(()) => {
+                        reapplied += 1;
+                    }
+                    Err(err) => {
+                        warn!(
+                            output = %output_name,
+                            value,
+                            "falha ao reaplicar Digital Vibrance salvo: {err}"
+                        );
+                        last_error = Some(err.to_string());
+                    }
+                }
+            }
+
+            if attempted > 0 && reapplied == 0 {
+                return Err(ColorStateError::ReapplyFailed {
+                    attempted,
+                    last_error: last_error.unwrap_or_else(|| String::from("erro desconhecido")),
+                });
+            }
+
+            Ok(reapplied)
+        })
+        .await
+        .map_err(|err| ColorStateError::ReapplyFailed {
+            attempted: 0,
+            last_error: format!("task de reaplicacao de Digital Vibrance falhou: {err}"),
+        })?
+}
+
 pub fn resolve_config_path_from_env(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,

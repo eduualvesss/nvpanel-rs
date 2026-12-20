@@ -12,6 +12,7 @@ use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::polkit::RealPolkitAuthorizer;
 use nvpanel_daemon::profiles::ProfileStore;
 use nvpanel_daemon::watchdog::{self, WatchdogConfig};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
@@ -39,41 +40,88 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
+/// Interpreta `/proc/self/status` em modo fail-closed: retorna `true` se o UID real
+/// ou efetivo for `0`, ou se a linha `Uid:` estiver ausente/ilegivel.
+fn is_effective_root_status(status: &str) -> bool {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        let mut uids = rest.split_whitespace();
+        let Some(real_uid) = uids.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return true;
+        };
+        let Some(effective_uid) = uids.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return true;
+        };
+        return real_uid == 0 || effective_uid == 0;
+    }
+    true
+}
+
+/// Resolve o caminho de `applying.lock` usado por `--reset`.
+/// Como root, ignora qualquer variavel de ambiente e usa sempre `DEFAULT_LOCK_PATH`.
+fn resolve_reset_lock_path(is_root: bool, env_override: Option<&str>) -> PathBuf {
+    if is_root {
+        return PathBuf::from(watchdog::DEFAULT_LOCK_PATH);
+    }
+    match env_override.map(str::trim) {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => PathBuf::from(watchdog::DEFAULT_LOCK_PATH),
+    }
+}
+
+/// Permite ignorar o reset fisico de GPU em testes automatizados somente quando
+/// o processo NAO esta rodando como root e `NVPANEL_TEST_SKIP_HW_RESET=1`.
+fn should_skip_hw_reset_for_test(is_root: bool, env_skip: Option<&str>) -> bool {
+    !is_root && env_skip == Some("1")
+}
+
 /// Modo `ExecStopPost` (`--reset`): restaura a GPU para stock e remove
 /// `/var/lib/nvpanel/applying.lock` sem subir o servidor D-Bus.
 fn run_reset_mode() {
-    let watchdog_cfg = WatchdogConfig::default();
+    let is_root = std::fs::read_to_string("/proc/self/status")
+        .map(|status| is_effective_root_status(&status))
+        .unwrap_or(true);
+    let env_lock_override = std::env::var("NVPANEL_TEST_LOCK_PATH").ok();
+    let env_skip_hw = std::env::var("NVPANEL_TEST_SKIP_HW_RESET").ok();
 
-    match RealGpuBackend::new(0) {
-        Ok(mut backend) => {
-            if let Err(err) = backend.reset_to_stock() {
-                error!("falha ao restaurar GPU para stock em --reset: {err}");
-            } else {
-                info!("GPU restaurada para stock via nvpanel-daemon --reset");
+    let lock_path = resolve_reset_lock_path(is_root, env_lock_override.as_deref());
+
+    if should_skip_hw_reset_for_test(is_root, env_skip_hw.as_deref()) {
+        info!("reset de hardware ignorado em modo de teste nao-root (NVPANEL_TEST_SKIP_HW_RESET=1)");
+    } else {
+        match RealGpuBackend::new(0) {
+            Ok(mut backend) => {
+                if let Err(err) = backend.reset_to_stock() {
+                    error!("falha ao restaurar GPU para stock em --reset: {err}");
+                } else {
+                    info!("GPU restaurada para stock via nvpanel-daemon --reset");
+                }
             }
-        }
-        Err(err) => {
-            error!("falha ao inicializar backend da GPU em --reset: {err}");
+            Err(err) => {
+                error!("falha ao inicializar backend da GPU em --reset: {err}");
+            }
         }
     }
 
     let service_result = std::env::var("SERVICE_RESULT").ok();
     if watchdog::should_clear_lock_on_reset(service_result.as_deref()) {
-        if let Err(err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
+        if let Err(err) = watchdog::release_apply_lock(&lock_path) {
             error!(
                 "falha ao remover lock {} em --reset: {err}",
-                watchdog_cfg.lock_path.display()
+                lock_path.display()
             );
         } else {
             info!(
                 "lock {} verificado/removido em --reset",
-                watchdog_cfg.lock_path.display()
+                lock_path.display()
             );
         }
     } else {
         warn!(
             service_result = ?service_result,
-            lock = %watchdog_cfg.lock_path.display(),
+            lock = %lock_path.display(),
             "preservando applying.lock apos encerramento anormal para ativar modo seguro no proximo start"
         );
     }
@@ -89,7 +137,8 @@ async fn run_daemon() -> Result<()> {
     let safe_mode_reason = boot_plan.safe_mode_reason;
 
     let backend = RealGpuBackend::new(0).context("falha ao inicializar RealGpuBackend na GPU 0")?;
-    let worker = HardwareWorkerHandle::spawn(backend);
+    let worker = HardwareWorkerHandle::try_spawn(backend)
+        .context("falha ao iniciar thread dedicada nvpanel-hw-worker")?;
 
     let vf_clock_divisor = match worker.read_vf_curve().await {
         Ok(reading) => reading.clock_domain_divisor,
@@ -199,4 +248,46 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_effective_root_status_is_fail_closed() {
+        assert!(!is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t1000\t1000\t1000\t1000\n"));
+        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t0\t0\t0\t0\n"));
+        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t1000\t0\t1000\t1000\n"));
+        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nUid:\t0\t1000\t1000\t1000\n"));
+        // Fail-closed quando ausente ou corrompido
+        assert!(is_effective_root_status(""));
+        assert!(is_effective_root_status("Name:\tnvpanel-daemon\nPid:\t42\n"));
+        assert!(is_effective_root_status("Uid:\tabc\t1000\n"));
+        assert!(is_effective_root_status("Uid:\t1000\n"));
+    }
+
+    #[test]
+    fn resolve_reset_lock_path_ignores_env_override_when_root() {
+        let default = PathBuf::from(watchdog::DEFAULT_LOCK_PATH);
+        assert_eq!(resolve_reset_lock_path(true, Some("/tmp/fake.lock")), default);
+        assert_eq!(resolve_reset_lock_path(true, None), default);
+        assert_eq!(resolve_reset_lock_path(false, None), default);
+        assert_eq!(resolve_reset_lock_path(false, Some("")), default);
+        assert_eq!(resolve_reset_lock_path(false, Some("   ")), default);
+        assert_eq!(
+            resolve_reset_lock_path(false, Some("/tmp/test-applying.lock")),
+            PathBuf::from("/tmp/test-applying.lock")
+        );
+    }
+
+    #[test]
+    fn should_skip_hw_reset_for_test_only_when_non_root_and_flag_is_one() {
+        assert!(!should_skip_hw_reset_for_test(true, Some("1")));
+        assert!(!should_skip_hw_reset_for_test(true, None));
+        assert!(!should_skip_hw_reset_for_test(false, None));
+        assert!(!should_skip_hw_reset_for_test(false, Some("0")));
+        assert!(!should_skip_hw_reset_for_test(false, Some("true")));
+        assert!(should_skip_hw_reset_for_test(false, Some("1")));
+    }
 }

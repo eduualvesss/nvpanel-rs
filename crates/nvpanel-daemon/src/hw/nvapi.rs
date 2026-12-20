@@ -688,4 +688,73 @@ mod tests {
         assert_eq!(pts[0].effective_freq_khz, 502);
         assert_eq!(pts[0].offset_khz, 1);
     }
+
+    #[test]
+    #[ignore = "sonda somente leitura contra libnvidia-api.so.1 real (executar manualmente com --ignored)"]
+    fn real_hardware_nvapi_vf_readonly_smoke_test() {
+        const {
+            assert!(!VF_WRITE_VALIDATED);
+        }
+
+        let reference_max_clock_khz = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
+            nvml.device_by_index(0)
+                .ok()
+                .and_then(|dev| {
+                    dev.max_clock_info(nvml_wrapper::enum_wrappers::device::Clock::Graphics)
+                        .ok()
+                })
+                .and_then(|mhz| mhz.checked_mul(1000))
+        });
+
+        let api = NvApi::new().expect("falha ao inicializar NvAPI em modo somente leitura");
+        assert!(api.gpu_count() >= 1, "nenhuma GPU fisica retornada pela NvAPI");
+
+        let reading = api
+            .read_vf_curve_with_reference(0, reference_max_clock_khz)
+            .expect("falha ao ler curva V/F via NvAPI");
+
+        println!(
+            "NVAPI READONLY SMOKE: gpus={} ref_max_khz={reference_max_clock_khz:?} divisor={}x pontos={}",
+            api.gpu_count(),
+            reading.clock_domain_divisor,
+            reading.points.len()
+        );
+        if let (Some(first), Some(last)) = (reading.points.first(), reading.points.last()) {
+            println!(
+                "NVAPI RANGE: idx {} ({:.2} mV, {} kHz) .. idx {} ({:.2} mV, {} kHz)",
+                first.index,
+                f64::from(first.voltage_uv) / 1000.0,
+                first.base_freq_khz,
+                last.index,
+                f64::from(last.voltage_uv) / 1000.0,
+                last.base_freq_khz
+            );
+        }
+
+        assert!(
+            matches!(reading.clock_domain_divisor, 1 | 2),
+            "divisor inesperado: {}",
+            reading.clock_domain_divisor
+        );
+        assert!(!reading.points.is_empty(), "curva V/F vazia");
+
+        let mut prev_idx: Option<u8> = None;
+        for point in &reading.points {
+            if let Some(prev) = prev_idx {
+                assert!(point.index > prev, "indices V/F fora de ordem crescente");
+            }
+            prev_idx = Some(point.index);
+            assert!(point.voltage_uv > 0, "tensao nula no ponto {}", point.index);
+            assert!(
+                point.base_freq_khz > 0,
+                "frequencia base nula no ponto {}",
+                point.index
+            );
+            assert!(
+                point.effective_freq_khz > 0,
+                "frequencia efetiva nula no ponto {}",
+                point.index
+            );
+        }
+    }
 }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=nvpanel
+GenericName=NVIDIA Control Panel
+Comment=Painel nativo Wayland para tuning de GPU NVIDIA, cor e display no KDE Plasma 6
+Exec=/usr/bin/nvpanel-ui
+Icon=nvpanel
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=nvidia;gpu;wayland;kde;vibrance;fan;
+StartupNotify=false

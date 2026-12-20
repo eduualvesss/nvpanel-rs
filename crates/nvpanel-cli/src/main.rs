@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use nvpanel_cli::display::{execute_display_command, parse_display_args};
 use nvpanel_cli::proxy::{connect_daemon, format_dbus_error};
 use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
+use nvpanel_cli::tools::{run_cvt_command, run_recovery_guide_command};
 
 fn daemon_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
     format_dbus_error(
@@ -33,6 +34,8 @@ async fn main() -> Result<()> {
             let code = execute_with_lease(&parsed).await?;
             std::process::exit(code);
         }
+        Some("cvt") => run_cvt_command(&args[1..]),
+        Some("recovery-guide") => run_recovery_guide_command(&args[1..]),
         Some("--help") | Some("-h") | Some("help") | None => {
             print_usage();
             Ok(())
@@ -67,6 +70,8 @@ fn print_usage() {
     println!("  nvpanel-cli display set-vibrance <output> <value>");
     println!("  nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]");
     println!("  nvpanel-cli display reapply-color");
+    println!("  nvpanel-cli cvt <width> <height> <refresh_hz> [--timing reduced|full]");
+    println!("  nvpanel-cli recovery-guide");
 }
 
 fn format_pstate(pstate: u8) -> String {

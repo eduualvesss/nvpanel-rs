@@ -1101,36 +1101,96 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_kscreen_runner_enforces_timeout_and_kills_stalled_process() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvpanel-kscreen-timeout-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let script = dir.join("slow-kscreen.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
         let runner = RealKScreenRunner::with_program_and_timeout(
-            &script,
+            "/bin/sh",
             Handle::current(),
             Duration::from_millis(100),
         );
 
         let started = std::time::Instant::now();
         let err = runner
-            .run(&[String::from("--json")])
+            .run(&[String::from("-c"), String::from("sleep 5")])
             .await
             .unwrap_err();
         let elapsed = started.elapsed();
 
-        assert!(matches!(err, KScreenError::Timeout { timeout_ms: 100, .. }));
+        assert!(
+            matches!(err, KScreenError::Timeout { timeout_ms: 100, .. }),
+            "esperado Timeout(100ms), obtido: {err:?}"
+        );
         assert!(
             elapsed < Duration::from_secs(2),
             "timeout demorou demais: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn strip_ansi_handles_osc_bel_and_st_and_command_failed_stderr() {
+        assert_eq!(strip_ansi("\x1b]0;title\x07hello\x1b[31m!\x1b[0m"), "hello!");
+        assert_eq!(strip_ansi("\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\"), "link");
+
+        let runner = MockKScreenRunner::new("{}");
+        *runner.fail_next_write.lock().unwrap() = true;
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        let err = bridge.apply_mode("DP-1", "2").await.unwrap_err();
+        match err {
+            KScreenError::CommandFailed { exit_code, stderr } => {
+                assert_eq!(exit_code, 1);
+                assert_eq!(stderr, "failed to apply output config");
+                assert!(!stderr.contains('\x1b'));
+            }
+            other => panic!("esperado CommandFailed, obtido: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_kscreen_runner_timeout_prevents_post_sleep_side_effect() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-kscreen-kill-proof-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("should-never-exist");
+        let runner = RealKScreenRunner::with_program_and_timeout(
+            "/bin/sh",
+            Handle::current(),
+            Duration::from_millis(80),
+        );
+
+        let err = runner
+            .run(&[
+                String::from("-c"),
+                format!("sleep 0.6; : > '{}'", marker.display()),
+            ])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, KScreenError::Timeout { timeout_ms: 80, .. }),
+            "esperado Timeout(80ms), obtido: {err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            !marker.exists(),
+            "processo filho nao foi encerrado por kill_on_drop(true)"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validate_icc_path_rejects_cr_control_char() {
+        let runner = MockKScreenRunner::new("{}");
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+        assert!(matches!(
+            bridge
+                .set_icc_profile("DP-1", ColorProfileTarget::Sdr, "/valid/bad\r.icc")
+                .await,
+            Err(KScreenError::InvalidIccPath(_))
+        ));
+        assert!(runner.calls().is_empty());
     }
 }

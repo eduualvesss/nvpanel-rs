@@ -312,7 +312,8 @@ async fn daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
     let lock_path = workdir.path().join("applying.lock");
 
     let (mock, hw_state) = IntegrationMockBackend::new();
-    let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+    let worker = HardwareWorkerHandle::try_spawn_with_interval(mock, Duration::from_secs(60))
+        .expect("falha ao iniciar thread dedicada nvpanel-hw-worker");
     let profiles = ProfileStore::new(
         workdir.path().join("profiles"),
         workdir.path().join("boot.toml"),

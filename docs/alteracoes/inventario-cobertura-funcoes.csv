@@ -1,0 +1,718 @@
+crate,arquivo,funcao,classificacao,teste_que_cobre
+nvpanel-cli,crates/nvpanel-cli/src/bin/nvpanel_run.rs,main,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::run_bin_help_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_display_args,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_add_mode,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_display_args)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_timing,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/tools.rs::parse_cvt_args_supports_reduced_full_decimals_and_help (via parse_cvt_args)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_set_icc,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_display_args)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_target_flag,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_calibrate)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_milli_i32,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_calibrate)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_milli_u32,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_calibrate)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,parse_calibrate,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands (via parse_display_args)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,default_color_source_label,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::default_color_source_label_distinguishes_sdr_srgb_from_hdr_edid
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,kde_dbus_err,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_service_unknown_prints_systemd_hint
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,execute_display_command,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/e2e_cli_kde.rs::e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,compare_mode_ids,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::sort_display_modes_orders_numerically_with_lexicographical_fallback (via sort_display_modes)
+nvpanel-cli,crates/nvpanel-cli/src/display.rs,sort_display_modes,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::sort_display_modes_orders_numerically_with_lexicographical_fallback
+nvpanel-cli,crates/nvpanel-cli/src/kde_proxy.rs,connect_kde,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/e2e_cli_kde.rs::e2e_cli_kde_display_list_vibrance_calibrate_and_reset_icc
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,daemon_dbus_err,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_service_unknown_prints_systemd_hint
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,main,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,print_usage,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,format_pstate,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,run_status,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,run_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args (via main)
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,run_profiles,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,run_leases,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args (via main)
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,run_reset,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/proxy.rs,connect_daemon,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/proxy.rs,format_dbus_error,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/proxy.rs::format_dbus_error_adds_systemd_hint_for_service_unknown
+nvpanel-cli,crates/nvpanel-cli/src/runner.rs,parse_run_args,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/runner.rs::parse_run_args_accepts_profile_and_command
+nvpanel-cli,crates/nvpanel-cli/src/runner.rs,run_with_lease_lifecycle,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/runner.rs::lease_lifecycle_acquires_before_spawn_and_releases_on_success_or_spawn_error
+nvpanel-cli,crates/nvpanel-cli/src/runner.rs,execute_with_lease,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_nvpanel_run_acquires_propagates_exit_code_and_releases
+nvpanel-cli,crates/nvpanel-cli/src/tools.rs,parse_timing,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/tools.rs::parse_cvt_args_supports_reduced_full_decimals_and_help (via parse_cvt_args)
+nvpanel-cli,crates/nvpanel-cli/src/tools.rs,parse_cvt_args,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/tools.rs::parse_cvt_args_supports_reduced_full_decimals_and_help
+nvpanel-cli,crates/nvpanel-cli/src/tools.rs,format_cvt_preview,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/tools.rs::format_cvt_preview_contains_expected_fields_without_forbidden_chars
+nvpanel-cli,crates/nvpanel-cli/src/tools.rs,run_cvt_command,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/tools.rs,run_recovery_guide_command,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,parse_decimal_to_milli,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::parse_decimal_to_milli_exhaustive_edge_cases
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,parse_hz_to_mhz,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::parse_hz_to_mhz_fractional_and_invalid_edge_cases
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,aspect_vsync_lines,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::aspect_vsync_lines_covers_all_standard_ratios
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,checked_floor_u32,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::checked_floor_helpers_reject_nan_inf_negative_and_overflow
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,checked_floor_u64,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::checked_floor_helpers_reject_nan_inf_negative_and_overflow
+nvpanel-core,crates/nvpanel-core/src/cvt.rs,compute_cvt_timing,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::compute_cvt_timing_fractional_refresh_rates_reduced_and_full
+nvpanel-core,crates/nvpanel-core/src/lib.rs,CoreMode::serialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,Deserialize::deserialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_dbus_wire_roundtrip_matches_u8_enum_signatures
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::expecting,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_str,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_u64,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_i64,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,CoreTuning::default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_accepts_valid_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,FanMode::serialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,Deserialize::deserialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_dbus_wire_roundtrip_matches_u8_enum_signatures
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::expecting,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_str,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_u64,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serde::visit_i64,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,FanTarget::default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_accepts_valid_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,FanCurveConfig::default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_accepts_valid_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,validate_profile_name,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::validate_profile_name_edge_cases
+nvpanel-core,crates/nvpanel-core/src/lib.rs,FanCurveConfig::validate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_rejects_empty_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,FanCurveConfig::interpolate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_interpolate_covers_clamping_linear_hysteresis_and_critical
+nvpanel-core,crates/nvpanel-core/src/lib.rs,GpuProfile::default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_accepts_valid_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,GpuProfile::stock_default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,GpuProfile::validate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_rejects_empty_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,GpuProfile::to_toml_string,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,GpuProfile::from_toml_str,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,validate_output_name,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::validate_output_name_rejects_leading_hyphen_and_underscore
+nvpanel-core,crates/nvpanel-core/src/lib.rs,validate_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::vibrance_validation_checks_bounds
+nvpanel-core,crates/nvpanel-core/src/lib.rs,TimingStandard::as_kscreen_str,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::display_and_color_types_have_valid_dbus_signatures_and_roundtrip
+nvpanel-core,crates/nvpanel-core/src/lib.rs,u8::from,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::checked_floor_helpers_reject_nan_inf_negative_and_overflow
+nvpanel-core,crates/nvpanel-core/src/lib.rs,TimingStandard::try_from,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,u8::from,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/cvt.rs::checked_floor_helpers_reject_nan_inf_negative_and_overflow
+nvpanel-core,crates/nvpanel-core/src/lib.rs,ColorProfileTarget::try_from,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enum_codecs_and_invalid_wire_values
+nvpanel-core,crates/nvpanel-core/src/lib.rs,ColorCalibration::default,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_accepts_valid_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,ColorCalibration::identity,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::color_calibration_signature_roundtrip_and_bounds
+nvpanel-core,crates/nvpanel-core/src/lib.rs,ColorCalibration::is_identity,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::color_calibration_signature_roundtrip_and_bounds
+nvpanel-core,crates/nvpanel-core/src/lib.rs,ColorCalibration::validate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_rejects_empty_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,validate_custom_mode_params,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::validators_and_color_calibration_identity_edge_cases
+nvpanel-core,crates/nvpanel-core/src/lib.rs,CustomModeRequest::validate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_rejects_empty_curve
+nvpanel-core,crates/nvpanel-core/src/lib.rs,PendingDisplayChange::none,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::display_and_color_types_have_valid_dbus_signatures_and_roundtrip
+nvpanel-core,crates/nvpanel-core/src/lib.rs,enforce_monotonic_vf,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::enforce_monotonic_vf_handles_empty_slice
+nvpanel-core,crates/nvpanel-core/src/lib.rs,serialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,deserialize,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_dbus_wire_roundtrip_matches_u8_enum_signatures
+nvpanel-core,crates/nvpanel-core/src/lib.rs,Visitor::expecting,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/lib.rs,Visitor::visit_map,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::gpu_profile_toml_roundtrip_and_validation
+nvpanel-core,crates/nvpanel-core/src/recovery.rs,bootloader_recovery_sections,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::bootloader_recovery_guide_contains_required_instructions_and_no_forbidden_chars
+nvpanel-core,crates/nvpanel-core/src/recovery.rs,bootloader_recovery_guide,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::bootloader_recovery_guide_contains_required_instructions_and_no_forbidden_chars
+nvpanel-core,crates/nvpanel-core/src/recovery.rs,bootloader_recovery_summary,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::bootloader_recovery_guide_contains_required_instructions_and_no_forbidden_chars
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::runtime_handle,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false (via spawn_login1_resume_watcher_with_address)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::schedule_boot_lock_release,PARCIAL,
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::invalidate_read_cache,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::reset_to_stock_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_diagnostics,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::list_profiles,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::get_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::list_leases,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::apply_profile_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::apply_saved_profile_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::apply_profile_authorized,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::apply_profile_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::reset_to_stock_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::save_profile_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::delete_profile_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::set_boot_profile_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::acquire_lease_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::release_lease_as,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::apply_profile_updates_base_without_overriding_active_lease_until_release
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::handle_system_resume,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::handle_system_resume_reapplies_effective_profile_and_rewrites_fan_curve
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::handle_name_owner_changed,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::handle_name_owner_changed_cleans_disconnected_client_leases_and_restores_previous
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonState::authorize,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::polkit_wire_authorized
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,DaemonService::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::get_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::get_diagnostics,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::get_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::list_profiles,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::get_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::get_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::list_leases,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::apply_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::apply_saved_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::reset_to_stock,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::save_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::delete_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::set_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::acquire_lease,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,[zbus] DaemonService::release_lease,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,resolve_sender_pid,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic (via [zbus] DaemonService::acquire_lease)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,extract_sender,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure (via [zbus] DaemonService::apply_profile)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,validate_profile_before_apply,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::acquire_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,validate_profile_against_limits,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::set_boot_profile_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,is_mode_world_rw_char,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::is_mode_world_rw_char_checks_char_device_and_world_rw_bits
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,is_nvkms_device_accessible,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation (via DaemonState::get_diagnostics)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,lock_poisoned_err,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation (via DaemonState::get_telemetry)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,polkit_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::polkit_wire_authorized (via DaemonState::authorize)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,core_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::save_profile_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,watchdog_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::acquire_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,lease_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::acquire_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,profile_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::list_profiles)
+nvpanel-daemon,crates/nvpanel-daemon/src/dbus_service.rs,hw_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation (via DaemonState::get_telemetry)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::new,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::gpu_count,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::read_vf_curve,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::read_vf_curve_with_reference,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::enum_physical_gpus,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::clock_client_clk_vf_points_get_info,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::clock_client_clk_vf_points_get_status,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::physical_gpu_query,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,NvApi::drop,HARDWARE_SO_ONLY,chamada NvAPI FFI real (libnvidia-api.so.1); smoke test real permanece #[ignore]
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,resolve_interface,HARDWARE_SO_ONLY,FFI nvapi_QueryInterface real sobre libnvidia-api.so.1
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,check_status,HARDWARE_SO_ONLY,helper de status FFI NvAPI real (usado apenas por NvApi)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,is_mask_bit_set,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::extract_vf_points_filters_mask_voltage_based_and_kind (via extract_vf_points)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,detect_clock_domain_divisor,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::normalizes_pascal_gpc2clk_with_divisor_2 (via extract_normalized_vf_curve)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,normalize_vf_points,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::normalize_vf_points_computes_offset_from_raw_diff_before_division
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,extract_normalized_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::normalizes_pascal_gpc2clk_with_divisor_2
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,extract_vf_points,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::extract_vf_points_filters_mask_voltage_based_and_kind
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,ClockClientClkVfPointsStatusV3::new_boxed,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::boxed_constructors_set_expected_versions
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,ClockClientClkVfPointsInfoV1::new_boxed,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::boxed_constructors_set_expected_versions
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvapi.rs,make_version,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/nvapi.rs::boxed_constructors_set_expected_versions (via ClockClientClkVfPointsStatusV3::new_boxed)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::new,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::has_nvapi,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::device,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,read_sysfs_bool,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,pstate_to_u8,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,arch_supports_locked_clocks,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::read_telemetry,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::read_limits,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::read_vf_curve,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::snapshot,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::set_power_limit_mw,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::set_core_offset_mhz,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::set_mem_offset_mhz,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::set_fan_manual,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::set_fan_auto,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::restore_snapshot,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/nvml.rs,RealGpuBackend::reset_to_stock,HARDWARE_SO_ONLY,chamada NVML real (libnvidia-ml.so.1) na GPU fisica; proibido em CI automatico
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::try_spawn,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset (via try_spawn_with_interval)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::try_spawn_with_interval,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/cache_perf_measure.rs::measure_telemetry_cache_hit_allocations_and_latency
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::spawn_with_interval,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::send_read_command,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::fan_loop_executes_without_starvation_under_continuous_telemetry_flood (via HardwareWorkerHandle::read_telemetry)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::send_control_command,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure (via HardwareWorkerHandle::apply_profile)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::read_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::fan_loop_executes_without_starvation_under_continuous_telemetry_flood
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::read_limits,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation (via DaemonState::get_diagnostics)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::read_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::read_cache_serves_within_ttl_and_invalidates_immediately_on_mutation (via DaemonState::get_diagnostics)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::apply_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::reapply_after_resume,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::handle_system_resume_reapplies_effective_profile_and_rewrites_fan_curve (via DaemonState::handle_system_resume)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::reset_to_stock,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,HardwareWorkerHandle::shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,run_worker_loop,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/cache_perf_measure.rs::measure_telemetry_cache_hit_allocations_and_latency (via HardwareWorkerHandle::try_spawn_with_interval)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,safe_shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/cache_perf_measure.rs::measure_telemetry_cache_hit_allocations_and_latency (via run_worker_loop)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,apply_profile_atomic,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/cache_perf_measure.rs::measure_telemetry_cache_hit_allocations_and_latency (via run_worker_loop)
+nvpanel-daemon,crates/nvpanel-daemon/src/hw/worker.rs,step_fan_curve,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::fan_loop_failsafe_falls_back_to_fan_auto_when_manual_100_fails
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::with_limits,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via LeaseManager::new)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::max_leases_per_owner,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::enforces_per_owner_and_total_lease_limits_against_dos
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::max_total_leases,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::enforces_per_owner_and_total_lease_limits_against_dos
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::set_base_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::apply_profile_authorized)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::clear_and_set_base,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::reset_to_stock_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::base_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::apply_profile_updates_base_without_overriding_active_lease_until_release
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::acquire,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::release_by_id,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::stack_handles_intermediate_release_disconnect_and_base_fallback
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::take_by_id,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::apply_profile_updates_base_without_overriding_active_lease_until_release (via DaemonState::release_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::restore_removed,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::apply_profile_updates_base_without_overriding_active_lease_until_release (via DaemonState::release_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::force_release_by_id,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::acquire_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::release_all_for_owner,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::stack_handles_intermediate_release_disconnect_and_base_fallback
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::list,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::stack_handles_intermediate_release_disconnect_and_base_fallback
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::len,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::acquire_lease_applies_saved_profile_and_rolls_back_stack_on_hw_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::is_empty,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/leases.rs,LeaseManager::effective_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::stack_handles_intermediate_release_disconnect_and_base_fallback
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,main,HARDWARE_SO_ONLY,entrypoint CLI do daemon; submodo --reset coberto em daemon_reset_subprocess
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,init_tracing,HARDWARE_SO_ONLY,inicializacao global de subscriber de logs
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,is_effective_root_status,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/main.rs::is_effective_root_status_is_fail_closed
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,resolve_reset_lock_path,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/main.rs::resolve_reset_lock_path_ignores_env_override_when_root
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,should_skip_hw_reset_for_test,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/main.rs::should_skip_hw_reset_for_test_only_when_non_root_and_flag_is_one
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,run_reset_mode,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/daemon_reset_subprocess.rs::daemon_bin_reset_clears_lock_on_success_and_preserves_on_crash_service_result
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,run_daemon,HARDWARE_SO_ONLY,entrypoint de servico systemd root com RealGpuBackend e System D-Bus
+nvpanel-daemon,crates/nvpanel-daemon/src/main.rs,wait_for_shutdown_signal,HARDWARE_SO_ONLY,listener POSIX SIGTERM/SIGINT do daemon systemd
+nvpanel-daemon,crates/nvpanel-daemon/src/polkit.rs,RealPolkitAuthorizer::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/polkit.rs,RealPolkitAuthorizer::authorize,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::polkit_wire_authorized
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,validate_profile_name,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/profiles.rs::blocks_path_traversal_and_invalid_profile_names
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::default,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::profile_path,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::fan_loop_executes_without_starvation_under_continuous_telemetry_flood (via ProfileStore::load)
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::list,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/leases.rs::stack_handles_intermediate_release_disconnect_and_base_fallback
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::load,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::fan_loop_executes_without_starvation_under_continuous_telemetry_flood
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::save,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::delete,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::load_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/profiles.rs::atomic_save_load_list_delete_and_boot_profile
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,ProfileStore::save_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/profiles.rs::atomic_save_load_list_delete_and_boot_profile
+nvpanel-daemon,crates/nvpanel-daemon/src/profiles.rs,atomic_write_string,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via ProfileStore::save)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,WatchdogConfig::default,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/hw/worker.rs::apply_profile_rolls_back_atomically_on_mem_offset_failure
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,resolve_boot_startup,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::orphan_applying_lock_activates_safe_mode_and_archives_lock_before_boot_profile
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,should_clear_lock_on_reset,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::should_clear_lock_on_reset_only_for_clean_exit_or_manual_invocation
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,cmdline_has_safe_mode,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::cmdline_parser_detects_exact_safe_mode_token
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,evaluate_boot_safety,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::evaluate_boot_safety_handles_normal_cmdline_and_stale_lock
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,acquire_apply_lock,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::evaluate_boot_safety_handles_normal_cmdline_and_stale_lock
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,release_apply_lock,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::schedule_lock_release_removes_lock_after_window
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,ApplyLockCoordinator::new,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,ApplyLockCoordinator::cancel_pending,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via ApplyLockCoordinator::acquire)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,ApplyLockCoordinator::acquire,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,ApplyLockCoordinator::release_now,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::reset_to_stock_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,ApplyLockCoordinator::schedule_release,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via DaemonState::acquire_lease_as)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,schedule_lock_release_on,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::schedule_lock_release_on_removes_lock_from_non_tokio_thread_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/watchdog.rs,schedule_lock_release,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchdog.rs::schedule_lock_release_removes_lock_after_window
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,should_reapply_on_prepare_for_sleep,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchers.rs::prepare_for_sleep_triggers_only_on_resume
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,next_backoff,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/watchers.rs::backoff_doubles_and_caps_at_max
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,sleep_or_shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,is_shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false (via spawn_login1_resume_watcher_with_address)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,wait_for_shutdown_change,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false (via spawn_login1_resume_watcher_with_address)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,spawn_name_owner_watcher,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,spawn_name_owner_watcher_with_shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::name_owner_changed_wire_cleans_lease_on_abrupt_client_disconnect
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,spawn_name_owner_watcher_inner,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic (via spawn_name_owner_watcher)
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,spawn_login1_resume_watcher,HARDWARE_SO_ONLY,wrapper fino para Connection::system() do host
+nvpanel-daemon,crates/nvpanel-daemon/src/watchers.rs,spawn_login1_resume_watcher_with_address,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/wire_polkit_and_watchers.rs::login1_wire_prepare_for_sleep_ignores_true_and_reapplies_on_false
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::probe_or_fallback,HARDWARE_SO_ONLY,probe real de /dev/nvidia-modeset (ABI 580.196.11)
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::from_probe_failure,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::from_client,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::is_available,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::abi_status,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::driver_version,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::get_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::get_all_vibrances,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_propagates_ioctl_and_abi_errors_and_batches_get_all_vibrances
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,RealNvkmsBackend::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::is_available,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::abi_status,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::driver_version,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::get_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::get_all_vibrances,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_propagates_ioctl_and_abi_errors_and_batches_get_all_vibrances
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,StubNvkmsBackend::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::is_available,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::abi_status,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::driver_version,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::get_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::get_all_vibrances,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_propagates_ioctl_and_abi_errors_and_batches_get_all_vibrances
+nvpanel-kde,crates/nvpanel-kde/src/color.rs,ColorController::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,PersistedColorState::validate,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::fan_curve_validate_rejects_empty_curve
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::default_path,HARDWARE_SO_ONLY,resolve $XDG_CONFIG_HOME/nvpanel (proibido ler ~/.config/nvpanel em teste automatico)
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::path,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::color_state_store_roundtrip_validation_and_missing_file_behavior
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::exists,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::color_state_store_roundtrip_validation_and_missing_file_behavior
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::load,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::color_state_store_roundtrip_validation_and_missing_file_behavior
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::save,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::set_output_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::color_state_store_roundtrip_validation_and_missing_file_behavior
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::load_unlocked,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::color_state_store_roundtrip_validation_and_missing_file_behavior (via ColorStateStore::load)
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,ColorStateStore::save_unlocked,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/src/dbus_service.rs::polkit_denial_blocks_all_mutating_methods_without_side_effects (via ColorStateStore::save)
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,reapply_saved_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::reapply_saved_vibrance_applies_only_to_connected_outputs_and_handles_unavailable_backend
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,reapply_saved_vibrance_on,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color (via KdeState::reapply_saved_color)
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,resolve_config_path_from_env,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::resolve_config_path_from_env_uses_private_dirs_and_never_falls_back_to_tmp
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,DebouncedReapplier::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,DebouncedReapplier::for_kde,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/wire_login1_kde.rs::kde_login1_wire_prepare_for_sleep_triggers_debounced_color_reapply
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,DebouncedReapplier::trigger,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::debounced_reapplier_coalesces_burst_even_from_non_tokio_thread
+nvpanel-kde,crates/nvpanel-kde/src/color_state.rs,DebouncedReapplier::cancel,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::debounced_reapplier_coalesces_burst_even_from_non_tokio_thread
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::runtime,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::debounced_reapplier_coalesces_burst_even_from_non_tokio_thread
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::with_session_type,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::list_outputs,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::get_diagnostics,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_integrates_vibrance_backend_and_diagnostics
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::get_pending_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::add_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::remove_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::apply_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::confirm_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/dbus_zruntime_integration.rs::kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::revert_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/dbus_zruntime_integration.rs::kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::set_icc_profile,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::icc_store_writes_atomically_and_is_accepted_by_kscreen_bridge
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::apply_color_calibration,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeState::reapply_saved_color,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,KdeService::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::list_outputs,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::get_diagnostics,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_integrates_vibrance_backend_and_diagnostics
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::get_pending_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::add_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::remove_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::apply_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::confirm_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/dbus_zruntime_integration.rs::kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::revert_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/dbus_zruntime_integration.rs::kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::set_icc_profile,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::icc_store_writes_atomically_and_is_accepted_by_kscreen_bridge
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::apply_color_calibration,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,[zbus] KdeService::reapply_saved_color,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,kscreen_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output (via KdeState::list_outputs)
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,rollback_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts (via KdeState::apply_mode)
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,color_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch (via KdeState::set_vibrance)
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,icc_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color (via KdeState::apply_color_calibration)
+nvpanel-kde,crates/nvpanel-kde/src/dbus_service.rs,color_state_err_to_fdo,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_color_calibration_and_reapply_saved_color (via KdeState::reapply_saved_color)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_calibration_icc,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,align_up_4,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,pad_to_4,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,f64_to_s15fixed16,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_xyz_tag)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_xyz_tag,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_text_tag,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_text_description_tag,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_srgb_trc_tag,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,build_vcgt_tag,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::build_calibration_icc_produces_valid_v2_4_structure_and_d50_primaries (via build_calibration_icc)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,IccStore::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,IccStore::default_dir,HARDWARE_SO_ONLY,resolve $XDG_DATA_HOME/nvpanel/icc (proibido ler ~/.local/share/nvpanel em teste automatico)
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,IccStore::base_dir,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::rejects_out_of_range_calibration_and_unsafe_base_dir_without_creating_files
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,IccStore::write_calibration_profile,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::icc_store_writes_atomically_and_is_accepted_by_kscreen_bridge
+nvpanel-kde,crates/nvpanel-kde/src/icc.rs,resolve_icc_dir_from_env,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::resolve_icc_dir_from_env_uses_private_dirs_and_never_falls_back_to_tmp
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::with_program,COBERTA_POR_INSPECAO,crates/nvpanel-kde/tests/dbus_zruntime_integration.rs::kde_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::with_program_and_timeout,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::real_kscreen_runner_enforces_timeout_and_kills_stalled_process
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::exec_command,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::real_kscreen_runner_executes_from_non_tokio_thread_without_panic
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::run,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color_state.rs::resolve_config_path_from_env_uses_private_dirs_and_never_falls_back_to_tmp
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,RealKScreenRunner::is_available,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,find_executable_in_path,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch (via RealKScreenRunner::is_available)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,strip_ansi,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::strip_ansi_handles_osc_bel_and_st_and_command_failed_stderr
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,validate_mode_id,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts (via KScreenBridge::apply_mode)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,default_regular_file_checker,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable (via KScreenBridge::new)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::with_file_checker,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::is_available,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_on_abi_mismatch
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::list_outputs,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::add_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::remove_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/kscreen.rs::generates_exact_kscreen_cli_arguments_for_modes_and_icc
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::apply_mode,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::set_icc_profile,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::icc_store_writes_atomically_and_is_accepted_by_kscreen_bridge
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::validate_icc_path,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/icc.rs::icc_store_writes_atomically_and_is_accepted_by_kscreen_bridge (via KScreenBridge::set_icc_profile)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,KScreenBridge::exec_checked,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output (via KScreenBridge::list_outputs)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,parse_kscreen_outputs,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output (via KScreenBridge::list_outputs)
+nvpanel-kde,crates/nvpanel-kde/src/kscreen.rs,matches_custom_mode_list,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output (via parse_kscreen_outputs)
+nvpanel-kde,crates/nvpanel-kde/src/main.rs,main,HARDWARE_SO_ONLY,entrypoint de servico systemd --user com KdeService e watchers reais
+nvpanel-kde,crates/nvpanel-kde/src/main.rs,init_tracing,HARDWARE_SO_ONLY,entrypoint de servico systemd --user com KdeService e watchers reais
+nvpanel-kde,crates/nvpanel-kde/src/main.rs,wait_for_shutdown_signal,HARDWARE_SO_ONLY,entrypoint de servico systemd --user com KdeService e watchers reais
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::new,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/color.rs::real_nvkms_backend_degrades_safely_when_device_unavailable
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::with_default_timeout,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/rollback.rs::default_timeout_is_15_seconds_and_expiry_timestamp_is_consistent
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::timeout,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::pending,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/dbus_service.rs::kde_state_apply_mode_arms_rollback_rejects_second_and_auto_reverts
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::arm,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/rollback.rs::automatic_rollback_reverts_previous_mode_when_timer_expires
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::confirm,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/rollback.rs::confirm_cancels_timer_and_rejects_invalid_token_and_concurrent_changes
+nvpanel-kde,crates/nvpanel-kde/src/rollback.rs,DisplayRollbackManager::revert_now,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/rollback.rs::revert_now_reverts_immediately_and_prevents_duplicate_timer_revert
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,is_netlink_enobufs,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::is_netlink_enobufs_classifies_only_enobufs_errors
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,next_backoff,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,sleep_or_shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,is_drm_reapply_uevent,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::is_drm_reapply_uevent_accepts_drm_change_and_hotplug
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,should_reapply_on_prepare_for_sleep,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::prepare_for_sleep_only_triggers_on_resume
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,WatcherHandles::shutdown,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::watcher_sleep_or_shutdown_exits_promptly_on_shutdown_signal
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,spawn_watchers,HARDWARE_SO_ONLY,inicia watchers netlink+login1 reais no daemon KDE
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,spawn_drm_uevent_watcher,HARDWARE_SO_ONLY,loop AsyncFd sobre socket netlink real do kernel Linux
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,open_drm_netlink_socket,HARDWARE_SO_ONLY,"syscall socket(AF_NETLINK, NETLINK_KOBJECT_UEVENT) real do kernel Linux"
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,recv_uevent_packet,HARDWARE_SO_ONLY,recv() real em socket netlink do kernel Linux
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,spawn_login1_sleep_watcher_with_address,COBERTA_POR_INSPECAO,crates/nvpanel-kde/src/watchers.rs::login1_watcher_with_unreachable_address_backs_off_and_shuts_down_cleanly
+nvpanel-kde,crates/nvpanel-kde/src/watchers.rs,spawn_login1_sleep_watcher,HARDWARE_SO_ONLY,wrapper fino para Connection::system() do host
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,parse_nvidia_version_file,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_nvidia_version_file_supports_proprietary_and_open_formats
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,is_driver_version_token,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_nvidia_version_file_supports_proprietary_and_open_formats (via parse_nvidia_version_file)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,read_active_driver_version,HARDWARE_SO_ONLY,leitura real de /proc/driver/nvidia/version
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,read_active_driver_version_from,PARCIAL,
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,verify_driver_abi,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::verify_driver_abi_requires_exact_version_match
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,encode_build_version_string,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::encode_build_version_string_always_uses_compiled_constant_nul_terminated
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,parse_gpu_information_minor,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::parse_gpu_information_minor_extracts_non_excluded_gpu
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,discover_rm_device_ids,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::real_hardware_readonly_probe_smoke_test (via NvkmsClient::open)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,discover_rm_device_ids_from_dir,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::discover_rm_device_ids_from_dir_filters_excluded_and_falls_back_to_zero
+nvpanel-nvkms,crates/nvpanel-nvkms/src/abi.rs,validate_output_name,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/lib.rs::validate_output_name_rejects_leading_hyphen_and_underscore
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsProbeResult::is_ok,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/abi.rs::verify_driver_abi_requires_exact_version_match
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::capabilities,PARCIAL,
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::probe_and_open,HARDWARE_SO_ONLY,abertura real de /dev/nvidia-modeset
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::probe,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::real_hardware_readonly_probe_smoke_test
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::open,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::real_hardware_readonly_probe_smoke_test
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::with_transport,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::list_displays,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::get_digital_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,NvkmsClient::set_digital_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,enumerate_device_displays,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via NvkmsClient::list_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,query_dpy_static_data,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,query_dpy_attribute_value,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,query_dpy_attribute_valid_values,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via NvkmsClient::set_digital_vibrance)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,connector_type_to_drm_prefix,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::connector_type_mapping_matches_drm_conventions
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,nvkms_connector_type_name,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,iter_dpy_id_list,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,c_char_array_to_string,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via query_dpy_static_data)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,parse_color_range,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/client.rs,parse_color_space,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via enumerate_device_displays)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,zeroed_box,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via DeviceGuard::alloc)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,ioctl_typed,HARDWARE_SO_ONLY,syscall ioctl real sobre /dev/nvidia-modeset
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,RealNvkmsDevice::open,HARDWARE_SO_ONLY,abertura real de /dev/nvidia-modeset
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,RealNvkmsDevice::open_path_after_abi_check,HARDWARE_SO_ONLY,abertura real de /dev/nvidia-modeset
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,RealNvkmsDevice::ioctl_raw,HARDWARE_SO_ONLY,syscall ioctl real sobre /dev/nvidia-modeset
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,DeviceGuard::alloc,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,DeviceGuard::device_handle,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via DeviceGuard::alloc)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,DeviceGuard::disp_handles,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via DeviceGuard::alloc)
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,DeviceGuard::drop,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/dbus_zruntime_integration.rs::daemon_service_executes_all_methods_on_real_zbus_zruntime_without_panic
+nvpanel-nvkms,crates/nvpanel-nvkms/src/ioctl.rs,alloc_status_reason,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::mock_transport_runs_full_flow_and_always_calls_free_device_on_drop (via DeviceGuard::alloc)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Tab::label,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,ServiceStatus::short_label,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via NvPanelApp::view_sidebar)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,TimingChoice::into_core,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::custom_mode_form_converts_hz_to_mhz_and_validates (via CustomModeForm::build_request)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,TimingChoice::fmt,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (Display trait em view)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CustomModeForm::default,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CustomModeForm::build_request,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::custom_mode_form_converts_hz_to_mhz_and_validates
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CustomModeForm::parse_remove_index,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,parse_hz_to_mhz,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::parse_hz_to_mhz_handles_exact_decimals_pt_br_rounding_and_invalid_inputs
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CalibrationForm::default,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CalibrationForm::reset_identity,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,CalibrationForm::to_color_calibration,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SelectTab,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReconnectAll,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReconnectDaemon,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::daemon_epoch_discards_stale_responses_after_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReconnectKde,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::kde_epoch_discards_stale_kde_snapshot_and_pending_sync_after_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ToggleTelemetryPause,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RefreshTelemetryNow,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::Tick,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::DaemonSnapshotLoaded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::TelemetryLoaded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::KdeSnapshotLoaded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PendingChangeSynced,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::pending_sync_inflight_guard_and_offline_transition_on_error
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReloadOutputs,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SelectOutput,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SelectMode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ApplySelectedMode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ModeApplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ConfirmPendingChange,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PendingChangeConfirmed,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RevertPendingChange,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PendingChangeReverted,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomWidthChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomHeightChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomRefreshChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomTimingSelected,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::AddCustomMode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomModeAdded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RemoveCustomIndexChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RemoveCustomMode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CustomModeRemoved,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::VibranceChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::vibrance_percent_is_monotonic_across_full_range_and_slider_drag_is_local_only
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ApplyVibrance,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::vibrance_revision_prevents_stale_apply_from_overwriting_newer_slider_drag
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ResetVibrance,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::kde_snapshot_after_vibrance_apply_does_not_clobber_newer_slider_drag
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::VibranceApplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::vibrance_revision_prevents_stale_apply_from_overwriting_newer_slider_drag
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReapplySavedColor,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SavedColorReapplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CalibrationTargetSelected,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_reset_preserves_form_on_error_and_reports_exact_target_on_success
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::BrightnessChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_reset_preserves_form_on_error_and_reports_exact_target_on_success
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ContrastChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_reset_preserves_form_on_error_and_reports_exact_target_on_success
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::UnifiedGammaToggled,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::GammaAllChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::GammaRChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::GammaGChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::GammaBChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ApplyCalibrationIcc,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RestoreCalibrationSrgb,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_reset_preserves_form_on_error_and_reports_exact_target_on_success
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CalibrationApplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_reset_preserves_form_on_error_and_reports_exact_target_on_success
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfPowerSliderChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::performance_dirty_preserves_local_edits_across_telemetry_and_snapshot_updates
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfPowerInputChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCoreChoiceSelected,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCoreOffsetSliderChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::performance_dirty_preserves_local_edits_across_telemetry_and_snapshot_updates
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCoreOffsetInputChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfMemOffsetSliderChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfMemOffsetInputChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfFanModeSelected,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfManualFanChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfHysteresisChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCriticalTempChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCurvePointTempChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfCurvePointSpeedChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfAddCurvePoint,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerfRemoveCurvePoint,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ApplyPerformanceProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::daemon_epoch_and_mutation_inflight_reset_on_error_and_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::PerformanceProfileApplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::daemon_epoch_and_mutation_inflight_reset_on_error_and_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ResetGpuToStock,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::daemon_epoch_and_mutation_inflight_reset_on_error_and_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::GpuResetToStock,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::daemon_epoch_and_mutation_inflight_reset_on_error_and_reconnect
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReloadPerformanceFromTelemetry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::performance_dirty_preserves_local_edits_across_telemetry_and_snapshot_updates
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RefreshVfCurve,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::VfCurveLoaded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RefreshDaemonSnapshot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::refresh_daemon_snapshot_preserves_connected_status_and_mutation_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SelectSavedProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ProfileDetailLoaded,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SaveProfileNameChanged,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SaveCurrentProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ProfileSaved,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ApplySelectedSavedProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SavedProfileApplied,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::LoadSelectedProfileIntoPerformance,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::profiles_tab_delete_two_step_load_into_performance_and_lease_release_flow
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::SetSelectedAsBootProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::BootProfileUpdated,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::RequestDeleteProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_and_rollback_timer_clamps_at_zero
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ConfirmDeleteProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CancelDeleteProfile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::profiles_tab_delete_two_step_load_into_performance_and_lease_release_flow
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ProfileDeleted,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::ReleaseActiveLease,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::profiles_tab_delete_two_step_load_into_performance_and_lease_release_flow
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::LeaseReleased,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::profiles_tab_delete_two_step_load_into_performance_and_lease_release_flow
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CopySteamCommand,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CopyDiagnosticsReport,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::CopyRecoveryGuide,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::copy_recovery_guide_and_phase4_tabs_render_headless
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,Message::DismissFeedback,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::default,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::new_headless,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::new,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::title,COBERTA_POR_INSPECAO,crates/nvpanel-core/src/recovery.rs::recovery_sections_guide_and_summary_are_pure_ascii_and_consistent
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::theme,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::should_poll_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::selected_output_info,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::subscription,HARDWARE_SO_ONLY,runtime de subscriptions/timers iced (loop grafico Wayland)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::update,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::view_sidebar,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via NvPanelApp::view)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::reset_daemon_in_flight,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::vbios_power_bounds,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::sync_selected_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::fetch_daemon_snapshot_task,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::fetch_kde_snapshot_task,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::set_feedback,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::sync_selected_output,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,NvPanelApp::sync_output_controls,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,status_tone,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via NvPanelApp::view_sidebar)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,compare_mode_ids,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::sort_display_modes_orders_numerically_with_lexicographical_fallback (via sort_display_modes)
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,sort_display_modes,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::sort_display_modes_orders_numerically_with_lexicographical_fallback
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,format_vibrance_percent,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::format_vibrance_percent_matches_expected_endpoints
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,remaining_rollback_secs,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/app.rs,current_unix_secs,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard (via NvPanelApp::new_headless)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,default_client,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via fetch_daemon_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,lock_conn_cache,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_domain_error (via IpcClient::has_cached_system_connection)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::default,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::new,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::update_supports_independent_service_degradation_pending_rollback_and_inflight_guard
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::with_addresses,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::has_cached_system_connection,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_domain_error
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::has_cached_session_connection,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_domain_error
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::cached_system_unique_name,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_domain_error
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::cached_session_unique_name,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_cache_reuses_invalidates_on_transport_error_and_keeps_on_domain_error
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::invalidate_system_connection,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::run_daemon_call)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::invalidate_session_connection,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::run_kde_call)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::get_cached_system_connection,HARDWARE_SO_ONLY,conexao System D-Bus real do host (equivalente coberto via IpcClient)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::get_cached_session_connection,HARDWARE_SO_ONLY,conexao Session D-Bus real do host (equivalente coberto via IpcClient)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::connect_daemon,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_daemon_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::connect_kde,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_kde_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::run_daemon_call,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_daemon_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::run_kde_call,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_kde_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_daemon_snapshot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_daemon_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::apply_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::apply_saved_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::reset_to_stock,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::save_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::delete_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::set_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::acquire_lease,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::release_lease,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_kde_snapshot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::fetch_pending_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::apply_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::confirm_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::revert_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::add_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::remove_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::apply_color_calibration,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcClient::reapply_saved_color,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,open_bus_connection,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcCallError::transport,COBERTA_POR_INSPECAO,crates/nvpanel-nvkms/src/client.rs::alloc_device_version_mismatch_with_eperm_maps_to_abi_mismatch_without_free
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,IpcCallError::from_zbus,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via daemon_err)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,classify_zbus_error,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/ipc.rs::classify_zbus_error_distinguishes_transport_polkit_and_domain_errors
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,run_ipc_with_timeout,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/ipc.rs::run_ipc_with_timeout_returns_friendly_error_on_pending_future
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,daemon_err,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_daemon_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,kde_err,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip (via IpcClient::fetch_kde_snapshot)
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_daemon_snapshot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_daemon_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_vf_curve,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,apply_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,apply_saved_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,reset_to_stock,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,save_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,delete_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,set_boot_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,release_lease,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_kde_snapshot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,fetch_pending_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,apply_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,confirm_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,revert_display_change,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,add_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,remove_custom_mode,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,set_vibrance,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,apply_color_calibration,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/ipc.rs,reapply_saved_color,COBERTA_POR_INSPECAO,crates/nvpanel-ui/tests/ipc_e2e.rs::e2e_ui_ipc_daemon_and_kde_roundtrip
+nvpanel-ui,crates/nvpanel-ui/src/lib.rs,is_effective_root_status,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/lib.rs::detects_real_and_effective_root_uids
+nvpanel-ui,crates/nvpanel-ui/src/lib.rs,ensure_not_root,HARDWARE_SO_ONLY,leitura de /proc/self/status no startup (is_effective_root_status testada)
+nvpanel-ui,crates/nvpanel-ui/src/main.rs,main,HARDWARE_SO_ONLY,entrypoint grafico iced::application().run_with (sem janela em CI)
+nvpanel-ui,crates/nvpanel-ui/src/main.rs,init_tracing,HARDWARE_SO_ONLY,entrypoint grafico iced::application().run_with (sem janela em CI)
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,flat_border,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states (via main_canvas_style)
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,app_theme,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,main_canvas_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,sidebar_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,panel_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,elevated_card_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,inset_box_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,success_banner_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,warning_banner_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,error_banner_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,info_banner_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,status_badge_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,nav_button_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,primary_button_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,secondary_button_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,danger_button_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,warning_button_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,selectable_row_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,text_input_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,slider_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,pick_list_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,pick_list_menu_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,checkbox_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,rule_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/theme.rs,scrollable_style,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/theme.rs::all_styles_enforce_square_corners_zero_shadow_and_non_white_colors_across_all_states
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,map_to_plot,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/charts.rs::map_to_plot_handles_bounds_and_degenerate_ranges
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,inner_plot_rect,HARDWARE_SO_ONLY,calculo de retangulo de desenho chamado apenas dentro de canvas::Program::draw
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,vf_chart_bounds,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/charts.rs::vf_chart_bounds_computes_ranges_and_detects_offsets
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,build_fan_curve_geometry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/charts.rs::fan_curve_geometry_handles_zero_one_32_points_unsorted_and_clamped_limits
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,build_vf_curve_geometry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/charts.rs::vf_curve_geometry_handles_zero_one_80_points_and_degenerate_ranges
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,FanCurveChart::draw,HARDWARE_SO_ONLY,renderizacao de pixels reais iced::widget::canvas (geometria pura testada)
+nvpanel-ui,crates/nvpanel-ui/src/views/charts.rs,VfCurveChart::draw,HARDWARE_SO_ONLY,renderizacao de pixels reais iced::widget::canvas (geometria pura testada)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,output_mode_and_icc_labels,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/diagnostics.rs::diagnostics_report_contains_key_fields_and_no_forbidden_chars (via build_diagnostics_report)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,service_tone,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via service_card)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,build_diagnostics_report,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/diagnostics.rs::diagnostics_report_contains_key_fields_and_no_forbidden_chars
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view_services_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,service_card,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_services_section)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view_security_kernel_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view_recovery_guide_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view_hardware_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/diagnostics.rs,view_telemetry_and_outputs_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view_output_selector,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,summary_pair,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_output_selector)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view_modes_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view_vibrance_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view_calibration_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,calibration_slider_row,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_calibration_section)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,compute_custom_mode_cvt_preview,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/display.rs::custom_mode_cvt_preview_computes_reduced_full_and_rejects_incomplete_or_invalid
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,format_gbps,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_cvt_preview_box)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,view_cvt_preview_box,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_modes_section)
+nvpanel-ui,crates/nvpanel-ui/src/views/display.rs,empty_or,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_output_selector)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,yes_no,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/diagnostics.rs::diagnostics_report_contains_key_fields_and_no_forbidden_chars (via build_diagnostics_report)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,safe_mode_banner,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,section_card,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,metric_tile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,status_badge,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via NvPanelApp::view)
+nvpanel-ui,crates/nvpanel-ui/src/views/mod.rs,offline_service_banner,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/overview.rs,view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::default,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,curve_points_to_drafts,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::calibration_form_converts_unified_per_channel_and_identity (via PerformanceForm::default)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,parse_watts_to_mw,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::parse_watts_to_mw_handles_decimals_and_invalid_inputs
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::from_telemetry,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::from_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_from_profile_and_curve_point_editing
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_power_watts,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_power_input,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_core_offset,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_core_offset_input,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_mem_offset,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::set_mem_offset_input,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::all_message_variants_transition_state_deterministically (via NvPanelApp::update)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::add_curve_point,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_from_profile_and_curve_point_editing
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::remove_curve_point,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_from_profile_and_curve_point_editing
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::to_fan_curve_config,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve (via PerformanceForm::build_profile)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::preview_fan_curve,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view_fan_section)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,PerformanceForm::build_profile,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/performance.rs::performance_form_validates_vbios_limits_offsets_and_fan_curve
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,vbios_power_bounds,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,view_power_and_clocks,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,view_fan_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,view_actions_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/performance.rs,view_vf_curve_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,nvpanel_run_steam_command,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/profiles.rs::nvpanel_run_commands_format_selected_and_placeholder_profiles
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,nvpanel_run_terminal_command,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/views/profiles.rs::nvpanel_run_commands_format_selected_and_placeholder_profiles
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,view,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,view_save_profile_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,view_saved_profiles_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,view_leases_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-ui,crates/nvpanel-ui/src/views/profiles.rs,view_game_integration_section,COBERTA_POR_INSPECAO,crates/nvpanel-ui/src/app.rs::headless_view_renders_all_tabs_in_extreme_states (via view)
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::status,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/proxy.rs::format_dbus_error_adds_systemd_hint_for_service_unknown
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::vf-curve,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::profiles,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_cli_daemon_status_profiles_apply_and_reset
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::leases,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_nvpanel_run_acquires_propagates_exit_code_and_releases
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::reset,COBERTA_POR_INSPECAO,crates/nvpanel-cli/src/display.rs::parse_display_args_handles_all_subcommands
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::display,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_service_unknown_prints_systemd_hint
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::run,COBERTA_POR_INSPECAO,crates/nvpanel-daemon/tests/e2e_cli_and_run.rs::e2e_nvpanel_run_acquires_propagates_exit_code_and_releases
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::cvt,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args
+nvpanel-cli,crates/nvpanel-cli/src/main.rs,cli::recovery-guide,COBERTA_POR_INSPECAO,crates/nvpanel-cli/tests/cli_subprocess.rs::cli_bin_help_cvt_recovery_guide_and_invalid_args

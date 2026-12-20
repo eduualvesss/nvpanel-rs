@@ -67,27 +67,42 @@ pub struct HardwareWorkerHandle {
 
 impl HardwareWorkerHandle {
     /// Inicia a thread dedicada de hardware usando o intervalo padrao de 1s.
-    pub fn spawn<B: GpuBackend + 'static>(backend: B) -> Self {
-        Self::spawn_with_interval(backend, DEFAULT_FAN_LOOP_INTERVAL)
+    pub fn try_spawn<B: GpuBackend + 'static>(backend: B) -> std::io::Result<Self> {
+        Self::try_spawn_with_interval(backend, DEFAULT_FAN_LOOP_INTERVAL)
     }
 
     /// Inicia a thread dedicada de hardware com intervalo de fan loop configuravel
     /// (util para testes rapidos com `MockGpuBackend`).
-    pub fn spawn_with_interval<B: GpuBackend + 'static>(
+    pub fn try_spawn_with_interval<B: GpuBackend + 'static>(
         backend: B,
         tick_interval: Duration,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
         let tick = tick_interval.max(Duration::from_millis(1));
 
         thread::Builder::new()
             .name(String::from("nvpanel-hw-worker"))
-            .spawn(move || run_worker_loop(backend, rx, tick))
-            .expect("falha ao iniciar thread dedicada nvpanel-hw-worker");
+            .spawn(move || run_worker_loop(backend, rx, tick))?;
 
-        Self {
+        Ok(Self {
             tx: Arc::new(Mutex::new(tx)),
-        }
+        })
+    }
+
+    /// Atalho de teste que falha explicitamente em caso de erro de spawn.
+    #[cfg(test)]
+    pub fn spawn<B: GpuBackend + 'static>(backend: B) -> Self {
+        Self::try_spawn(backend).expect("falha ao iniciar thread dedicada nvpanel-hw-worker")
+    }
+
+    /// Atalho de teste com intervalo configuravel que falha explicitamente em erro de spawn.
+    #[cfg(test)]
+    pub fn spawn_with_interval<B: GpuBackend + 'static>(
+        backend: B,
+        tick_interval: Duration,
+    ) -> Self {
+        Self::try_spawn_with_interval(backend, tick_interval)
+            .expect("falha ao iniciar thread dedicada nvpanel-hw-worker")
     }
 
     fn send_read_command(&self, cmd: WorkerCommand) -> Result<(), HwError> {

@@ -322,4 +322,40 @@ GPU Excluded:\t Yes
 ";
         assert_eq!(parse_gpu_information_minor(excluded), None);
     }
+
+    #[test]
+    fn discover_rm_device_ids_from_dir_filters_excluded_and_falls_back_to_zero() {
+        let dir = std::env::temp_dir().join(format!("nvpanel-nvkms-gpus-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("0000:03:00.0")).unwrap();
+        fs::create_dir_all(dir.join("0000:04:00.0")).unwrap();
+        fs::create_dir_all(dir.join("0000:05:00.0")).unwrap();
+
+        fs::write(
+            dir.join("0000:03:00.0/information"),
+            "Device Minor: 2\nGPU Excluded: No\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("0000:04:00.0/information"),
+            "Device Minor: 1\nGPU Excluded: Yes\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("0000:05:00.0/information"),
+            "Device Minor: 0\nGPU Excluded: No\n",
+        )
+        .unwrap();
+
+        assert_eq!(discover_rm_device_ids_from_dir(&dir), vec![0, 2]);
+
+        let empty_dir = dir.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(discover_rm_device_ids_from_dir(&empty_dir), vec![0]);
+
+        let missing_dir = dir.join("does-not-exist");
+        assert_eq!(discover_rm_device_ids_from_dir(&missing_dir), vec![0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

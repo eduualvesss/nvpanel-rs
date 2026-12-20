@@ -3,6 +3,15 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use zbus::zvariant::Type;
 
+pub mod cvt;
+pub mod recovery;
+
+pub use cvt::{compute_cvt_timing, parse_decimal_to_milli, parse_hz_to_mhz, CvtTimingPreview};
+pub use recovery::{
+    bootloader_recovery_guide, bootloader_recovery_sections, bootloader_recovery_summary,
+    RecoveryGuideSection,
+};
+
 pub mod dbus {
     pub const DAEMON_BUS_NAME: &str = "org.nvpanel.Daemon";
     pub const DAEMON_OBJECT_PATH: &str = "/org/nvpanel/Daemon";
@@ -51,6 +60,8 @@ pub enum CoreError {
     InvalidVibrance(i32),
     #[error("calibracao de cor invalida: {0}")]
     InvalidColorCalibration(String),
+    #[error("erro no calculo de timings CVT: {0}")]
+    InvalidCvtTiming(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -723,22 +734,26 @@ pub struct CustomModeRequest {
     pub timing: TimingStandard,
 }
 
+pub fn validate_custom_mode_params(
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) -> Result<(), CoreError> {
+    if !(320..=15_360).contains(&width) || !(240..=8_640).contains(&height) {
+        return Err(CoreError::InvalidCustomModeResolution { width, height });
+    }
+
+    if !(24_000..=540_000).contains(&refresh_mhz) {
+        return Err(CoreError::InvalidCustomModeRefresh(refresh_mhz));
+    }
+
+    Ok(())
+}
+
 impl CustomModeRequest {
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_output_name(&self.output_name)?;
-
-        if !(320..=15_360).contains(&self.width) || !(240..=8_640).contains(&self.height) {
-            return Err(CoreError::InvalidCustomModeResolution {
-                width: self.width,
-                height: self.height,
-            });
-        }
-
-        if !(24_000..=540_000).contains(&self.refresh_mhz) {
-            return Err(CoreError::InvalidCustomModeRefresh(self.refresh_mhz));
-        }
-
-        Ok(())
+        validate_custom_mode_params(self.width, self.height, self.refresh_mhz)
     }
 }
 
@@ -1634,5 +1649,976 @@ mod tests {
         enforce_monotonic_vf(&mut points);
         assert_eq!(points[1].effective_freq_khz, u32::MAX);
         assert_eq!(points[1].offset_khz, i32::MAX);
+    }
+
+    #[test]
+    fn phase_3b_contracts_dbus_wire_roundtrip_and_flat_signatures() {
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+
+        let mut profile = GpuProfile {
+            name: String::from("jogo_eficiencia"),
+            power_limit_mw: 110_000,
+            mem_offset_mhz: 200,
+            core: CoreTuning {
+                mode: CoreMode::NvApiVfCurve,
+                offset_mhz: 0,
+                locked_max_clock_mhz: 0,
+                point_offsets_khz: BTreeMap::from([(15u8, -15_000i32), (30u8, 30_000i32)]),
+            },
+            fan: FanTarget {
+                mode: FanMode::Curve,
+                speed_percent: 55,
+            },
+            fan_curve: FanCurveConfig::default(),
+        };
+        profile.validate().unwrap();
+        let profile_toml = profile.to_toml_string().unwrap();
+        assert_eq!(GpuProfile::from_toml_str(&profile_toml).unwrap(), profile);
+        let profile_sig = GpuProfile::SIGNATURE.to_string();
+        assert!(!profile_sig.contains('v'), "assinatura dinamica em GpuProfile: {profile_sig}");
+        let profile_bytes = zbus::wire::to_bytes(ctxt, &profile).unwrap();
+        let (decoded_profile, _): (GpuProfile, _) = profile_bytes.deserialize().unwrap();
+        assert_eq!(decoded_profile, profile);
+        profile.core.mode = CoreMode::NvmlOffset;
+        assert!(profile.validate().is_ok());
+
+        let vf_point = VfPoint {
+            index: 15,
+            voltage_uv: 875_000,
+            base_freq_khz: 1_746_000,
+            effective_freq_khz: 1_761_000,
+            offset_khz: 15_000,
+        };
+        let vf_sig = VfPoint::SIGNATURE.to_string();
+        assert!(!vf_sig.contains('v'), "assinatura dinamica em VfPoint: {vf_sig}");
+        let vf_bytes = zbus::wire::to_bytes(ctxt, &vf_point).unwrap();
+        let (decoded_vf, _): (VfPoint, _) = vf_bytes.deserialize().unwrap();
+        assert_eq!(decoded_vf, vf_point);
+
+        let lease = LeaseInfo {
+            lease_id: String::from("lease-1-1234"),
+            owner_bus_name: String::from(":1.42"),
+            profile_name: String::from("jogo_eficiencia"),
+            pid: 1234,
+            acquired_unix_secs: 1_760_000_000,
+        };
+        let lease_sig = LeaseInfo::SIGNATURE.to_string();
+        assert!(!lease_sig.contains('v'), "assinatura dinamica em LeaseInfo: {lease_sig}");
+        let lease_bytes = zbus::wire::to_bytes(ctxt, &lease).unwrap();
+        let (decoded_lease, _): (LeaseInfo, _) = lease_bytes.deserialize().unwrap();
+        assert_eq!(decoded_lease, lease);
+
+        let diag = SystemDiagnostics {
+            nvml_available: true,
+            nvapi_available: true,
+            vf_write_validated: false,
+            locked_clocks_supported: false,
+            vf_clock_divisor: 2,
+            nvkms_device_accessible: true,
+            drm_modeset: true,
+            drm_fbdev: true,
+            safe_mode_active: false,
+            safe_mode_reason: String::new(),
+            daemon_version: String::from("0.1.0"),
+        };
+        let diag_sig = SystemDiagnostics::SIGNATURE.to_string();
+        assert!(!diag_sig.contains('v'), "assinatura dinamica em SystemDiagnostics: {diag_sig}");
+        let diag_bytes = zbus::wire::to_bytes(ctxt, &diag).unwrap();
+        let (decoded_diag, _): (SystemDiagnostics, _) = diag_bytes.deserialize().unwrap();
+        assert_eq!(decoded_diag, diag);
+
+        let telemetry = GpuTelemetry {
+            gpu_index: 0,
+            name: String::from("NVIDIA GeForce GTX 1060 6GB"),
+            pci_bus_id: String::from("0000:03:00.0"),
+            driver_version: String::from("580.196.11"),
+            pstate: 0,
+            temp_c: 52,
+            power_draw_mw: 42_500,
+            power_limit_mw: 120_000,
+            power_min_mw: 60_000,
+            power_max_mw: 140_000,
+            power_default_mw: 120_000,
+            core_clock_mhz: 1506,
+            mem_clock_mhz: 4006,
+            core_offset_mhz: 75,
+            mem_offset_mhz: 100,
+            fan_speeds_percent: vec![45],
+            active_profile: String::from("jogo_eficiencia"),
+            active_lease_count: 1,
+        };
+        let tel_sig = GpuTelemetry::SIGNATURE.to_string();
+        assert!(!tel_sig.contains('v'), "assinatura dinamica em GpuTelemetry: {tel_sig}");
+        let tel_bytes = zbus::wire::to_bytes(ctxt, &telemetry).unwrap();
+        let (decoded_tel, _): (GpuTelemetry, _) = tel_bytes.deserialize().unwrap();
+        assert_eq!(decoded_tel, telemetry);
+    }
+
+    #[test]
+    fn compute_cvt_timing_matches_reference_and_reduced_is_smaller_than_full() {
+        let rb_1080p60 = compute_cvt_timing(1920, 1080, 60_000, TimingStandard::Reduced).unwrap();
+        assert_eq!(rb_1080p60.h_total, 2080);
+        assert_eq!(rb_1080p60.v_total, 1111);
+        assert_eq!(rb_1080p60.h_blank, 160);
+        assert_eq!(rb_1080p60.v_blank, 31);
+        assert_eq!(rb_1080p60.pixel_clock_khz, 138_500);
+
+        let full_1080p60 = compute_cvt_timing(1920, 1080, 60_000, TimingStandard::Full).unwrap();
+        assert_eq!(full_1080p60.h_total, 2576);
+        assert_eq!(full_1080p60.v_total, 1120);
+        assert_eq!(full_1080p60.h_blank, 656);
+        assert_eq!(full_1080p60.v_blank, 40);
+        assert_eq!(full_1080p60.pixel_clock_khz, 173_000);
+
+        for (w, h, refresh_mhz) in [
+            (1920, 1080, 60_000),
+            (1920, 1080, 180_000),
+            (1280, 1024, 180_000),
+            (2560, 1440, 144_000),
+        ] {
+            let rb = compute_cvt_timing(w, h, refresh_mhz, TimingStandard::Reduced).unwrap();
+            let full = compute_cvt_timing(w, h, refresh_mhz, TimingStandard::Full).unwrap();
+
+            assert!(
+                rb.pixel_clock_khz < full.pixel_clock_khz,
+                "{w}x{h}@{refresh_mhz}: RB pclk {} >= Full pclk {}",
+                rb.pixel_clock_khz,
+                full.pixel_clock_khz
+            );
+            assert!(rb.bandwidth_rgb8_mbps < full.bandwidth_rgb8_mbps);
+            assert!(rb.bandwidth_rgb10_mbps < full.bandwidth_rgb10_mbps);
+            assert!(rb.horizontal_freq_hz > 0);
+            assert!(rb.actual_refresh_mhz > 0);
+            assert!(full.horizontal_freq_hz > 0);
+            assert!(full.actual_refresh_mhz > 0);
+            assert_eq!(rb.h_total, w + rb.h_blank);
+            assert_eq!(rb.v_total, h + rb.v_blank);
+            assert_eq!(full.h_total, w + full.h_blank);
+            assert_eq!(full.v_total, h + full.v_blank);
+        }
+    }
+
+    #[test]
+    fn compute_cvt_timing_handles_extremes_and_rejects_invalid_inputs() {
+        for (w, h, r) in [(320, 240, 24_000), (15_360, 8_640, 540_000)] {
+            for timing in [TimingStandard::Reduced, TimingStandard::Full] {
+                let p = compute_cvt_timing(w, h, r, timing).unwrap();
+                assert!(p.pixel_clock_khz > 0);
+                assert!(p.bandwidth_rgb10_mbps >= p.bandwidth_rgb8_mbps);
+                assert!(p.horizontal_freq_hz > 0);
+                assert!(p.actual_refresh_mhz > 0);
+            }
+        }
+
+        assert!(matches!(
+            compute_cvt_timing(319, 1080, 60_000, TimingStandard::Reduced),
+            Err(CoreError::InvalidCustomModeResolution { .. })
+        ));
+        assert!(matches!(
+            compute_cvt_timing(1920, 8_641, 60_000, TimingStandard::Full),
+            Err(CoreError::InvalidCustomModeResolution { .. })
+        ));
+        assert!(matches!(
+            compute_cvt_timing(1920, 1080, 23_999, TimingStandard::Reduced),
+            Err(CoreError::InvalidCustomModeRefresh(23_999))
+        ));
+        assert!(matches!(
+            compute_cvt_timing(1920, 1080, 540_001, TimingStandard::Full),
+            Err(CoreError::InvalidCustomModeRefresh(540_001))
+        ));
+    }
+
+    #[test]
+    fn cvt_timing_preview_dbus_wire_roundtrip_and_flat_signature() {
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+        let preview = compute_cvt_timing(2560, 1440, 144_000, TimingStandard::Reduced).unwrap();
+        let sig = CvtTimingPreview::SIGNATURE.to_string();
+        assert!(!sig.contains('v'), "assinatura dinamica em CvtTimingPreview: {sig}");
+        let bytes = zbus::wire::to_bytes(ctxt, &preview).unwrap();
+        let (decoded, _): (CvtTimingPreview, _) = bytes.deserialize().unwrap();
+        assert_eq!(decoded, preview);
+    }
+
+    #[test]
+    fn parse_decimal_to_milli_handles_custom_label_rounding_and_bounds() {
+        assert_eq!(parse_decimal_to_milli("120", "Power Limit").unwrap(), 120_000);
+        assert_eq!(
+            parse_decimal_to_milli("95,25", "Power Limit").unwrap(),
+            95_250
+        );
+        assert_eq!(
+            parse_decimal_to_milli("100.1235", "Power Limit").unwrap(),
+            100_124
+        );
+        let empty_err = parse_decimal_to_milli("  ", "Power Limit").unwrap_err();
+        assert!(empty_err.contains("Power Limit"));
+        let zero_err = parse_decimal_to_milli("0.000", "Power Limit").unwrap_err();
+        assert!(zero_err.contains("Power Limit"));
+        let overflow_err =
+            parse_decimal_to_milli("4294967.296", "Power Limit").unwrap_err();
+        assert!(overflow_err.contains("Power Limit"));
+        assert!(parse_decimal_to_milli("4294967.295", "Power Limit").is_ok());
+    }
+
+    #[test]
+    fn parse_hz_to_mhz_supports_dot_comma_rounding_and_rejects_bad_input() {
+        assert_eq!(parse_hz_to_mhz("60").unwrap(), 60_000);
+        assert_eq!(parse_hz_to_mhz("143.998").unwrap(), 143_998);
+        assert_eq!(parse_hz_to_mhz("143,998").unwrap(), 143_998);
+        assert_eq!(parse_hz_to_mhz("59.9405").unwrap(), 59_941);
+        assert!(parse_hz_to_mhz("").is_err());
+        assert!(parse_hz_to_mhz("0").is_err());
+        assert!(parse_hz_to_mhz("-60").is_err());
+        assert!(parse_hz_to_mhz("120.5.1").is_err());
+        assert!(parse_hz_to_mhz("120.").is_err());
+        assert!(parse_hz_to_mhz(".5").is_err());
+        assert!(parse_hz_to_mhz("120Hz").is_err());
+    }
+
+    #[test]
+    fn bootloader_recovery_guide_contains_required_instructions_and_no_forbidden_chars() {
+        let sections = bootloader_recovery_sections();
+        assert_eq!(sections.len(), 3);
+
+        let guide = bootloader_recovery_guide();
+        let summary = bootloader_recovery_summary();
+        for needle in [
+            "systemd-boot",
+            "/boot/loader/entries/*.conf",
+            "nvpanel.safe=1",
+            "GRUB",
+            "/etc/default/grub",
+            "grub-mkconfig",
+            "nvpanel-daemon --reset",
+            "/etc/nvpanel/boot.toml",
+            "/var/lib/nvpanel/applying.lock.crashed",
+        ] {
+            assert!(guide.contains(needle), "item ausente no guia: {needle}");
+        }
+        assert!(summary.contains("nvpanel.safe=1"));
+        assert!(summary.contains("nvpanel-daemon --reset"));
+
+        for text in [guide.as_str(), summary] {
+            assert!(!text.contains('\u{2013}'));
+            assert!(!text.contains('\u{2014}'));
+            assert!(!text.chars().any(|c| (0x1F300..=0x1FAFF).contains(&(c as u32))));
+        }
+    }
+
+    #[test]
+    fn validate_profile_name_edge_cases() {
+        let max_len_name = "a".repeat(MAX_PROFILE_NAME_LEN);
+        for ok in ["a", "Z", "0", "AZaz09_-", "gaming-1080p_v2", max_len_name.as_str()] {
+            assert!(validate_profile_name(ok).is_ok(), "esperava Ok para {ok:?}");
+        }
+
+        // Comportamento atual: validate_profile_name aceita '-' e '_' no primeiro byte,
+        // ao contrario de validate_output_name.
+        for leading_symbol in ["-foo", "_foo", "-", "_"] {
+            assert!(
+                validate_profile_name(leading_symbol).is_ok(),
+                "contrato atual de validate_profile_name aceita {leading_symbol:?}"
+            );
+        }
+
+        let too_long = "a".repeat(MAX_PROFILE_NAME_LEN + 1);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "foo bar",
+            "perfil.toml",
+            "a\nb",
+            "a\0b",
+            "cafe\u{0301}",
+            "a:b",
+            "a*b",
+            "a?b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(validate_profile_name(bad), Err(CoreError::InvalidProfileName(_))),
+                "esperava InvalidProfileName para {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_profile_validate_and_toml_edge_cases() {
+        let default_profile = GpuProfile::default();
+        assert_eq!(default_profile.name, "default");
+        assert_eq!(default_profile.power_limit_mw, 0);
+        assert!(default_profile.validate().is_ok());
+
+        // power_limit_mw = 0 (stock) e u32::MAX passam no core (faixa de watts e validada
+        // contra os limites live da VBIOS no nvpanel-daemon).
+        for power in [0u32, u32::MAX] {
+            let mut p = GpuProfile::stock_default();
+            p.power_limit_mw = power;
+            assert!(p.validate().is_ok());
+            let encoded = p.to_toml_string().unwrap();
+            assert_eq!(GpuProfile::from_toml_str(&encoded).unwrap(), p);
+        }
+
+        // Offsets exatamente nos limites conservadores passam; fora por 1 ou extremos falham.
+        for (core_off, mem_off) in [
+            (CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MIN_MHZ),
+            (CORE_OFFSET_MAX_MHZ, MEM_OFFSET_MAX_MHZ),
+            (0, 0),
+        ] {
+            let mut p = GpuProfile::stock_default();
+            p.core.offset_mhz = core_off;
+            p.mem_offset_mhz = mem_off;
+            assert!(p.validate().is_ok());
+        }
+
+        for bad_core in [i32::MIN, CORE_OFFSET_MIN_MHZ - 1, CORE_OFFSET_MAX_MHZ + 1, i32::MAX] {
+            let mut p = GpuProfile::stock_default();
+            p.core.offset_mhz = bad_core;
+            assert!(matches!(
+                p.validate(),
+                Err(CoreError::InvalidCoreOffsetMhz { value, .. }) if value == bad_core
+            ));
+            let toml_text = p.to_toml_string().unwrap();
+            assert!(matches!(
+                GpuProfile::from_toml_str(&toml_text),
+                Err(CoreError::InvalidCoreOffsetMhz { value, .. }) if value == bad_core
+            ));
+        }
+
+        for bad_mem in [i32::MIN, MEM_OFFSET_MIN_MHZ - 1, MEM_OFFSET_MAX_MHZ + 1, i32::MAX] {
+            let mut p = GpuProfile::stock_default();
+            p.mem_offset_mhz = bad_mem;
+            assert!(matches!(
+                p.validate(),
+                Err(CoreError::InvalidMemOffsetMhz { value, .. }) if value == bad_mem
+            ));
+            let toml_text = p.to_toml_string().unwrap();
+            assert!(matches!(
+                GpuProfile::from_toml_str(&toml_text),
+                Err(CoreError::InvalidMemOffsetMhz { value, .. }) if value == bad_mem
+            ));
+        }
+
+        // Fan speed nos limites e acima de 100
+        for ok_speed in [0u8, 100] {
+            let mut p = GpuProfile::stock_default();
+            p.fan.speed_percent = ok_speed;
+            assert!(p.validate().is_ok());
+        }
+        for bad_speed in [101u8, 255] {
+            let mut p = GpuProfile::stock_default();
+            p.fan.speed_percent = bad_speed;
+            assert!(matches!(
+                p.validate(),
+                Err(CoreError::InvalidFanSpeed(s)) if s == bad_speed
+            ));
+        }
+
+        // Curva com 0, 1, 32 e 33 pontos + hysteresis_c extremos (0 e 255)
+        let mut p_empty = GpuProfile::stock_default();
+        p_empty.fan_curve.points.clear();
+        assert!(matches!(p_empty.validate(), Err(CoreError::EmptyFanCurve)));
+        assert!(matches!(
+            GpuProfile::from_toml_str(&p_empty.to_toml_string().unwrap()),
+            Err(CoreError::EmptyFanCurve)
+        ));
+
+        for hyst in [0u8, 255] {
+            let mut p_one = GpuProfile::stock_default();
+            p_one.fan_curve = FanCurveConfig {
+                points: vec![FanCurvePoint {
+                    temp_c: 50,
+                    speed_percent: 40,
+                }],
+                hysteresis_c: hyst,
+                critical_temp_c: 85,
+            };
+            assert!(p_one.validate().is_ok());
+            assert_eq!(
+                GpuProfile::from_toml_str(&p_one.to_toml_string().unwrap()).unwrap(),
+                p_one
+            );
+
+            let mut p_32 = GpuProfile::stock_default();
+            p_32.fan_curve = FanCurveConfig {
+                points: (0..MAX_FAN_CURVE_POINTS as u8)
+                    .map(|i| FanCurvePoint {
+                        temp_c: 30 + i,
+                        speed_percent: (i * 3).min(100),
+                    })
+                    .collect(),
+                hysteresis_c: hyst,
+                critical_temp_c: 90,
+            };
+            assert!(p_32.validate().is_ok());
+            assert_eq!(
+                GpuProfile::from_toml_str(&p_32.to_toml_string().unwrap()).unwrap(),
+                p_32
+            );
+        }
+
+        let mut p_33 = GpuProfile::stock_default();
+        p_33.fan_curve.points = (0..33u8)
+            .map(|i| FanCurvePoint {
+                temp_c: 20 + i,
+                speed_percent: 50,
+            })
+            .collect();
+        p_33.fan_curve.critical_temp_c = 90;
+        assert!(matches!(
+            GpuProfile::from_toml_str(&p_33.to_toml_string().unwrap()),
+            Err(CoreError::TooManyFanCurvePoints { count: 33, max: 32 })
+        ));
+
+        // point_offsets_khz: 255 entradas (1..=255) aceitas; 256 entradas (0..=255) rejeitadas no TOML.
+        let mut p_255 = GpuProfile::stock_default();
+        for idx in 1..=255u8 {
+            p_255.core.point_offsets_khz.insert(idx, i32::from(idx) * 100);
+        }
+        assert!(p_255.validate().is_ok());
+        assert_eq!(
+            GpuProfile::from_toml_str(&p_255.to_toml_string().unwrap()).unwrap(),
+            p_255
+        );
+
+        let mut p_256 = p_255;
+        p_256.core.point_offsets_khz.insert(0, 0);
+        assert!(matches!(
+            GpuProfile::from_toml_str(&p_256.to_toml_string().unwrap()),
+            Err(CoreError::TooManyVfPointOffsets { count: 256, max: 255 })
+        ));
+
+        // TOML malformado, campos faltando e chaves/variantes invalidas
+        assert!(matches!(
+            GpuProfile::from_toml_str("not valid toml [[["),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        assert!(matches!(
+            GpuProfile::from_toml_str("name = \"incomplete\""),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+
+        let base_toml = GpuProfile::stock_default().to_toml_string().unwrap();
+        let bad_core_mode_str = base_toml.replace("\"NvmlOffset\"", "\"UnknownMode\"");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&bad_core_mode_str),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        let bad_core_mode_num = base_toml.replace("\"NvmlOffset\"", "2");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&bad_core_mode_num),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        let neg_core_mode_num = base_toml.replace("\"NvmlOffset\"", "-1");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&neg_core_mode_num),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        let numeric_modes_toml = base_toml
+            .replace("\"NvmlOffset\"", "1")
+            .replace("\"Auto\"", "2");
+        let parsed_numeric = GpuProfile::from_toml_str(&numeric_modes_toml).unwrap();
+        assert_eq!(parsed_numeric.core.mode, CoreMode::NvApiVfCurve);
+        assert_eq!(parsed_numeric.fan.mode, FanMode::Curve);
+
+        let bad_fan_mode_str = base_toml.replace("\"Auto\"", "\"Turbo\"");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&bad_fan_mode_str),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        let bad_fan_mode_num = base_toml.replace("\"Auto\"", "3");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&bad_fan_mode_num),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+        let neg_fan_mode_num = base_toml.replace("\"Auto\"", "-1");
+        assert!(matches!(
+            GpuProfile::from_toml_str(&neg_fan_mode_num),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+
+        let mut p_with_map = GpuProfile::stock_default();
+        p_with_map.core.point_offsets_khz.insert(5, 1000);
+        let map_toml = p_with_map.to_toml_string().unwrap();
+        let needle = if map_toml.contains("\"5\" = 1000") {
+            "\"5\" = 1000"
+        } else {
+            "5 = 1000"
+        };
+        assert!(map_toml.contains(needle), "formato TOML inesperado: {map_toml}");
+        for bad_key in ["abc", "256", "-1"] {
+            let mutated = map_toml.replace(needle, &format!("\"{bad_key}\" = 1000"));
+            assert_ne!(mutated, map_toml);
+            assert!(
+                matches!(GpuProfile::from_toml_str(&mutated), Err(CoreError::TomlDeserialize(_))),
+                "esperava TomlDeserialize para chave {bad_key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_profile_dbus_wire_roundtrip_extremes_and_endianness() {
+        let mut offsets = BTreeMap::new();
+        for idx in 0..255u8 {
+            let val = match idx {
+                0 => i32::MIN,
+                1 => i32::MAX,
+                other => i32::from(other) * -100,
+            };
+            offsets.insert(idx, val);
+        }
+
+        let extreme_profile = GpuProfile {
+            name: "a".repeat(MAX_PROFILE_NAME_LEN),
+            power_limit_mw: u32::MAX,
+            mem_offset_mhz: MEM_OFFSET_MAX_MHZ,
+            core: CoreTuning {
+                mode: CoreMode::NvApiVfCurve,
+                offset_mhz: CORE_OFFSET_MIN_MHZ,
+                locked_max_clock_mhz: u32::MAX,
+                point_offsets_khz: offsets,
+            },
+            fan: FanTarget {
+                mode: FanMode::Manual,
+                speed_percent: 100,
+            },
+            fan_curve: FanCurveConfig {
+                points: (0..MAX_FAN_CURVE_POINTS as u8)
+                    .map(|i| FanCurvePoint {
+                        temp_c: 30 + i,
+                        speed_percent: (i * 3).min(100),
+                    })
+                    .collect(),
+                hysteresis_c: u8::MAX,
+                critical_temp_c: 95,
+            },
+        };
+        assert!(extreme_profile.validate().is_ok());
+
+        for endian in [zbus::wire::Endian::Little, zbus::wire::Endian::Big] {
+            let ctxt = zbus::wire::serialized::Context::new(endian, 0);
+            for prof in [GpuProfile::stock_default(), extreme_profile.clone()] {
+                let encoded = zbus::wire::to_bytes(ctxt, &prof).unwrap();
+                let (decoded, _): (GpuProfile, _) = encoded.deserialize().unwrap();
+                assert_eq!(decoded, prof);
+            }
+        }
+    }
+
+    #[test]
+    fn enum_codecs_and_invalid_wire_values() {
+        assert_eq!(u8::from(TimingStandard::Reduced), 0);
+        assert_eq!(u8::from(TimingStandard::Full), 1);
+        assert_eq!(TimingStandard::try_from(0).unwrap(), TimingStandard::Reduced);
+        assert_eq!(TimingStandard::try_from(1).unwrap(), TimingStandard::Full);
+        assert!(TimingStandard::try_from(2).is_err());
+        assert!(TimingStandard::try_from(255).is_err());
+
+        assert_eq!(u8::from(ColorProfileTarget::Sdr), 0);
+        assert_eq!(u8::from(ColorProfileTarget::Hdr), 1);
+        assert_eq!(ColorProfileTarget::try_from(0).unwrap(), ColorProfileTarget::Sdr);
+        assert_eq!(ColorProfileTarget::try_from(1).unwrap(), ColorProfileTarget::Hdr);
+        assert!(ColorProfileTarget::try_from(2).is_err());
+        assert!(ColorProfileTarget::try_from(255).is_err());
+
+        let ctxt = zbus::wire::serialized::Context::new(zbus::wire::Endian::Little, 0);
+        for bad_byte in [2u8, 3u8, 255u8] {
+            let raw = zbus::wire::to_bytes(ctxt, &bad_byte).unwrap();
+            assert!(raw.deserialize::<CoreMode>().is_err());
+            assert!(raw.deserialize::<TimingStandard>().is_err());
+            assert!(raw.deserialize::<ColorProfileTarget>().is_err());
+        }
+        for bad_fan in [3u8, 255u8] {
+            let raw = zbus::wire::to_bytes(ctxt, &bad_fan).unwrap();
+            assert!(raw.deserialize::<FanMode>().is_err());
+        }
+    }
+
+    #[test]
+    fn fan_curve_validate_boundary_and_duplicate_positions() {
+        let one_ok = FanCurveConfig {
+            points: vec![FanCurvePoint {
+                temp_c: 50,
+                speed_percent: 40,
+            }],
+            hysteresis_c: 0,
+            critical_temp_c: 51,
+        };
+        assert!(one_ok.validate().is_ok());
+
+        let one_critical_max = FanCurveConfig {
+            points: vec![FanCurvePoint {
+                temp_c: 255,
+                speed_percent: 100,
+            }],
+            hysteresis_c: 255,
+            critical_temp_c: 255,
+        };
+        assert!(matches!(
+            one_critical_max.validate(),
+            Err(CoreError::InvalidCriticalTemp {
+                critical: 255,
+                max_point: 255,
+            })
+        ));
+
+        let dup_middle = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 40,
+                    speed_percent: 30,
+                },
+                FanCurvePoint {
+                    temp_c: 55,
+                    speed_percent: 50,
+                },
+                FanCurvePoint {
+                    temp_c: 55,
+                    speed_percent: 60,
+                },
+                FanCurvePoint {
+                    temp_c: 70,
+                    speed_percent: 80,
+                },
+            ],
+            hysteresis_c: 2,
+            critical_temp_c: 85,
+        };
+        assert!(matches!(
+            dup_middle.validate(),
+            Err(CoreError::NonMonotonicFanCurve)
+        ));
+
+        let dup_end = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 40,
+                    speed_percent: 30,
+                },
+                FanCurvePoint {
+                    temp_c: 70,
+                    speed_percent: 70,
+                },
+                FanCurvePoint {
+                    temp_c: 70,
+                    speed_percent: 90,
+                },
+            ],
+            hysteresis_c: 2,
+            critical_temp_c: 85,
+        };
+        assert!(matches!(
+            dup_end.validate(),
+            Err(CoreError::NonMonotonicFanCurve)
+        ));
+    }
+
+    #[test]
+    fn fan_curve_interpolate_comprehensive_edge_cases() {
+        // Curva invalida propaga erro de validate()
+        let empty = FanCurveConfig {
+            points: Vec::new(),
+            hysteresis_c: 2,
+            critical_temp_c: 85,
+        };
+        assert!(matches!(
+            empty.interpolate(50, 50, 50),
+            Err(CoreError::EmptyFanCurve)
+        ));
+
+        // 1 ponto: abaixo, igual, acima (< critico), igual ao critico, acima do critico
+        let single = FanCurveConfig {
+            points: vec![FanCurvePoint {
+                temp_c: 60,
+                speed_percent: 45,
+            }],
+            hysteresis_c: 3,
+            critical_temp_c: 85,
+        };
+        assert_eq!(single.interpolate(20, 20, 45).unwrap(), 45);
+        assert_eq!(single.interpolate(60, 20, 45).unwrap(), 45);
+        assert_eq!(single.interpolate(84, 60, 45).unwrap(), 45);
+        assert_eq!(single.interpolate(85, 86, 45).unwrap(), 100);
+        assert_eq!(single.interpolate(95, 84, 45).unwrap(), 100);
+
+        // 32 pontos: igualdade exata em todos os nos + acima/abaixo + critico
+        let thirty_two = FanCurveConfig {
+            points: (0..MAX_FAN_CURVE_POINTS as u8)
+                .map(|i| FanCurvePoint {
+                    temp_c: 30 + i * 2,
+                    speed_percent: 20 + i * 2,
+                })
+                .collect(),
+            hysteresis_c: 0,
+            critical_temp_c: 100,
+        };
+        assert_eq!(thirty_two.points.len(), 32);
+        assert_eq!(thirty_two.interpolate(10, 10, 0).unwrap(), 20);
+        for p in &thirty_two.points {
+            assert_eq!(
+                thirty_two.interpolate(p.temp_c, p.temp_c, 0).unwrap(),
+                p.speed_percent
+            );
+        }
+        assert_eq!(thirty_two.interpolate(99, 90, 82).unwrap(), 82);
+        assert_eq!(thirty_two.interpolate(100, 99, 82).unwrap(), 100);
+        assert_eq!(thirty_two.interpolate(120, 99, 82).unwrap(), 100);
+
+        // Histerese 0: queda de 1 C ja recalcula imediatamente
+        let hyst_zero = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 40,
+                    speed_percent: 20,
+                },
+                FanCurvePoint {
+                    temp_c: 60,
+                    speed_percent: 60,
+                },
+            ],
+            hysteresis_c: 0,
+            critical_temp_c: 85,
+        };
+        assert_eq!(hyst_zero.interpolate(59, 60, 60).unwrap(), 58);
+
+        // Histerese 255: retem last_speed_percent.min(100) em qualquer queda abaixo do critico
+        let hyst_max = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 40,
+                    speed_percent: 20,
+                },
+                FanCurvePoint {
+                    temp_c: 80,
+                    speed_percent: 80,
+                },
+            ],
+            hysteresis_c: 255,
+            critical_temp_c: 90,
+        };
+        // Sem underflow com last_applied_temp_c = 255:
+        // queda 254 < 255 retem 77%, queda exata 255 >= 255 recalcula para 20%.
+        assert_eq!(hyst_max.interpolate(1, 255, 77).unwrap(), 77);
+        assert_eq!(hyst_max.interpolate(0, 255, 77).unwrap(), 20);
+        // Saturacao de last_speed_percent > 100 dentro da banda de histerese
+        assert_eq!(hyst_max.interpolate(50, 70, 150).unwrap(), 100);
+        // Subindo nao retem velocidade antiga
+        assert_eq!(hyst_max.interpolate(80, 50, 20).unwrap(), 80);
+        // Temperatura igual recalcula pela curva
+        assert_eq!(hyst_max.interpolate(60, 60, 10).unwrap(), 50);
+        // Critico vence histerese mesmo descendo
+        assert_eq!(hyst_max.interpolate(90, 95, 30).unwrap(), 100);
+
+        // Arredondamento 0.5 e segmento com velocidade decrescente
+        let rounding_cfg = FanCurveConfig {
+            points: vec![
+                FanCurvePoint {
+                    temp_c: 40,
+                    speed_percent: 50,
+                },
+                FanCurvePoint {
+                    temp_c: 42,
+                    speed_percent: 51,
+                },
+                FanCurvePoint {
+                    temp_c: 52,
+                    speed_percent: 41,
+                },
+            ],
+            hysteresis_c: 0,
+            critical_temp_c: 80,
+        };
+        // 41 C -> 50.5% -> round() = 51%
+        assert_eq!(rounding_cfg.interpolate(41, 40, 50).unwrap(), 51);
+        // 47 C entre (42->51%) e (52->41%) -> 46%
+        assert_eq!(rounding_cfg.interpolate(47, 42, 51).unwrap(), 46);
+    }
+
+    #[test]
+    fn enforce_monotonic_vf_edge_cases_and_extreme_saturation() {
+        // 1 ponto extremo permanece inalterado
+        let mut single_max = vec![VfPoint {
+            index: 7,
+            voltage_uv: 1_200_000,
+            base_freq_khz: u32::MAX,
+            effective_freq_khz: u32::MAX,
+            offset_khz: i32::MAX,
+        }];
+        let expected_single = single_max.clone();
+        enforce_monotonic_vf(&mut single_max);
+        assert_eq!(single_max, expected_single);
+
+        // Multiplos picos e varios dips consecutivos
+        let mut staircase = vec![
+            vf_point(0, 700_000, 1_500_000, 0),
+            vf_point(1, 725_000, 1_400_000, 0),
+            vf_point(2, 750_000, 1_300_000, 0),
+            vf_point(3, 775_000, 1_650_000, 0),
+            vf_point(4, 800_000, 1_600_000, 0),
+            vf_point(5, 825_000, 1_550_000, 0),
+            vf_point(6, 850_000, 1_650_000, 0),
+        ];
+        enforce_monotonic_vf(&mut staircase);
+        let effs: Vec<u32> = staircase.iter().map(|p| p.effective_freq_khz).collect();
+        assert_eq!(
+            effs,
+            vec![
+                1_500_000, 1_500_000, 1_500_000, 1_650_000, 1_650_000, 1_650_000, 1_650_000
+            ]
+        );
+        let offs: Vec<i32> = staircase.iter().map(|p| p.offset_khz).collect();
+        assert_eq!(offs, vec![0, 100_000, 200_000, 0, 50_000, 100_000, 0]);
+        // index, voltage_uv e base_freq_khz nao sao modificados
+        assert_eq!(staircase[2].index, 2);
+        assert_eq!(staircase[2].voltage_uv, 750_000);
+        assert_eq!(staircase[2].base_freq_khz, 1_300_000);
+
+        // Saturacao extrema: diff == i32::MAX, diff == i32::MAX + 1, offset i32::MAX e i32::MIN
+        let mut extreme = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 700_000,
+                base_freq_khz: i32::MAX as u32,
+                effective_freq_khz: i32::MAX as u32,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 725_000,
+                base_freq_khz: 0,
+                effective_freq_khz: 0,
+                offset_khz: 10,
+            },
+            VfPoint {
+                index: 2,
+                voltage_uv: 750_000,
+                base_freq_khz: (i32::MAX as u32) + 1,
+                effective_freq_khz: (i32::MAX as u32) + 1,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 3,
+                voltage_uv: 775_000,
+                base_freq_khz: 0,
+                effective_freq_khz: 0,
+                offset_khz: 0,
+            },
+        ];
+        enforce_monotonic_vf(&mut extreme);
+        // point 1: diff = i32::MAX, 10.saturating_add(i32::MAX) = i32::MAX
+        assert_eq!(extreme[1].effective_freq_khz, i32::MAX as u32);
+        assert_eq!(extreme[1].offset_khz, i32::MAX);
+        // point 3: diff = i32::MAX + 1 (unwrap_or(i32::MAX))
+        assert_eq!(extreme[3].effective_freq_khz, (i32::MAX as u32) + 1);
+        assert_eq!(extreme[3].offset_khz, i32::MAX);
+
+        let mut min_offset = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 700_000,
+                base_freq_khz: 1_000,
+                effective_freq_khz: 1_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 725_000,
+                base_freq_khz: 500,
+                effective_freq_khz: 500,
+                offset_khz: i32::MIN,
+            },
+            VfPoint {
+                index: 2,
+                voltage_uv: 750_000,
+                base_freq_khz: 1_000,
+                effective_freq_khz: 1_000,
+                offset_khz: i32::MIN,
+            },
+        ];
+        enforce_monotonic_vf(&mut min_offset);
+        assert_eq!(min_offset[1].effective_freq_khz, 1_000);
+        assert_eq!(min_offset[1].offset_khz, i32::MIN + 500);
+        assert_eq!(min_offset[2].effective_freq_khz, 1_000);
+        assert_eq!(min_offset[2].offset_khz, i32::MIN);
+    }
+
+    #[test]
+    fn all_dbus_contracts_have_flat_signatures_without_dynamic_variants() {
+        let signatures = [
+            ("CoreMode", CoreMode::SIGNATURE.to_string()),
+            ("CoreTuning", CoreTuning::SIGNATURE.to_string()),
+            ("FanMode", FanMode::SIGNATURE.to_string()),
+            ("FanTarget", FanTarget::SIGNATURE.to_string()),
+            ("FanCurvePoint", FanCurvePoint::SIGNATURE.to_string()),
+            ("FanCurveConfig", FanCurveConfig::SIGNATURE.to_string()),
+            ("GpuProfile", GpuProfile::SIGNATURE.to_string()),
+            ("VfPoint", VfPoint::SIGNATURE.to_string()),
+            ("GpuTelemetry", GpuTelemetry::SIGNATURE.to_string()),
+            ("SystemDiagnostics", SystemDiagnostics::SIGNATURE.to_string()),
+            ("LeaseInfo", LeaseInfo::SIGNATURE.to_string()),
+            ("TimingStandard", TimingStandard::SIGNATURE.to_string()),
+            ("ColorProfileTarget", ColorProfileTarget::SIGNATURE.to_string()),
+            ("ColorCalibration", ColorCalibration::SIGNATURE.to_string()),
+            ("DisplayModeInfo", DisplayModeInfo::SIGNATURE.to_string()),
+            ("DisplayOutputInfo", DisplayOutputInfo::SIGNATURE.to_string()),
+            ("CustomModeRequest", CustomModeRequest::SIGNATURE.to_string()),
+            ("PendingDisplayChange", PendingDisplayChange::SIGNATURE.to_string()),
+            ("KdeDiagnostics", KdeDiagnostics::SIGNATURE.to_string()),
+            ("CvtTimingPreview", CvtTimingPreview::SIGNATURE.to_string()),
+        ];
+
+        for (name, sig) in signatures {
+            assert!(!sig.is_empty(), "assinatura vazia para {name}");
+            assert!(!sig.contains('v'), "variante dinamica em {name}: {sig}");
+            assert!(!sig.contains('m'), "maybe/Option em {name}: {sig}");
+        }
+    }
+
+    #[test]
+    fn validators_and_color_calibration_identity_edge_cases() {
+        let max_output = "A".repeat(32);
+        assert!(validate_output_name(&max_output).is_ok());
+        assert!(validate_output_name(&"A".repeat(33)).is_err());
+        for bad in ["", "-", "_", "-DP1", "_DP1", "DP\\1", "DP/1", "DP\x001", "DP-\u{00e9}"] {
+            assert!(
+                matches!(validate_output_name(bad), Err(CoreError::InvalidOutputName(_))),
+                "esperava erro para {bad:?}"
+            );
+        }
+
+        for bad_vib in [i32::MIN, VIBRANCE_MIN - 1, VIBRANCE_MAX + 1, i32::MAX] {
+            assert!(matches!(
+                validate_vibrance(bad_vib),
+                Err(CoreError::InvalidVibrance(v)) if v == bad_vib
+            ));
+        }
+
+        let id = ColorCalibration::identity();
+        assert!(!ColorCalibration { brightness_milli: 1, ..id }.is_identity());
+        assert!(!ColorCalibration { contrast_milli: 1001, ..id }.is_identity());
+        assert!(!ColorCalibration { gamma_r_milli: 1001, ..id }.is_identity());
+        assert!(!ColorCalibration { gamma_g_milli: 1001, ..id }.is_identity());
+        assert!(!ColorCalibration { gamma_b_milli: 1001, ..id }.is_identity());
+
+        assert!(ColorCalibration { brightness_milli: i32::MIN, ..id }.validate().is_err());
+        assert!(ColorCalibration { brightness_milli: i32::MAX, ..id }.validate().is_err());
+        assert!(ColorCalibration { contrast_milli: 0, ..id }.validate().is_err());
+        assert!(ColorCalibration { contrast_milli: u32::MAX, ..id }.validate().is_err());
+        assert!(ColorCalibration { gamma_r_milli: 0, ..id }.validate().is_err());
+        assert!(ColorCalibration { gamma_g_milli: u32::MAX, ..id }.validate().is_err());
+        assert!(ColorCalibration { gamma_b_milli: u32::MAX, ..id }.validate().is_err());
+
+        assert!(validate_custom_mode_params(320, 240, 24_000).is_ok());
+        assert!(validate_custom_mode_params(15_360, 8_640, 540_000).is_ok());
+        assert!(validate_custom_mode_params(0, 240, 24_000).is_err());
+        assert!(validate_custom_mode_params(320, 0, 24_000).is_err());
+        assert!(validate_custom_mode_params(320, 240, 0).is_err());
+        assert!(validate_custom_mode_params(u32::MAX, 240, 24_000).is_err());
+        assert!(validate_custom_mode_params(320, u32::MAX, 24_000).is_err());
+        assert!(validate_custom_mode_params(320, 240, u32::MAX).is_err());
     }
 }

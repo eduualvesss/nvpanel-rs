@@ -237,10 +237,11 @@ fn recv_uevent_packet(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn spawn_login1_sleep_watcher(
-    runtime: &Handle,
+pub fn spawn_login1_sleep_watcher_with_address(
+    runtime: Handle,
     reapplier: Arc<DebouncedReapplier>,
     mut shutdown_rx: watch::Receiver<bool>,
+    system_bus_address: Option<String>,
 ) -> JoinHandle<()> {
     runtime.spawn(async move {
         let mut backoff = LOGIN1_INITIAL_BACKOFF;
@@ -251,7 +252,12 @@ fn spawn_login1_sleep_watcher(
                 break;
             }
 
-            let system_conn = match Connection::system().await {
+            let conn_result = match system_bus_address.as_deref() {
+                Some(addr) => zbus::connection::Builder::address(addr).build().await,
+                None => Connection::system().await,
+            };
+
+            let system_conn = match conn_result {
                 Ok(conn) => conn,
                 Err(err) => {
                     warn!(
@@ -345,6 +351,14 @@ fn spawn_login1_sleep_watcher(
     })
 }
 
+fn spawn_login1_sleep_watcher(
+    runtime: &Handle,
+    reapplier: Arc<DebouncedReapplier>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_login1_sleep_watcher_with_address(runtime.clone(), reapplier, shutdown_rx, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +430,65 @@ HOTPLUG=1\0";
         assert!(stopped);
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
         assert_eq!(next_backoff(Duration::from_secs(20)), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn exponential_backoff_sequence_doubles_and_caps_at_30s() {
+        let mut current = LOGIN1_INITIAL_BACKOFF;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            seen.push(current);
+            current = next_backoff(current);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn login1_watcher_with_unreachable_address_backs_off_and_shuts_down_cleanly() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let reapplier = Arc::new(DebouncedReapplier::new(
+            Handle::current(),
+            Duration::from_millis(20),
+            move || {
+                let counter = Arc::clone(&calls_cb);
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        ));
+
+        let missing_path = std::env::temp_dir().join(format!(
+            "nvpanel-nonexistent-login1-{}.sock",
+            std::process::id()
+        ));
+        let missing_socket = format!("unix:path={}", missing_path.display());
+        let handle = spawn_login1_sleep_watcher_with_address(
+            Handle::current(),
+            reapplier,
+            shutdown_rx,
+            Some(missing_socket),
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shutdown_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("watcher login1 deve encerrar sem aguardar backoff completo")
+            .expect("task do watcher nao deve entrar em panico");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

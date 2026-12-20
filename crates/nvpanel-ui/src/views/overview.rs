@@ -2,8 +2,8 @@
 
 use crate::app::{Message, NvPanelApp, ServiceStatus};
 use crate::theme;
-use crate::views::{metric_tile, section_card};
-use iced::widget::{button, column, container, row, text, Space};
+use crate::views::{metric_tile, offline_service_banner, safe_mode_banner, section_card, yes_no};
+use iced::widget::{button, column, row, text, Space};
 use iced::{Alignment, Element, Length};
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
@@ -13,55 +13,43 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         } else {
             "Telemetria sob demanda (polling 1s ativo nesta aba)"
         })
-        .size(13)
-        .color(theme::TEXT_SECONDARY),
-        Space::with_width(Length::Fill),
+        .size(theme::TEXT_SM)
+        .color(theme::TEXT_SECONDARY)
+        .width(Length::Fill),
         button(
             text(if app.telemetry_paused {
                 "Retomar telemetria"
             } else {
                 "Pausar telemetria"
             })
-            .size(13),
+            .size(theme::TEXT_SM),
         )
-        .padding([6, 12])
+        .padding([theme::SPACE_XS + 2.0, theme::SPACE_MD])
         .style(theme::secondary_button_style)
         .on_press(Message::ToggleTelemetryPause),
-        button(text("Atualizar agora").size(13))
-            .padding([6, 12])
+        button(text("Atualizar agora").size(theme::TEXT_SM))
+            .padding([theme::SPACE_XS + 2.0, theme::SPACE_MD])
             .style(theme::primary_button_style)
             .on_press_maybe(
                 (matches!(app.daemon_status, ServiceStatus::Connected) && !app.telemetry_in_flight)
                     .then_some(Message::RefreshTelemetryNow),
             ),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    .spacing(theme::SPACE_SM)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
 
     match &app.daemon_status {
         ServiceStatus::Offline(err) => {
-            let offline_panel = container(
-                column![
-                    text("Daemon GPU (org.nvpanel.Daemon) indisponivel")
-                        .size(16)
-                        .color(theme::ACCENT_DANGER),
-                    text(err).size(13).color(theme::TEXT_SECONDARY),
-                    text("As demais abas que dependem apenas do agente KDE continuam funcionando normalmente.")
-                        .size(12)
-                        .color(theme::TEXT_SECONDARY),
-                    button(text("Tentar reconectar").size(13))
-                        .padding([8, 14])
-                        .style(theme::primary_button_style)
-                        .on_press(Message::ReconnectDaemon),
-                ]
-                .spacing(10),
-            )
-            .padding(16)
-            .width(Length::Fill)
-            .style(theme::error_banner_style);
+            let offline_panel = offline_service_banner(
+                "Daemon GPU (org.nvpanel.Daemon) indisponivel",
+                err,
+                "As demais abas que dependem apenas do agente KDE continuam funcionando normalmente.",
+                Message::ReconnectDaemon,
+            );
 
             return column![controls, offline_panel]
-                .spacing(14)
+                .spacing(theme::SPACE_LG)
                 .width(Length::Fill)
                 .into();
         }
@@ -69,11 +57,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             let loading = section_card(
                 "Status da Conexao",
                 text("Conectando ao servico System D-Bus org.nvpanel.Daemon...")
-                    .size(13)
+                    .size(theme::TEXT_SM)
                     .color(theme::TEXT_SECONDARY),
             );
             return column![controls, loading]
-                .spacing(14)
+                .spacing(theme::SPACE_LG)
                 .width(Length::Fill)
                 .into();
         }
@@ -84,14 +72,24 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         let empty = section_card(
             "Telemetria",
             text("Aguardando primeira leitura de telemetria da GPU...")
-                .size(13)
+                .size(theme::TEXT_SM)
                 .color(theme::TEXT_SECONDARY),
         );
         return column![controls, empty]
-            .spacing(14)
+            .spacing(theme::SPACE_LG)
             .width(Length::Fill)
             .into();
     };
+
+    let mut page = column![controls]
+        .spacing(theme::SPACE_LG)
+        .width(Length::Fill);
+
+    if let Some(diag) = &app.daemon_diagnostics {
+        if diag.safe_mode_active {
+            page = page.push(safe_mode_banner(&diag.safe_mode_reason));
+        }
+    }
 
     let pstate_label = if t.pstate == u8::MAX {
         String::from("Desconhecido")
@@ -128,7 +126,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 format!("Performance State: {pstate_label}"),
             ),
         ]
-        .spacing(12)
+        .spacing(theme::SPACE_MD)
         .width(Length::Fill),
     );
 
@@ -158,7 +156,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             format!("{} ventoinha(s) reportada(s)", t.fan_speeds_percent.len()),
         ),
     ]
-    .spacing(12)
+    .spacing(theme::SPACE_MD)
     .width(Length::Fill);
 
     let metrics_row_2 = row![
@@ -186,19 +184,17 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             ),
         ),
     ]
-    .spacing(12)
+    .spacing(theme::SPACE_MD)
     .width(Length::Fill);
 
     let metrics_card = section_card(
         "Telemetria em Tempo Real",
         column![metrics_row_1, metrics_row_2]
-            .spacing(12)
+            .spacing(theme::SPACE_MD)
             .width(Length::Fill),
     );
 
-    let mut page = column![controls, gpu_header, metrics_card]
-        .spacing(14)
-        .width(Length::Fill);
+    page = page.push(gpu_header).push(metrics_card);
 
     if let Some(diag) = &app.daemon_diagnostics {
         let safety_text = if diag.safe_mode_active {
@@ -230,19 +226,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     ),
                 ),
             ]
-            .spacing(12)
+            .spacing(theme::SPACE_MD)
             .width(Length::Fill),
         );
         page = page.push(diag_summary);
     }
 
+    page = page.push(Space::with_height(Length::Fixed(theme::SPACE_XS)));
     page.into()
-}
-
-fn yes_no(flag: bool) -> &'static str {
-    if flag {
-        "sim"
-    } else {
-        "nao"
-    }
 }

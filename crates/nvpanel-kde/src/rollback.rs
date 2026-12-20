@@ -400,4 +400,138 @@ mod tests {
             "thread sem contexto Tokio entrou em panico ao agendar rollback"
         );
     }
+
+    #[tokio::test]
+    async fn default_timeout_is_15_seconds_and_expiry_timestamp_is_consistent() {
+        assert_eq!(DEFAULT_ROLLBACK_TIMEOUT, Duration::from_secs(15));
+        let runner = MockKScreenRunner::new("{}");
+        let bridge = Arc::new(KScreenBridge::new(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>
+        ));
+        let manager = DisplayRollbackManager::with_default_timeout(bridge, Handle::current());
+        assert_eq!(manager.timeout(), Duration::from_secs(15));
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let pending = manager
+            .arm(
+                RevertPlan {
+                    output_name: String::from("DP-1"),
+                    previous_mode_id: String::from("2"),
+                },
+                String::from("saida DP-1: modo 2 -> 1"),
+            )
+            .unwrap();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        assert!(pending.expires_unix_secs >= before + 15);
+        assert!(pending.expires_unix_secs <= after + 16);
+
+        manager.confirm(&pending.token).unwrap();
+        assert!(!manager.pending().active);
+    }
+
+    #[tokio::test]
+    async fn revert_now_error_propagates_and_clears_pending_for_next_change() {
+        let runner = MockKScreenRunner::new("{}");
+        *runner.fail_next_write.lock().unwrap() = true;
+        let bridge = Arc::new(KScreenBridge::new(
+            Arc::clone(&runner) as Arc<dyn KScreenRunner>
+        ));
+        let manager =
+            DisplayRollbackManager::new(bridge, Duration::from_secs(15), Handle::current());
+
+        let first = manager
+            .arm(
+                RevertPlan {
+                    output_name: String::from("DP-1"),
+                    previous_mode_id: String::from("2"),
+                },
+                String::from("primeira mudanca"),
+            )
+            .unwrap();
+        assert!(first.active);
+
+        let err = manager.revert_now().await.unwrap_err();
+        assert!(matches!(err, RollbackError::RevertFailed(_)));
+        assert!(!manager.pending().active);
+
+        // Estado limpo permite armar nova mudanca imediatamente apos erro de reversao
+        let second = manager
+            .arm(
+                RevertPlan {
+                    output_name: String::from("DP-1"),
+                    previous_mode_id: String::from("3"),
+                },
+                String::from("segunda mudanca"),
+            )
+            .unwrap();
+        assert!(second.active);
+        assert_ne!(first.token, second.token);
+        manager.confirm(&second.token).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_rollback_handles_revert_error_deterministically_via_channel() {
+        use crate::kscreen::{CommandOutput, KScreenFuture};
+
+        struct ChannelFailRunner {
+            reverted_tx: Mutex<Option<oneshot::Sender<Vec<String>>>>,
+        }
+
+        impl KScreenRunner for ChannelFailRunner {
+            fn run<'a>(
+                &'a self,
+                args: &'a [String],
+            ) -> KScreenFuture<'a, Result<CommandOutput, KScreenError>> {
+                let args_owned = args.to_vec();
+                Box::pin(async move {
+                    if let Some(tx) = self.reverted_tx.lock().unwrap().take() {
+                        let _ = tx.send(args_owned);
+                    }
+                    Ok(CommandOutput {
+                        stdout: String::new(),
+                        stderr: String::from("falha simulada na reversao"),
+                        success: false,
+                        exit_code: 1,
+                    })
+                })
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let (reverted_tx, reverted_rx) = oneshot::channel();
+        let runner = Arc::new(ChannelFailRunner {
+            reverted_tx: Mutex::new(Some(reverted_tx)),
+        });
+        let bridge = Arc::new(KScreenBridge::new(runner as Arc<dyn KScreenRunner>));
+        let manager =
+            DisplayRollbackManager::new(bridge, Duration::from_millis(40), Handle::current());
+
+        let pending = manager
+            .arm(
+                RevertPlan {
+                    output_name: String::from("DP-1"),
+                    previous_mode_id: String::from("2"),
+                },
+                String::from("saida DP-1: modo 2 -> 1"),
+            )
+            .unwrap();
+        assert!(pending.active);
+
+        let args = tokio::time::timeout(Duration::from_secs(2), reverted_rx)
+            .await
+            .expect("timer de rollback automatico deve disparar")
+            .expect("canal deve receber argumentos da tentativa de reversao");
+        assert_eq!(args, vec![String::from("output.DP-1.mode.2")]);
+        assert!(!manager.pending().active);
+    }
 }

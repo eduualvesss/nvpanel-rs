@@ -1531,4 +1531,254 @@ mod tests {
         }
         assert!(!displays.is_empty(), "nenhuma saida encontrada no NVKMS");
     }
+
+    #[test]
+    fn dvi_i_shared_physical_index_deduplicates_and_prefers_connected_dpy() {
+        struct DviIMock;
+
+        impl NvkmsTransport for DviIMock {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                match cmd {
+                    ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                        let params = as_mut_struct::<ffi::NvKmsAllocDeviceParams>(payload);
+                        params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                        params.reply.deviceHandle = 1;
+                        params.reply.numDisps = 1;
+                        params.reply.dispHandles[0] = 10;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_FREE_DEVICE => Ok(()),
+                    ffi::NVKMS_IOCTL_QUERY_DISP => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDispParams>(payload);
+                        // Conector DVI-I fisico 0 com dois dpys: 0x100 (VGA desconectado) e 0x200 (TMDS conectado)
+                        params.reply.validDpys.opaqueDpyIdList = 0x100 | 0x200;
+                        params.reply.numConnectors = 2;
+                        params.reply.connectorHandles[0] = 1;
+                        params.reply.connectorHandles[1] = 2;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorStaticDataParams>(payload);
+                        params.reply.type_ = ffi::NVKMS_CONNECTOR_TYPE_DVI_I;
+                        params.reply.physicalIndex = 0;
+                        match params.request.connectorHandle {
+                            1 => {
+                                params.reply.dpyId.opaqueDpyId = 0x100;
+                                params.reply.typeIndex = 0;
+                            }
+                            2 => {
+                                params.reply.dpyId.opaqueDpyId = 0x200;
+                                params.reply.typeIndex = 1;
+                            }
+                            other => panic!("connectorHandle inesperado: {other}"),
+                        }
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorDynamicDataParams>(payload);
+                        params.reply.detectComplete = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                        params.reply.connectorHandle = match params.request.dpyId.opaqueDpyId {
+                            0x100 => 1,
+                            0x200 => 2,
+                            other => panic!("dpyId inesperado: {other:#x}"),
+                        };
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                        params.reply.connected = u8::from(params.request.dpyId.opaqueDpyId == 0x200);
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                        params.reply.common.readable = 1;
+                        params.reply.common.writable = 1;
+                        params.reply.common.type_ = ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE;
+                        params.reply.common.u.range.min = -1024;
+                        params.reply.common.u.range.max = 1023;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => {
+                        let params = as_mut_struct::<ffi::NvKmsGetDpyAttributeParams>(payload);
+                        if params.request.attribute == ffi::NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE
+                            && params.request.dpyId.opaqueDpyId == 0x200
+                        {
+                            params.reply.value = 180;
+                            Ok(())
+                        } else {
+                            Err(NvkmsError::IoctlFailed {
+                                cmd,
+                                errno: libc::EPERM,
+                                message: String::from("inativo"),
+                            })
+                        }
+                    }
+                    other => panic!("cmd inesperado no DVI-I mock: {other}"),
+                }
+            }
+        }
+
+        let client = NvkmsClient::with_transport(Box::new(DviIMock), vec![0]);
+        let displays = client.list_displays().unwrap();
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0].output_name, "DVI-I-1");
+        assert_eq!(displays[0].dpy_id, 0x200);
+        assert!(displays[0].connected);
+        assert_eq!(displays[0].vibrance, Some(180));
+    }
+
+    #[test]
+    fn device_guard_frees_device_on_query_disp_failure() {
+        struct FailQueryDispMock {
+            calls: Arc<StdMutex<Vec<u32>>>,
+            free_calls: Arc<StdMutex<usize>>,
+        }
+
+        impl NvkmsTransport for FailQueryDispMock {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                self.calls.lock().unwrap().push(cmd);
+                match cmd {
+                    ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                        let params = as_mut_struct::<ffi::NvKmsAllocDeviceParams>(payload);
+                        params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                        params.reply.deviceHandle = 7;
+                        params.reply.numDisps = 1;
+                        params.reply.dispHandles[0] = 70;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DISP => Err(NvkmsError::IoctlFailed {
+                        cmd,
+                        errno: libc::EIO,
+                        message: String::from("query disp falhou"),
+                    }),
+                    ffi::NVKMS_IOCTL_FREE_DEVICE => {
+                        let params = as_mut_struct::<ffi::NvKmsFreeDeviceParams>(payload);
+                        assert_eq!(params.request.deviceHandle, 7);
+                        *self.free_calls.lock().unwrap() += 1;
+                        Ok(())
+                    }
+                    other => panic!("cmd inesperado: {other}"),
+                }
+            }
+        }
+
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let free_calls = Arc::new(StdMutex::new(0));
+        let client = NvkmsClient::with_transport(
+            Box::new(FailQueryDispMock {
+                calls: Arc::clone(&calls),
+                free_calls: Arc::clone(&free_calls),
+            }),
+            vec![0],
+        );
+
+        assert!(matches!(
+            client.list_displays(),
+            Err(NvkmsError::IoctlFailed {
+                cmd: ffi::NVKMS_IOCTL_QUERY_DISP,
+                ..
+            })
+        ));
+        assert_eq!(*free_calls.lock().unwrap(), 1);
+        assert_eq!(*calls.lock().unwrap().last().unwrap(), ffi::NVKMS_IOCTL_FREE_DEVICE);
+    }
+
+    #[test]
+    fn set_digital_vibrance_rejects_non_writable_attribute_before_write() {
+        struct ReadOnlyAttrMock {
+            calls: Arc<StdMutex<Vec<u32>>>,
+            free_calls: Arc<StdMutex<usize>>,
+        }
+
+        impl NvkmsTransport for ReadOnlyAttrMock {
+            fn ioctl_raw(&self, cmd: u32, payload: &mut [u8]) -> Result<(), NvkmsError> {
+                self.calls.lock().unwrap().push(cmd);
+                match cmd {
+                    ffi::NVKMS_IOCTL_ALLOC_DEVICE => {
+                        let params = as_mut_struct::<ffi::NvKmsAllocDeviceParams>(payload);
+                        params.reply.status = ffi::NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
+                        params.reply.deviceHandle = 1;
+                        params.reply.numDisps = 1;
+                        params.reply.dispHandles[0] = 10;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_FREE_DEVICE => {
+                        *self.free_calls.lock().unwrap() += 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DISP => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDispParams>(payload);
+                        params.reply.validDpys.opaqueDpyIdList = 0x100;
+                        params.reply.numConnectors = 1;
+                        params.reply.connectorHandles[0] = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorStaticDataParams>(payload);
+                        params.reply.dpyId.opaqueDpyId = 0x100;
+                        params.reply.type_ = ffi::NVKMS_CONNECTOR_TYPE_DP;
+                        params.reply.physicalIndex = 0;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsQueryConnectorDynamicDataParams>(payload);
+                        params.reply.detectComplete = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_STATIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyStaticDataParams>(payload);
+                        params.reply.connectorHandle = 100;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA => {
+                        let params = as_mut_struct::<ffi::NvKmsQueryDpyDynamicDataParams>(payload);
+                        params.reply.connected = 1;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES => {
+                        let params =
+                            as_mut_struct::<ffi::NvKmsGetDpyAttributeValidValuesParams>(payload);
+                        params.reply.common.readable = 1;
+                        params.reply.common.writable = 0;
+                        params.reply.common.type_ = ffi::NV_KMS_ATTRIBUTE_TYPE_RANGE;
+                        params.reply.common.u.range.min = -1024;
+                        params.reply.common.u.range.max = 1023;
+                        Ok(())
+                    }
+                    ffi::NVKMS_IOCTL_GET_DPY_ATTRIBUTE => Err(NvkmsError::IoctlFailed {
+                        cmd,
+                        errno: libc::EPERM,
+                        message: String::from("ignorado"),
+                    }),
+                    other => panic!("cmd inesperado: {other}"),
+                }
+            }
+        }
+
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let free_calls = Arc::new(StdMutex::new(0));
+        let client = NvkmsClient::with_transport(
+            Box::new(ReadOnlyAttrMock {
+                calls: Arc::clone(&calls),
+                free_calls: Arc::clone(&free_calls),
+            }),
+            vec![0],
+        );
+
+        assert!(matches!(
+            client.set_digital_vibrance("DP-1", 100),
+            Err(NvkmsError::AttributeUnsupported { .. })
+        ));
+        assert!(!calls.lock().unwrap().contains(&ffi::NVKMS_IOCTL_SET_DPY_ATTRIBUTE));
+        assert_eq!(*free_calls.lock().unwrap(), 1);
+    }
 }

@@ -13,7 +13,8 @@ use crate::polkit::{
 use crate::profiles::{ProfileStore, ProfileStoreError};
 use crate::watchdog::{ApplyLockCoordinator, WatchdogConfig, WatchdogError};
 pub use crate::watchers::{
-    spawn_login1_resume_watcher, spawn_name_owner_watcher, spawn_name_owner_watcher_with_shutdown,
+    spawn_login1_resume_watcher, spawn_login1_resume_watcher_with_address,
+    spawn_name_owner_watcher, spawn_name_owner_watcher_with_shutdown,
 };
 use nvpanel_core::{
     CoreError, CoreMode, GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint,
@@ -111,20 +112,25 @@ impl DaemonState {
 
     pub async fn get_telemetry(&self) -> fdo::Result<GpuTelemetry> {
         let (active_profile, active_lease_count) = {
+            // Ordem fixa de locks (`leases` -> `read_cache`) para evitar deadlock e
+            // evitar clonar `active_profile` em cache hits dentro do TTL.
             let mgr = self.leases.lock().map_err(lock_poisoned_err)?;
-            (mgr.effective_profile().name.clone(), mgr.len() as u32)
-        };
+            let active_profile = mgr.effective_profile().name.as_str();
+            let active_lease_count = mgr.len() as u32;
 
-        if let Ok(cache) = self.read_cache.lock() {
-            if let Some((ts, ref cached)) = cache.telemetry {
-                if ts.elapsed() < self.read_cache_ttl
-                    && cached.active_profile == active_profile
-                    && cached.active_lease_count == active_lease_count
-                {
-                    return Ok(cached.clone());
+            if let Ok(cache) = self.read_cache.lock() {
+                if let Some((ts, ref cached)) = cache.telemetry {
+                    if ts.elapsed() < self.read_cache_ttl
+                        && cached.active_profile == active_profile
+                        && cached.active_lease_count == active_lease_count
+                    {
+                        return Ok(cached.clone());
+                    }
                 }
             }
-        }
+
+            (active_profile.to_owned(), active_lease_count)
+        };
 
         let telemetry = self
             .worker
@@ -1538,6 +1544,25 @@ mod tests {
         assert_eq!(t3.active_profile, "tuned");
         assert_eq!(t3.power_limit_mw, 132_000);
         assert_eq!(fixture.hw_state.lock().unwrap().telemetry_reads, 2);
+
+        // Diagnostico e curva V/F tambem usam cache TTL e invalidam em mutacao
+        let d1 = fixture.state.get_diagnostics().await.unwrap();
+        let d2 = fixture.state.get_diagnostics().await.unwrap();
+        assert_eq!(d1, d2);
+        let v1 = fixture.state.get_vf_curve().await.unwrap();
+        let v2 = fixture.state.get_vf_curve().await.unwrap();
+        assert_eq!(v1, v2);
+
+        fixture
+            .state
+            .reset_to_stock_as(":1.10")
+            .await
+            .unwrap();
+        let d3 = fixture.state.get_diagnostics().await.unwrap();
+        assert_eq!(d3.vf_clock_divisor, 2);
+        let t4 = fixture.state.get_telemetry().await.unwrap();
+        assert_eq!(t4.active_profile, "stock");
+        assert_eq!(fixture.hw_state.lock().unwrap().telemetry_reads, 3);
 
         fixture.worker.shutdown().await.unwrap();
     }
