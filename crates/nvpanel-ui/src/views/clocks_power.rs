@@ -22,12 +22,10 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     }
 
     // Faixa de presets rapidos
-    let mut presets_row = row![
-        text("Presets")
-            .font(theme::font_ui())
-            .size(theme::TEXT_LABEL)
-            .color(theme::TEXT_MUTED),
-    ]
+    let mut presets_row = row![text("Presets")
+        .font(theme::font_ui())
+        .size(theme::TEXT_LABEL)
+        .color(theme::TEXT_MUTED),]
     .spacing(6)
     .align_y(Alignment::Center);
 
@@ -71,7 +69,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     let power_watts = f64::from(app.staged.tuning.power_limit_mw) as f32 / 1000.0;
     let power_min_w = f64::from(p_min_mw) as f32 / 1000.0;
     let power_max_w = f64::from(p_max_mw) as f32 / 1000.0;
-    let power_pct = (f64::from(app.staged.tuning.power_limit_mw) / f64::from(p_def_mw) * 100.0) as f32;
+    let power_pct =
+        (f64::from(app.staged.tuning.power_limit_mw) / f64::from(p_def_mw) * 100.0) as f32;
     let power_min_pct = (f64::from(p_min_mw) / f64::from(p_def_mw) * 100.0) as f32;
     let power_max_pct = (f64::from(p_max_mw) / f64::from(p_def_mw) * 100.0) as f32;
 
@@ -171,10 +170,14 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center),
             row![
-                slider(power_min_w..=power_max_w, power_watts, Message::PowerLimitWattsChanged)
-                    .step(1.0_f32)
-                    .width(Length::Fill)
-                    .style(theme::slider_style),
+                slider(
+                    power_min_w..=power_max_w,
+                    power_watts,
+                    Message::PowerLimitWattsChanged
+                )
+                .step(1.0_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style),
                 text_input("120.0", &app.power_limit_input)
                     .on_input(Message::PowerLimitInputChanged)
                     .font(theme::font_mono())
@@ -206,10 +209,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .font(theme::font_ui_medium())
                         .size(theme::TEXT_BODY)
                         .color(theme::TEXT_PRIMARY),
-                    text(format!("Valor atual reportado pela VBIOS/NVML (padrao {def_temp_limit_c} C)."))
-                        .font(theme::font_ui())
-                        .size(theme::TEXT_MICRO)
-                        .color(theme::TEXT_MUTED),
+                    text(format!(
+                        "Valor atual reportado pela VBIOS/NVML (padrao {def_temp_limit_c} C)."
+                    ))
+                    .font(theme::font_ui())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
                 ]
                 .spacing(2)
                 .width(Length::Fill),

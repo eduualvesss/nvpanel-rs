@@ -12,12 +12,12 @@ pub mod realtime;
 pub mod resolution;
 pub mod vf_curve;
 
+pub use crate::widgets::LogoCanvas;
+
 use crate::state::Message;
 use crate::theme::{self, BadgeTone};
-use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, column, container, row, text, Space};
-use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Alignment, Element, Length};
 use nvpanel_core::PendingDisplayChange;
 
 pub fn yes_no(flag: bool) -> &'static str {
@@ -69,9 +69,7 @@ pub fn section_card_with_right<'a>(
                 .width(Length::Fill)
                 .style(theme::card_header_style),
             hairline(),
-            container(content.into())
-                .padding(14)
-                .width(Length::Fill),
+            container(content.into()).padding(14).width(Length::Fill),
         ]
         .width(Length::Fill),
     )
@@ -267,66 +265,4 @@ pub fn offline_service_banner<'a>(
     .width(Length::Fill)
     .style(theme::error_banner_style)
     .into()
-}
-
-/// Logo geometrico minimalista `N` (moldura `#1d2128` + borda `#76b900` + `N` verde).
-pub struct LogoCanvas;
-
-impl LogoCanvas {
-    pub fn element<'a>(size: f32) -> Element<'a, Message> {
-        canvas::Canvas::new(Self)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .into()
-    }
-}
-
-impl canvas::Program<Message> for LogoCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let s = bounds.width.min(bounds.height);
-        let pad = s * 0.08;
-        let rect_size = s - pad * 2.0;
-
-        let outer = Path::rounded_rectangle(
-            Point::new(pad, pad),
-            Size::new(rect_size, rect_size),
-            (s * 0.16).into(),
-        );
-        frame.fill(&outer, theme::BG_PANEL);
-        frame.stroke(
-            &outer,
-            Stroke::default()
-                .with_color(theme::ACCENT_NV)
-                .with_width((s * 0.07).max(1.2)),
-        );
-
-        let left = s * 0.30;
-        let right = s * 0.70;
-        let top = s * 0.27;
-        let bottom = s * 0.73;
-        let n_path = Path::new(|b| {
-            b.move_to(Point::new(left, bottom));
-            b.line_to(Point::new(left, top));
-            b.line_to(Point::new(right, bottom));
-            b.line_to(Point::new(right, top));
-        });
-        frame.stroke(
-            &n_path,
-            Stroke::default()
-                .with_color(theme::ACCENT_NV)
-                .with_width((s * 0.12).max(2.0)),
-        );
-
-        vec![frame.into_geometry()]
-    }
 }

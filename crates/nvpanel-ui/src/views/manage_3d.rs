@@ -12,7 +12,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         let active = app.three_d_scope == scope;
         button(
             text(label)
-                .font(if active { theme::font_ui_semibold() } else { theme::font_ui() })
+                .font(if active {
+                    theme::font_ui_semibold()
+                } else {
+                    theme::font_ui()
+                })
                 .size(theme::TEXT_BODY),
         )
         .padding([6.0, 14.0])
@@ -48,25 +52,23 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         );
     }
 
-    let mut rows = column![
-        container(
-            row![
-                text("Recurso")
-                    .font(theme::font_ui_semibold())
-                    .size(theme::TEXT_LABEL)
-                    .color(theme::TEXT_MUTED)
-                    .width(Length::FillPortion(6)),
-                text("Configuracao (nvpanel-run env)")
-                    .font(theme::font_ui_semibold())
-                    .size(theme::TEXT_LABEL)
-                    .color(theme::TEXT_MUTED)
-                    .width(Length::FillPortion(5)),
-            ]
-            .padding([6.0, 10.0])
-            .width(Length::Fill),
-        )
-        .style(theme::inset_surface_style),
-    ]
+    let mut rows = column![container(
+        row![
+            text("Recurso")
+                .font(theme::font_ui_semibold())
+                .size(theme::TEXT_LABEL)
+                .color(theme::TEXT_MUTED)
+                .width(Length::FillPortion(6)),
+            text("Configuracao (nvpanel-run env)")
+                .font(theme::font_ui_semibold())
+                .size(theme::TEXT_LABEL)
+                .color(theme::TEXT_MUTED)
+                .width(Length::FillPortion(5)),
+        ]
+        .padding([6.0, 10.0])
+        .width(Length::Fill),
+    )
+    .style(theme::inset_surface_style),]
     .spacing(4)
     .width(Length::Fill);
 
@@ -170,7 +172,10 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     };
 
     column![
-        container(top_bar).padding(10).width(Length::Fill).style(theme::card_style),
+        container(top_bar)
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::card_style),
         section_card(
             "Parametros 3D (Variaveis de Ambiente OpenGL/Vulkan/DXVK/VKD3D)",
             column![rows, desc_box].spacing(12).width(Length::Fill),

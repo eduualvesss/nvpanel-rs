@@ -3,12 +3,66 @@
 use crate::app::NvPanelApp;
 use crate::state::{Message, PollingInterval, ServiceStatus};
 use crate::theme;
-use crate::views::charts::RealtimeLineChart;
 use crate::views::{offline_service_banner, section_card_with_right};
+use crate::widgets::RealtimeLineChart;
 use iced::widget::{button, canvas::Canvas, column, container, row, text, Space};
 use iced::{Alignment, Element, Length};
 
+fn realtime_chart_card<'a>(
+    title: &'static str,
+    values: Vec<f32>,
+    unit: &'static str,
+    color: iced::Color,
+    y_min: f32,
+    y_max: f32,
+    cache: &'a iced::widget::canvas::Cache,
+) -> Element<'a, Message> {
+    let cur = values
+        .last()
+        .map(|v| format!("{v:.0} {unit}"))
+        .unwrap_or_else(|| format!("-- {unit}"));
+    let mm = if let (Some(&first), false) = (values.first(), values.is_empty()) {
+        let mut lo = first;
+        let mut hi = first;
+        for &v in &values {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        format!("Min {lo:.0} / Max {hi:.0} {unit}")
+    } else {
+        String::from("Sem amostras")
+    };
+
+    let header_right: Element<'a, Message> = row![
+        text(mm)
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_MUTED),
+        text(cur)
+            .font(theme::font_mono_semibold())
+            .size(theme::TEXT_BODY)
+            .color(color),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into();
+
+    let chart = Canvas::new(RealtimeLineChart {
+        values,
+        y_min,
+        y_max,
+        unit,
+        line_color: color,
+        cache,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(185.0));
+
+    section_card_with_right(title, Some(header_right), chart)
+}
+
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
+    let chart_card = realtime_chart_card;
     if let ServiceStatus::Offline(err) = &app.daemon_status {
         return offline_service_banner(
             "Daemon GPU (org.nvpanel.Daemon) indisponivel",
@@ -24,12 +78,10 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         "Pausar Telemetria"
     };
 
-    let mut polling_row = row![
-        text("Intervalo")
-            .font(theme::font_ui())
-            .size(theme::TEXT_LABEL)
-            .color(theme::TEXT_MUTED),
-    ]
+    let mut polling_row = row![text("Intervalo")
+        .font(theme::font_ui())
+        .size(theme::TEXT_LABEL)
+        .color(theme::TEXT_MUTED),]
     .spacing(6)
     .align_y(Alignment::Center);
 
@@ -81,7 +133,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .style(theme::card_style);
 
     let temp_vals: Vec<f32> = app.history.samples.iter().map(|s| s.temp_c).collect();
-    let core_vals: Vec<f32> = app.history.samples.iter().map(|s| s.core_clock_mhz).collect();
+    let core_vals: Vec<f32> = app
+        .history
+        .samples
+        .iter()
+        .map(|s| s.core_clock_mhz)
+        .collect();
     let pwr_vals: Vec<f32> = app.history.samples.iter().map(|s| s.power_watts).collect();
     let vram_vals: Vec<f32> = app.history.samples.iter().map(|s| s.vram_used_mb).collect();
 
@@ -98,66 +155,48 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         .filter(|&v| v > 0.0)
         .unwrap_or(140.0);
 
-    let chart_card = |title: &'static str,
-                      values: Vec<f32>,
-                      unit: &'static str,
-                      color: iced::Color,
-                      y_min: f32,
-                      y_max: f32|
-     -> Element<'_, Message> {
-        let cur = values
-            .last()
-            .map(|v| format!("{v:.0} {unit}"))
-            .unwrap_or_else(|| format!("-- {unit}"));
-        let mm = if let (Some(&first), false) = (values.first(), values.is_empty()) {
-            let mut lo = first;
-            let mut hi = first;
-            for &v in &values {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            format!("Min {lo:.0} / Max {hi:.0} {unit}")
-        } else {
-            String::from("Sem amostras")
-        };
-
-        let header_right: Element<'_, Message> = row![
-            text(mm)
-                .font(theme::font_mono())
-                .size(theme::TEXT_MICRO)
-                .color(theme::TEXT_MUTED),
-            text(cur)
-                .font(theme::font_mono_semibold())
-                .size(theme::TEXT_BODY)
-                .color(color),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into();
-
-        let chart = Canvas::new(RealtimeLineChart {
-            values,
-            y_min,
-            y_max,
-            unit,
-            line_color: color,
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(185.0));
-
-        section_card_with_right(title, Some(header_right), chart)
-    };
-
     let row1 = row![
-        chart_card("Temperatura GPU", temp_vals, "C", theme::CHART_TEMP, 20.0, 95.0),
-        chart_card("Clock Core", core_vals, "MHz", theme::ACCENT_NV, 0.0, 2200.0),
+        chart_card(
+            "Temperatura GPU",
+            temp_vals,
+            "C",
+            theme::CHART_TEMP,
+            20.0,
+            95.0,
+            &app.chart_caches.rt_temp,
+        ),
+        chart_card(
+            "Clock Core",
+            core_vals,
+            "MHz",
+            theme::ACCENT_NV,
+            0.0,
+            2200.0,
+            &app.chart_caches.rt_core,
+        ),
     ]
     .spacing(12)
     .width(Length::Fill);
 
     let row2 = row![
-        chart_card("Consumo de Energia", pwr_vals, "W", theme::CHART_POWER, 0.0, power_max.max(60.0)),
-        chart_card("Uso de VRAM", vram_vals, "MB", theme::CHART_VRAM, 0.0, vram_total),
+        chart_card(
+            "Consumo de Energia",
+            pwr_vals,
+            "W",
+            theme::CHART_POWER,
+            0.0,
+            power_max.max(60.0),
+            &app.chart_caches.rt_power,
+        ),
+        chart_card(
+            "Uso de VRAM",
+            vram_vals,
+            "MB",
+            theme::CHART_VRAM,
+            0.0,
+            vram_total,
+            &app.chart_caches.rt_vram,
+        ),
     ]
     .spacing(12)
     .width(Length::Fill);

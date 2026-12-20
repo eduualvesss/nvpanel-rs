@@ -90,7 +90,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, crate::state::Message> {
             kv_row("Modelo", t.name.clone(), false),
             kv_row("Barramento PCI", t.pci_bus_id.clone(), true),
             kv_row("Driver NVIDIA", t.driver_version.clone(), true),
-            kv_row("VRAM", format!("{} / {} MiB", t.vram_used_mb, t.vram_total_mb), true),
+            kv_row(
+                "VRAM",
+                format!("{} / {} MiB", t.vram_used_mb, t.vram_total_mb),
+                true
+            ),
             kv_row(
                 "Faixa Power Limit",
                 format!(
@@ -101,12 +105,18 @@ pub fn view(app: &NvPanelApp) -> Element<'_, crate::state::Message> {
                 ),
                 true,
             ),
-            kv_row("P-State / Fan", format!("{pstate} / {}", fan_mode_label(t.fan_control_policy)), true),
+            kv_row(
+                "P-State / Fan",
+                format!("{pstate} / {}", fan_mode_label(t.fan_control_policy)),
+                true
+            ),
             kv_row("Perfil Ativo", t.active_profile.clone(), true),
         ]
         .width(Length::Fill)
     } else {
-        column![text("Carregando dados da GPU...").size(theme::TEXT_BODY).color(theme::TEXT_SECONDARY)]
+        column![text("Carregando dados da GPU...")
+            .size(theme::TEXT_BODY)
+            .color(theme::TEXT_SECONDARY)]
     };
 
     let active_output = app
@@ -158,7 +168,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, crate::state::Message> {
     let vf_status = app
         .daemon_diagnostics
         .as_ref()
-        .map(|d| if d.vf_write_validated { "Leitura/Escrita" } else { "Somente leitura" })
+        .map(|d| {
+            if d.vf_write_validated {
+                "Leitura/Escrita"
+            } else {
+                "Somente leitura"
+            }
+        })
         .unwrap_or("N/D");
 
     let linux_table = column![
@@ -191,7 +207,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, crate::state::Message> {
         ServiceStatus::Offline(_) => BadgeTone::Danger,
     };
 
-    let proc_card = |title: &'static str, role: &'static str, desc: &'static str, badge: &'static str, tone: BadgeTone| {
+    let proc_card = |title: &'static str,
+                     role: &'static str,
+                     desc: &'static str,
+                     badge: &'static str,
+                     tone: BadgeTone| {
         container(
             column![
                 row![

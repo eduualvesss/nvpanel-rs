@@ -3,9 +3,11 @@
 use crate::app::NvPanelApp;
 use crate::state::{format_vibrance_percent, ColorChannelSelection, Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
-use crate::views::charts::ColorPreviewCanvas;
 use crate::views::{offline_service_banner, section_card, section_card_with_right, status_badge};
-use iced::widget::{button, canvas::Canvas, column, container, pick_list, row, slider, text, Space};
+use crate::widgets::ColorPreviewCanvas;
+use iced::widget::{
+    button, canvas::Canvas, column, container, pick_list, row, slider, text, Space,
+};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{ColorProfileTarget, ColorRangeKind, ColorSpaceKind};
 
@@ -50,6 +52,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     let preview_canvas = Canvas::new(ColorPreviewCanvas {
         vibrance: app.staged.color.vibrance,
         calibration: app.staged.color.calibration,
+        cache: &app.chart_caches.color_preview,
     })
     .width(Length::Fill)
     .height(Length::Fixed(165.0));
@@ -79,29 +82,31 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
 
     let target_btn = |target: ColorProfileTarget, label: &'static str| {
         let active = app.staged.color.target == target;
-        button(text(label).font(theme::font_mono_medium()).size(theme::TEXT_LABEL))
-            .padding([4.0, 10.0])
-            .style(theme::segmented_button_style(active))
-            .on_press(Message::SelectColorTarget(target))
+        button(
+            text(label)
+                .font(theme::font_mono_medium())
+                .size(theme::TEXT_LABEL),
+        )
+        .padding([4.0, 10.0])
+        .style(theme::segmented_button_style(active))
+        .on_press(Message::SelectColorTarget(target))
     };
 
-    let mut sliders_col = column![
-        row![
-            target_btn(ColorProfileTarget::Sdr, "SDR"),
-            target_btn(ColorProfileTarget::Hdr, "HDR"),
-            Space::with_width(Length::Fill),
-            button(text("Reaplicar cor salva").size(theme::TEXT_LABEL))
-                .padding([4.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press(Message::ReapplySavedColor),
-            button(text("Zerar Cor").size(theme::TEXT_LABEL))
-                .padding([4.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press(Message::ResetDesktopColorStaged),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+    let mut sliders_col = column![row![
+        target_btn(ColorProfileTarget::Sdr, "SDR"),
+        target_btn(ColorProfileTarget::Hdr, "HDR"),
+        Space::with_width(Length::Fill),
+        button(text("Reaplicar cor salva").size(theme::TEXT_LABEL))
+            .padding([4.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press(Message::ReapplySavedColor),
+        button(text("Zerar Cor").size(theme::TEXT_LABEL))
+            .padding([4.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press(Message::ResetDesktopColorStaged),
     ]
+    .spacing(6)
+    .align_y(Alignment::Center),]
     .spacing(14)
     .width(Length::Fill);
 
@@ -137,11 +142,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     .size(theme::TEXT_BODY)
                     .color(theme::ACCENT_NV),
                 ],
-                slider(
-                    -1024.0..=1023.0,
-                    app.staged.color.vibrance as f32,
-                    |v| Message::VibranceChanged(v.round() as i32),
-                )
+                slider(-1024.0..=1023.0, app.staged.color.vibrance as f32, |v| {
+                    Message::VibranceChanged(v.round() as i32)
+                },)
                 .step(1.0_f32)
                 .width(Length::Fill)
                 .style(theme::slider_style),
@@ -161,10 +164,14 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .size(theme::TEXT_BODY)
                         .color(theme::TEXT_PRIMARY),
                 ],
-                slider(0.50..=2.50, active_gamma_f, Message::CalibrationGammaChanged)
-                    .step(0.01_f32)
-                    .width(Length::Fill)
-                    .style(theme::slider_style),
+                slider(
+                    0.50..=2.50,
+                    active_gamma_f,
+                    Message::CalibrationGammaChanged
+                )
+                .step(0.01_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style),
             ]
             .spacing(5),
         )
@@ -181,10 +188,14 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .size(theme::TEXT_BODY)
                         .color(theme::TEXT_PRIMARY),
                 ],
-                slider(-0.50..=0.50, brightness_f, Message::CalibrationBrightnessChanged)
-                    .step(0.01_f32)
-                    .width(Length::Fill)
-                    .style(theme::slider_style),
+                slider(
+                    -0.50..=0.50,
+                    brightness_f,
+                    Message::CalibrationBrightnessChanged
+                )
+                .step(0.01_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style),
             ]
             .spacing(5),
         )
@@ -209,11 +220,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .spacing(5),
         );
 
-    let space_opts = vec![
-        "RGB",
-        "YCbCr444",
-        "YCbCr422",
-    ];
+    let space_opts = vec!["RGB", "YCbCr444", "YCbCr422"];
     let cur_space = match app.staged.color.color_space {
         ColorSpaceKind::YCbCr444 => "YCbCr444",
         ColorSpaceKind::YCbCr422 => "YCbCr422",

@@ -29,7 +29,9 @@ fn default_client() -> &'static IpcClient {
     DEFAULT_IPC_CLIENT.get_or_init(IpcClient::new)
 }
 
-fn lock_conn_cache(cache: &StdMutex<Option<Connection>>) -> std::sync::MutexGuard<'_, Option<Connection>> {
+fn lock_conn_cache(
+    cache: &StdMutex<Option<Connection>>,
+) -> std::sync::MutexGuard<'_, Option<Connection>> {
     match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -59,10 +61,7 @@ impl IpcClient {
         Self::with_addresses(None, None)
     }
 
-    pub fn with_addresses(
-        system_address: Option<String>,
-        session_address: Option<String>,
-    ) -> Self {
+    pub fn with_addresses(system_address: Option<String>, session_address: Option<String>) -> Self {
         Self {
             system_cache: StdMutex::new(None),
             session_cache: StdMutex::new(None),
@@ -358,10 +357,7 @@ impl IpcClient {
         .await
     }
 
-    pub async fn apply_vf_curve(
-        &self,
-        point_offsets_khz: BTreeMap<u8, i32>,
-    ) -> Result<(), String> {
+    pub async fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
         self.run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_daemon().await?;
             proxy
@@ -417,12 +413,15 @@ impl IpcClient {
     ) -> Result<PendingDisplayChange, String> {
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
-            proxy.apply_mode(&output_name, &mode_id).await.map_err(|err| {
-                kde_err(
-                    &format!("falha ao aplicar modo {mode_id} em {output_name}"),
-                    err,
-                )
-            })
+            proxy
+                .apply_mode(&output_name, &mode_id)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao aplicar modo {mode_id} em {output_name}"),
+                        err,
+                    )
+                })
         })
         .await
     }
@@ -483,12 +482,15 @@ impl IpcClient {
     pub async fn set_vibrance(&self, output_name: String, value: i32) -> Result<i32, String> {
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
-            proxy.set_vibrance(&output_name, value).await.map_err(|err| {
-                kde_err(
-                    &format!("falha ao aplicar Digital Vibrance em {output_name}"),
-                    err,
-                )
-            })?;
+            proxy
+                .set_vibrance(&output_name, value)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao aplicar Digital Vibrance em {output_name}"),
+                        err,
+                    )
+                })?;
             Ok(value)
         })
         .await
@@ -568,18 +570,14 @@ async fn open_bus_connection(
         Some(addr) => zbus::connection::Builder::address(addr)
             .build()
             .await
-            .map_err(|err| {
-                IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))
-            }),
+            .map_err(|err| IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))),
         None => {
             let res = if is_system {
                 Connection::system().await
             } else {
                 Connection::session().await
             };
-            res.map_err(|err| {
-                IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))
-            })
+            res.map_err(|err| IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}")))
         }
     }
 }
@@ -641,7 +639,9 @@ pub(crate) fn classify_zbus_error(
         || raw.contains("NameHasNoOwner")
     {
         return (
-            format!("{action}: servico {service_label} indisponivel (verifique '{unit_hint}'): {raw}"),
+            format!(
+                "{action}: servico {service_label} indisponivel (verifique '{unit_hint}'): {raw}"
+            ),
             true,
         );
     }
@@ -652,9 +652,7 @@ pub(crate) fn classify_zbus_error(
     )) {
         if service_label == DAEMON_SERVICE {
             return (
-                format!(
-                    "{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"
-                ),
+                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
                 false,
             );
         }
@@ -965,9 +963,9 @@ mod tests {
         assert!(!invalidate);
         assert!(msg.contains("Autorizacao Polkit negada"));
 
-        let invalid_args = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
-            String::from("power out of range"),
-        )));
+        let invalid_args = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(String::from(
+            "power out of range",
+        ))));
         let (msg, invalidate) = classify_zbus_error(
             KDE_SERVICE,
             KDE_UNIT_HINT,

@@ -4,6 +4,7 @@ use crate::app::NvPanelApp;
 use crate::state::{sort_display_modes, Message, ServiceStatus, TimingChoice};
 use crate::theme::{self, BadgeTone};
 use crate::views::{offline_service_banner, section_card, status_badge};
+use crate::widgets::view_monitors_section;
 use iced::widget::{button, column, container, pick_list, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{compute_cvt_timing, max_cvt_refresh_mhz_for_limits, GamescopeConfig};
@@ -28,65 +29,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         );
     }
 
-    // 1. Diagrama visual dos monitores
-    let mut monitors_row = row![].spacing(12).width(Length::Fill);
-    for out in &app.outputs {
-        if !out.connected && app.outputs.len() > 1 {
-            continue;
-        }
-        let selected = app.selected_output.as_deref() == Some(out.name.as_str());
-        let cur_mode_str = out
-            .modes
-            .iter()
-            .find(|m| m.id == out.current_mode_id)
-            .map(|m| {
-                format!(
-                    "{}x{} @ {:.0} Hz",
-                    m.width,
-                    m.height,
-                    f64::from(m.refresh_mhz) / 1000.0
-                )
-            })
-            .unwrap_or_else(|| String::from("Sem modo"));
-        let role_label = if out.enabled {
-            format!("{} · {} · Principal", out.id, out.name)
-        } else {
-            format!("{} · {} · Desativado", out.id, out.name)
-        };
-        let card = button(
-            container(
-                column![
-                    row![
-                        text(role_label)
-                            .font(theme::font_mono_semibold())
-                            .size(theme::TEXT_BODY)
-                            .color(if selected { theme::ACCENT_NV } else { theme::TEXT_PRIMARY }),
-                        Space::with_width(Length::Fill),
-                        if out.hdr_enabled {
-                            status_badge("HDR", BadgeTone::Accent)
-                        } else {
-                            status_badge("SDR", BadgeTone::Neutral)
-                        },
-                    ]
-                    .align_y(Alignment::Center),
-                    text(cur_mode_str)
-                        .font(theme::font_mono())
-                        .size(theme::TEXT_LABEL)
-                        .color(theme::TEXT_SECONDARY),
-                ]
-                .spacing(6)
-                .width(Length::Fill),
-            )
-            .padding(14)
-            .width(Length::Fixed(280.0))
-            .style(theme::monitor_card_style(selected)),
-        )
-        .padding(0)
-        .style(theme::ghost_button_style(false))
-        .on_press(Message::SelectOutput(out.name.clone()));
-
-        monitors_row = monitors_row.push(card);
-    }
+    // 1. Diagrama visual cacheado + cards dos monitores
+    let monitors_section = view_monitors_section(app);
 
     let Some(output) = app
         .selected_output
@@ -132,9 +76,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         mode_list = mode_list.push(
             button(
                 row![
-                    text(label)
-                        .font(theme::font_mono())
-                        .size(theme::TEXT_BODY),
+                    text(label).font(theme::font_mono()).size(theme::TEXT_BODY),
                     Space::with_width(Length::Fill),
                     text(format!("#{}", mode.id))
                         .font(theme::font_mono())
@@ -151,28 +93,26 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         );
     }
 
-    let mut left_col = column![
-        row![
-            button(
-                text(if app.custom_mode_form.expanded {
-                    "- Fechar Resolucao Personalizada"
-                } else {
-                    "+ Criar Resolucao Personalizada"
-                })
-                .font(theme::font_ui_medium())
-                .size(theme::TEXT_BODY),
-            )
-            .padding([5.0, 12.0])
-            .style(theme::secondary_button_style)
-            .on_press(Message::ToggleCustomModeForm),
-            Space::with_width(Length::Fill),
-            text(format!("{} modos disponiveis", ordered_modes.len()))
-                .font(theme::font_mono())
-                .size(theme::TEXT_MICRO)
-                .color(theme::TEXT_MUTED),
-        ]
-        .align_y(Alignment::Center),
+    let mut left_col = column![row![
+        button(
+            text(if app.custom_mode_form.expanded {
+                "- Fechar Resolucao Personalizada"
+            } else {
+                "+ Criar Resolucao Personalizada"
+            })
+            .font(theme::font_ui_medium())
+            .size(theme::TEXT_BODY),
+        )
+        .padding([5.0, 12.0])
+        .style(theme::secondary_button_style)
+        .on_press(Message::ToggleCustomModeForm),
+        Space::with_width(Length::Fill),
+        text(format!("{} modos disponiveis", ordered_modes.len()))
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_MUTED),
     ]
+    .align_y(Alignment::Center),]
     .spacing(10)
     .width(Length::Fill);
 
@@ -183,7 +123,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 column![
                     row![
                         column![
-                            text("Largura").size(theme::TEXT_MICRO).color(theme::TEXT_MUTED),
+                            text("Largura")
+                                .size(theme::TEXT_MICRO)
+                                .color(theme::TEXT_MUTED),
                             text_input("1280", &app.custom_mode_form.width)
                                 .on_input(Message::CustomWidthChanged)
                                 .font(theme::font_mono())
@@ -194,7 +136,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .spacing(3)
                         .width(Length::FillPortion(1)),
                         column![
-                            text("Altura").size(theme::TEXT_MICRO).color(theme::TEXT_MUTED),
+                            text("Altura")
+                                .size(theme::TEXT_MICRO)
+                                .color(theme::TEXT_MUTED),
                             text_input("1024", &app.custom_mode_form.height)
                                 .on_input(Message::CustomHeightChanged)
                                 .font(theme::font_mono())
@@ -205,7 +149,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .spacing(3)
                         .width(Length::FillPortion(1)),
                         column![
-                            text("Taxa (Hz)").size(theme::TEXT_MICRO).color(theme::TEXT_MUTED),
+                            text("Taxa (Hz)")
+                                .size(theme::TEXT_MICRO)
+                                .color(theme::TEXT_MUTED),
                             text_input("144", &app.custom_mode_form.refresh_hz)
                                 .on_input(Message::CustomRefreshChanged)
                                 .font(theme::font_mono())
@@ -216,7 +162,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .spacing(3)
                         .width(Length::FillPortion(1)),
                         column![
-                            text("Timing CVT").size(theme::TEXT_MICRO).color(theme::TEXT_MUTED),
+                            text("Timing CVT")
+                                .size(theme::TEXT_MICRO)
+                                .color(theme::TEXT_MUTED),
                             pick_list(
                                 &TimingChoice::ALL[..],
                                 Some(app.custom_mode_form.timing),
@@ -293,7 +241,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         stretch: true,
     }
     .format_command("%command%")
-    .unwrap_or_else(|_| String::from("gamescope -w 1280 -h 1024 -W 1920 -H 1080 -S stretch -r 180 -- %command%"));
+    .unwrap_or_else(|_| {
+        String::from("gamescope -w 1280 -h 1024 -W 1920 -H 1080 -S stretch -r 180 -- %command%")
+    });
 
     let right_col = column![
         column![
@@ -370,7 +320,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .width(Length::Fill);
 
     column![
-        section_card("Monitores Conectados", monitors_row),
+        section_card("Monitores Conectados", monitors_section),
         main_grid,
     ]
     .spacing(14)
@@ -382,19 +332,17 @@ fn build_cvt_edid_preview<'a>(app: &'a NvPanelApp, output_name: &str) -> Element
     match app.custom_mode_form.build_request(output_name) {
         Ok(req) => match compute_cvt_timing(req.width, req.height, req.refresh_mhz, req.timing) {
             Ok(preview) => {
-                let mut lines = column![
-                    text(format!(
-                        "CVT: {}x{} total | pclk {:.2} MHz | H {:.1} kHz | V {:.3} Hz",
-                        preview.h_total,
-                        preview.v_total,
-                        preview.pixel_clock_khz as f64 / 1000.0,
-                        f64::from(preview.horizontal_freq_hz) / 1000.0,
-                        f64::from(preview.actual_refresh_mhz) / 1000.0,
-                    ))
-                    .font(theme::font_mono())
-                    .size(theme::TEXT_MICRO)
-                    .color(theme::TEXT_SECONDARY),
-                ]
+                let mut lines = column![text(format!(
+                    "CVT: {}x{} total | pclk {:.2} MHz | H {:.1} kHz | V {:.3} Hz",
+                    preview.h_total,
+                    preview.v_total,
+                    preview.pixel_clock_khz as f64 / 1000.0,
+                    f64::from(preview.horizontal_freq_hz) / 1000.0,
+                    f64::from(preview.actual_refresh_mhz) / 1000.0,
+                ))
+                .font(theme::font_mono())
+                .size(theme::TEXT_MICRO)
+                .color(theme::TEXT_SECONDARY),]
                 .spacing(4);
 
                 if let Some(ref limits) = app.selected_edid_limits {

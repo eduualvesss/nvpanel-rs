@@ -3,8 +3,8 @@
 use crate::app::NvPanelApp;
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
-use crate::views::charts::{effective_vf_khz, InteractiveVfCurveChart};
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
+use crate::widgets::{effective_vf_khz, InteractiveVfCurveChart};
 use iced::widget::{button, canvas::Canvas, column, container, row, text, Space};
 use iced::{Alignment, Element, Length};
 
@@ -51,14 +51,22 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 .padding([5.0, 10.0])
                 .style(theme::secondary_button_style)
                 .on_press_maybe(editable.then_some(Message::VfFlattenFrom900Mv)),
-            button(text("Deslocar Tudo +15 MHz").font(theme::font_mono()).size(theme::TEXT_LABEL))
-                .padding([5.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press_maybe(editable.then_some(Message::VfShiftAll(15))),
-            button(text("Deslocar Tudo -15 MHz").font(theme::font_mono()).size(theme::TEXT_LABEL))
-                .padding([5.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press_maybe(editable.then_some(Message::VfShiftAll(-15))),
+            button(
+                text("Deslocar Tudo +15 MHz")
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_LABEL)
+            )
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press_maybe(editable.then_some(Message::VfShiftAll(15))),
+            button(
+                text("Deslocar Tudo -15 MHz")
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_LABEL)
+            )
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press_maybe(editable.then_some(Message::VfShiftAll(-15))),
             Space::with_width(Length::Fill),
             button(text("Resetar Curva Stock").size(theme::TEXT_LABEL))
                 .padding([5.0, 10.0])
@@ -79,6 +87,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         staged_offsets: &app.staged.tuning.vf_offsets_khz,
         selected_idx: app.selected_vf_point_idx,
         editable,
+        cache: &app.chart_caches.vf_curve,
     })
     .width(Length::Fill)
     .height(Length::Fixed(340.0));
@@ -90,10 +99,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         .unwrap_or(2);
 
     let legend = row![
-        text(format!("{} pontos validos | divisor {divisor}x (GPCCLK)", app.vf_curve.len()))
-            .font(theme::font_mono())
-            .size(theme::TEXT_MICRO)
-            .color(theme::TEXT_MUTED),
+        text(format!(
+            "{} pontos validos | divisor {divisor}x (GPCCLK)",
+            app.vf_curve.len()
+        ))
+        .font(theme::font_mono())
+        .size(theme::TEXT_MICRO)
+        .color(theme::TEXT_MUTED),
         Space::with_width(Length::Fill),
         text("--- Stock")
             .font(theme::font_mono())
@@ -118,22 +130,46 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             let delta_khz = i64::from(eff_khz) - i64::from(p.base_freq_khz);
             column![
                 kv_row("Indice", format!("#{}", p.index), true),
-                kv_row("Tensao", format!("{:.2} mV", f64::from(p.voltage_uv) / 1000.0), true),
-                kv_row("Stock", format!("{:.1} MHz", f64::from(p.base_freq_khz) / 1000.0), true),
-                kv_row("Ativo", format!("{:.1} MHz", f64::from(eff_khz) / 1000.0), true),
-                kv_row("Delta", format!("{:+.1} MHz", delta_khz as f64 / 1000.0), true),
+                kv_row(
+                    "Tensao",
+                    format!("{:.2} mV", f64::from(p.voltage_uv) / 1000.0),
+                    true
+                ),
+                kv_row(
+                    "Stock",
+                    format!("{:.1} MHz", f64::from(p.base_freq_khz) / 1000.0),
+                    true
+                ),
+                kv_row(
+                    "Ativo",
+                    format!("{:.1} MHz", f64::from(eff_khz) / 1000.0),
+                    true
+                ),
+                kv_row(
+                    "Delta",
+                    format!("{:+.1} MHz", delta_khz as f64 / 1000.0),
+                    true
+                ),
                 Space::with_height(Length::Fixed(8.0)),
                 row![
-                    button(text("-13 MHz").font(theme::font_mono()).size(theme::TEXT_LABEL))
-                        .padding([5.0, 10.0])
-                        .width(Length::Fill)
-                        .style(theme::secondary_button_style)
-                        .on_press_maybe(editable.then_some(Message::VfPointStepDelta(-13))),
-                    button(text("+13 MHz").font(theme::font_mono()).size(theme::TEXT_LABEL))
-                        .padding([5.0, 10.0])
-                        .width(Length::Fill)
-                        .style(theme::secondary_button_style)
-                        .on_press_maybe(editable.then_some(Message::VfPointStepDelta(13))),
+                    button(
+                        text("-13 MHz")
+                            .font(theme::font_mono())
+                            .size(theme::TEXT_LABEL)
+                    )
+                    .padding([5.0, 10.0])
+                    .width(Length::Fill)
+                    .style(theme::secondary_button_style)
+                    .on_press_maybe(editable.then_some(Message::VfPointStepDelta(-13))),
+                    button(
+                        text("+13 MHz")
+                            .font(theme::font_mono())
+                            .size(theme::TEXT_LABEL)
+                    )
+                    .padding([5.0, 10.0])
+                    .width(Length::Fill)
+                    .style(theme::secondary_button_style)
+                    .on_press_maybe(editable.then_some(Message::VfPointStepDelta(13))),
                 ]
                 .spacing(8)
                 .width(Length::Fill),
@@ -142,7 +178,10 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .width(Length::Fill)
             .into()
         } else {
-            text("Ponto selecionado invalido.").size(theme::TEXT_LABEL).color(theme::TEXT_MUTED).into()
+            text("Ponto selecionado invalido.")
+                .size(theme::TEXT_LABEL)
+                .color(theme::TEXT_MUTED)
+                .into()
         }
     } else {
         text("Clique em qualquer ponto da curva ao lado para inspecionar tensao, clock base e offset.")

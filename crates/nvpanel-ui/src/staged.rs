@@ -46,11 +46,26 @@ impl Default for TuningState {
 pub fn default_5_point_curve() -> FanCurveConfig {
     FanCurveConfig {
         points: vec![
-            FanCurvePoint { temp_c: 35, speed_percent: 25 },
-            FanCurvePoint { temp_c: 50, speed_percent: 40 },
-            FanCurvePoint { temp_c: 65, speed_percent: 60 },
-            FanCurvePoint { temp_c: 75, speed_percent: 80 },
-            FanCurvePoint { temp_c: 82, speed_percent: 100 },
+            FanCurvePoint {
+                temp_c: 35,
+                speed_percent: 25,
+            },
+            FanCurvePoint {
+                temp_c: 50,
+                speed_percent: 40,
+            },
+            FanCurvePoint {
+                temp_c: 65,
+                speed_percent: 60,
+            },
+            FanCurvePoint {
+                temp_c: 75,
+                speed_percent: 80,
+            },
+            FanCurvePoint {
+                temp_c: 82,
+                speed_percent: 100,
+            },
         ],
         hysteresis_c: 3,
         critical_temp_c: 85,
@@ -78,7 +93,11 @@ impl TuningState {
             core_offset_mhz: t.core_offset_mhz,
             mem_offset_mhz: t.mem_offset_mhz,
             power_limit_mw,
-            temp_limit_c: if t.temp_limit_c > 0 { t.temp_limit_c } else { 83 },
+            temp_limit_c: if t.temp_limit_c > 0 {
+                t.temp_limit_c
+            } else {
+                83
+            },
             persist_boot,
             fan_mode: t.fan_control_policy,
             manual_fan_speed,
@@ -117,7 +136,11 @@ impl TuningState {
         }
     }
 
-    pub fn build_profile(&self, target_name: &str, vf_write_validated: bool) -> Result<GpuProfile, String> {
+    pub fn build_profile(
+        &self,
+        target_name: &str,
+        vf_write_validated: bool,
+    ) -> Result<GpuProfile, String> {
         let core_mode = if vf_write_validated && !self.vf_offsets_khz.is_empty() {
             CoreMode::NvApiVfCurve
         } else {
@@ -272,8 +295,16 @@ pub fn compute_diff(
         changes.push(StagedChange {
             domain: ChangeDomain::Tuning,
             label: String::from("Persistir no Boot"),
-            from: String::from(if applied.tuning.persist_boot { "Sim" } else { "Nao" }),
-            to: String::from(if staged.tuning.persist_boot { "Sim" } else { "Nao" }),
+            from: String::from(if applied.tuning.persist_boot {
+                "Sim"
+            } else {
+                "Nao"
+            }),
+            to: String::from(if staged.tuning.persist_boot {
+                "Sim"
+            } else {
+                "Nao"
+            }),
         });
     }
     if applied.tuning.vf_offsets_khz != staged.tuning.vf_offsets_khz {
@@ -295,8 +326,16 @@ pub fn compute_diff(
         && (applied.tuning.manual_fan_speed != staged.tuning.manual_fan_speed
             || applied.tuning.zero_rpm != staged.tuning.zero_rpm)
     {
-        let a_pct = if applied.tuning.zero_rpm { 0 } else { applied.tuning.manual_fan_speed };
-        let s_pct = if staged.tuning.zero_rpm { 0 } else { staged.tuning.manual_fan_speed };
+        let a_pct = if applied.tuning.zero_rpm {
+            0
+        } else {
+            applied.tuning.manual_fan_speed
+        };
+        let s_pct = if staged.tuning.zero_rpm {
+            0
+        } else {
+            staged.tuning.manual_fan_speed
+        };
         changes.push(StagedChange {
             domain: ChangeDomain::Fan,
             label: String::from("Ventoinha Manual"),
@@ -347,8 +386,14 @@ pub fn compute_diff(
         changes.push(StagedChange {
             domain: ChangeDomain::Color,
             label: String::from("Calibracao ICC"),
-            from: format!("G {:.2}", f64::from(applied.color.calibration.gamma_g_milli) / 1000.0),
-            to: format!("G {:.2}", f64::from(staged.color.calibration.gamma_g_milli) / 1000.0),
+            from: format!(
+                "G {:.2}",
+                f64::from(applied.color.calibration.gamma_g_milli) / 1000.0
+            ),
+            to: format!(
+                "G {:.2}",
+                f64::from(staged.color.calibration.gamma_g_milli) / 1000.0
+            ),
         });
     }
     if applied.color.color_space != staged.color.color_space
@@ -426,8 +471,12 @@ mod tests {
 
         let diff = compute_diff(&applied, &staged);
         assert_eq!(diff.len(), 6);
-        assert!(diff.iter().any(|c| c.domain == ChangeDomain::Tuning && c.label == "Core Offset"));
-        assert!(diff.iter().any(|c| c.domain == ChangeDomain::Color && c.label == "Digital Vibrance"));
+        assert!(diff
+            .iter()
+            .any(|c| c.domain == ChangeDomain::Tuning && c.label == "Core Offset"));
+        assert!(diff
+            .iter()
+            .any(|c| c.domain == ChangeDomain::Color && c.label == "Digital Vibrance"));
         assert!(diff.iter().any(|c| c.domain == ChangeDomain::Fan));
         assert!(diff.iter().any(|c| c.domain == ChangeDomain::ThreeD));
     }

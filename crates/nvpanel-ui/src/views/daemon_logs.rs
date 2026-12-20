@@ -44,8 +44,16 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     .unwrap_or("0.1.0")
             ),
         ),
-        ServiceStatus::Connecting => (BadgeTone::Warning, "Conectando", String::from("System D-Bus")),
-        ServiceStatus::Offline(_) => (BadgeTone::Danger, "Offline", String::from("nvpanel-daemon.service")),
+        ServiceStatus::Connecting => (
+            BadgeTone::Warning,
+            "Conectando",
+            String::from("System D-Bus"),
+        ),
+        ServiceStatus::Offline(_) => (
+            BadgeTone::Danger,
+            "Offline",
+            String::from("nvpanel-daemon.service"),
+        ),
     };
     let (k_tone, k_lbl, k_det) = match &app.kde_status {
         ServiceStatus::Connected => (
@@ -56,8 +64,16 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 .map(|k| format!("NVKMS {}", k.nvkms_abi_status))
                 .unwrap_or_else(|| String::from("Session D-Bus")),
         ),
-        ServiceStatus::Connecting => (BadgeTone::Warning, "Conectando", String::from("Session D-Bus")),
-        ServiceStatus::Offline(_) => (BadgeTone::Danger, "Offline", String::from("nvpanel-kde.service")),
+        ServiceStatus::Connecting => (
+            BadgeTone::Warning,
+            "Conectando",
+            String::from("Session D-Bus"),
+        ),
+        ServiceStatus::Offline(_) => (
+            BadgeTone::Danger,
+            "Offline",
+            String::from("nvpanel-kde.service"),
+        ),
     };
     let ipc_ok = matches!(app.daemon_status, ServiceStatus::Connected)
         && matches!(app.kde_status, ServiceStatus::Connected);
@@ -67,7 +83,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         layer_card(
             "zbus (IPC)",
             String::from("org.nvpanel.{Daemon,Kde}"),
-            if ipc_ok { BadgeTone::Success } else { BadgeTone::Warning },
+            if ipc_ok {
+                BadgeTone::Success
+            } else {
+                BadgeTone::Warning
+            },
             if ipc_ok { "OK" } else { "Parcial" },
         ),
         layer_card("nvpanel-kde", k_det, k_tone, k_lbl),
@@ -82,7 +102,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         filter_row = filter_row.push(
             button(
                 text(f.label())
-                    .font(if active { theme::font_ui_semibold() } else { theme::font_ui() })
+                    .font(if active {
+                        theme::font_ui_semibold()
+                    } else {
+                        theme::font_ui()
+                    })
                     .size(theme::TEXT_LABEL),
             )
             .padding([4.0, 10.0])
@@ -238,20 +262,32 @@ pub fn build_diagnostics_report(app: &NvPanelApp) -> String {
         }
         lines.push(format!("nvidia_drm.modeset: {}", yes_no(d.drm_modeset)));
         lines.push(format!("nvidia_drm.fbdev: {}", yes_no(d.drm_fbdev)));
-        lines.push(format!("nvkms_device_accessible: {}", yes_no(d.nvkms_device_accessible)));
+        lines.push(format!(
+            "nvkms_device_accessible: {}",
+            yes_no(d.nvkms_device_accessible)
+        ));
         lines.push(format!("nvml_available: {}", yes_no(d.nvml_available)));
         lines.push(format!("nvapi_available: {}", yes_no(d.nvapi_available)));
-        lines.push(format!("locked_clocks_supported: {}", yes_no(d.locked_clocks_supported)));
+        lines.push(format!(
+            "locked_clocks_supported: {}",
+            yes_no(d.locked_clocks_supported)
+        ));
         let vf_state = if d.vf_write_validated {
             "habilitada"
         } else {
             "somente leitura"
         };
-        lines.push(format!("vf_write_validated: {} ({vf_state})", yes_no(d.vf_write_validated)));
+        lines.push(format!(
+            "vf_write_validated: {} ({vf_state})",
+            yes_no(d.vf_write_validated)
+        ));
         lines.push(format!("vf_clock_divisor: {}x", d.vf_clock_divisor));
     }
     if let Some(k) = &app.kde_diagnostics {
-        lines.push(format!("kscreen_available: {}", yes_no(k.kscreen_available)));
+        lines.push(format!(
+            "kscreen_available: {}",
+            yes_no(k.kscreen_available)
+        ));
         lines.push(format!("nvkms_available: {}", yes_no(k.nvkms_available)));
         lines.push(format!("nvkms_abi_status: {}", k.nvkms_abi_status));
         lines.push(format!("nvkms_driver_version: {}", k.nvkms_driver_version));

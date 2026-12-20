@@ -4,7 +4,9 @@ use crate::app::NvPanelApp;
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
 use crate::views::{offline_service_banner, section_card, status_badge};
-use iced::widget::{button, column, container, pick_list, row, slider, text, text_input, toggler, Space};
+use iced::widget::{
+    button, column, container, pick_list, row, slider, text, text_input, toggler, Space,
+};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::FanMode;
 
@@ -19,25 +21,23 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     }
 
     // 5/12 Lista de perfis + leases ativos
-    let mut profile_items = column![
-        row![
-            text(format!("{} perfil(is)", app.saved_profiles.len()))
-                .font(theme::font_mono())
-                .size(theme::TEXT_LABEL)
-                .color(theme::TEXT_MUTED),
-            Space::with_width(Length::Fill),
-            button(
-                text("+ Novo Perfil")
-                    .font(theme::font_ui_semibold())
-                    .size(theme::TEXT_LABEL),
-            )
-            .padding([4.0, 10.0])
-            .style(theme::primary_button_style)
-            .on_press(Message::OpenNewProfileModal),
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
+    let mut profile_items = column![row![
+        text(format!("{} perfil(is)", app.saved_profiles.len()))
+            .font(theme::font_mono())
+            .size(theme::TEXT_LABEL)
+            .color(theme::TEXT_MUTED),
+        Space::with_width(Length::Fill),
+        button(
+            text("+ Novo Perfil")
+                .font(theme::font_ui_semibold())
+                .size(theme::TEXT_LABEL),
+        )
+        .padding([4.0, 10.0])
+        .style(theme::primary_button_style)
+        .on_press(Message::OpenNewProfileModal),
     ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill),]
     .spacing(6)
     .width(Length::Fill);
 
@@ -153,7 +153,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     .color(theme::ACCENT_NV),
                 Space::with_width(Length::Fill),
                 status_badge(
-                    format!("{:+} MHz / {:+} MHz / {:.0} W", prof.core.offset_mhz, prof.mem_offset_mhz, f64::from(prof.power_limit_mw) / 1000.0),
+                    format!(
+                        "{:+} MHz / {:+} MHz / {:.0} W",
+                        prof.core.offset_mhz,
+                        prof.mem_offset_mhz,
+                        f64::from(prof.power_limit_mw) / 1000.0
+                    ),
                     BadgeTone::Neutral,
                 ),
             ]
@@ -208,11 +213,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         if prof.has_vibrance_override {
             col = col.push(
                 row![
-                    slider(
-                        -1024.0..=1023.0,
-                        prof.vibrance_override as f32,
-                        |v| Message::InspectorVibranceChanged(v.round() as i32),
-                    )
+                    slider(-1024.0..=1023.0, prof.vibrance_override as f32, |v| {
+                        Message::InspectorVibranceChanged(v.round() as i32)
+                    },)
                     .width(Length::Fill)
                     .style(theme::slider_style),
                     text(format!("{}", prof.vibrance_override))
@@ -345,8 +348,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .into()
     };
 
-    let right_col = container(section_card("Inspetor do Perfil", inspector_body))
-        .width(Length::FillPortion(7));
+    let right_col =
+        container(section_card("Inspetor do Perfil", inspector_body)).width(Length::FillPortion(7));
 
     row![left_col, right_col]
         .spacing(12)

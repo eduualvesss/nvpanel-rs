@@ -4,9 +4,11 @@ use crate::app::NvPanelApp;
 use crate::staged::fan_mode_label;
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
-use crate::views::charts::InteractiveFanCurveChart;
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
-use iced::widget::{button, canvas::Canvas, column, container, pick_list, row, slider, text, toggler, Space};
+use crate::widgets::InteractiveFanCurveChart;
+use iced::widget::{
+    button, canvas::Canvas, column, container, pick_list, row, slider, text, toggler, Space,
+};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::FanMode;
 
@@ -39,7 +41,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         let active = app.staged.tuning.fan_mode == mode;
         button(
             text(label)
-                .font(if active { theme::font_ui_semibold() } else { theme::font_ui() })
+                .font(if active {
+                    theme::font_ui_semibold()
+                } else {
+                    theme::font_ui()
+                })
                 .size(theme::TEXT_BODY),
         )
         .padding([6.0, 12.0])
@@ -49,9 +55,15 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
 
     let live_text = format!(
         "{}% | {} | {} C | {}",
-        live_pct.map(|v| v.to_string()).unwrap_or_else(|| String::from("--")),
-        live_rpm.map(|r| format!("{r} RPM")).unwrap_or_else(|| String::from("RPM N/D")),
-        live_temp.map(|v| v.to_string()).unwrap_or_else(|| String::from("--")),
+        live_pct
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| String::from("--")),
+        live_rpm
+            .map(|r| format!("{r} RPM"))
+            .unwrap_or_else(|| String::from("RPM N/D")),
+        live_temp
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| String::from("--")),
         policy_str
     );
 
@@ -131,6 +143,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 critical_temp_c: app.staged.tuning.fan_curve.critical_temp_c,
                 live_temp_c: live_temp,
                 live_fan_percent: live_pct,
+                cache: &app.chart_caches.fan_curve,
             })
             .width(Length::Fill)
             .height(Length::Fixed(310.0));
