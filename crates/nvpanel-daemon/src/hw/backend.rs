@@ -25,6 +25,13 @@ pub enum HwError {
     InvalidProfile(#[from] CoreError),
     #[error("escrita na curva V/F bloqueada: VF_WRITE_VALIDATED e false")]
     VfWriteNotValidated,
+    #[error("curva V/F nao monotonica: ponto idx={index} ({freq_khz} kHz) abaixo do ponto anterior idx={prev_index} ({prev_freq_khz} kHz)")]
+    NonMonotonicVfCurve {
+        index: u8,
+        prev_index: u8,
+        prev_freq_khz: u32,
+        freq_khz: u32,
+    },
     #[error("locked clocks nao suportado nesta GPU")]
     LockedClocksUnsupported,
     #[error("fila da thread dedicada de hardware lotada (capacidade {capacity})")]

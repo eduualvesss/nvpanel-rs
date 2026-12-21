@@ -2,9 +2,9 @@
 //! de desconexoes de clientes via `NameOwnerChanged`.
 
 use crate::hw::backend::HwError;
-use crate::hw::nvapi::VF_WRITE_VALIDATED;
+use crate::hw::nvapi::{NvApiError, VF_WRITE_VALIDATED};
 use crate::hw::nvml::read_sysfs_bool;
-use crate::hw::worker::HardwareWorkerHandle;
+use crate::hw::worker::{validate_vf_point_offsets, HardwareWorkerHandle};
 use crate::leases::{LeaseError, LeaseManager};
 use crate::polkit::{
     PolkitAuthorizer, PolkitError, ACTION_ACQUIRE_LEASE, ACTION_APPLY_PROFILE,
@@ -847,8 +847,11 @@ fn validate_profile_against_limits(
     profile: &GpuProfile,
     limits: &crate::hw::backend::GpuLimits,
 ) -> Result<(), HwError> {
-    if profile.core.mode == CoreMode::NvApiVfCurve && !VF_WRITE_VALIDATED {
-        return Err(HwError::VfWriteNotValidated);
+    if profile.core.mode == CoreMode::NvApiVfCurve {
+        if !VF_WRITE_VALIDATED {
+            return Err(HwError::VfWriteNotValidated);
+        }
+        validate_vf_point_offsets(&profile.core.point_offsets_khz)?;
     }
     if profile.core.mode == CoreMode::NvmlOffset
         && profile.core.locked_max_clock_mhz > 0
@@ -922,7 +925,11 @@ fn hw_err_to_fdo(err: HwError) -> fdo::Error {
     match err {
         HwError::PowerLimitOutOfRange { .. }
         | HwError::InvalidFanSpeed(_)
-        | HwError::InvalidProfile(_) => fdo::Error::InvalidArgs(err.to_string()),
+        | HwError::InvalidProfile(_)
+        | HwError::NonMonotonicVfCurve { .. }
+        | HwError::NvApi(NvApiError::OffsetOutOfRange { .. }) => {
+            fdo::Error::InvalidArgs(err.to_string())
+        }
         HwError::VfWriteNotValidated
         | HwError::LockedClocksUnsupported
         | HwError::NvApiUnavailable => fdo::Error::NotSupported(err.to_string()),
@@ -961,8 +968,10 @@ mod tests {
         fan_speed_percent: u8,
         fail_mem_offset: bool,
         fail_restore_snapshot: bool,
+        fail_vf_rollback: bool,
         telemetry_reads: usize,
         fan_manual_calls: usize,
+        applied_vf_offsets: BTreeMap<u8, i32>,
         write_calls: usize,
         reset_called: bool,
     }
@@ -988,8 +997,10 @@ mod tests {
                 fan_speed_percent: 35,
                 fail_mem_offset: false,
                 fail_restore_snapshot: false,
+                fail_vf_rollback: false,
                 telemetry_reads: 0,
                 fan_manual_calls: 0,
+                applied_vf_offsets: BTreeMap::new(),
                 write_calls: 0,
                 reset_called: false,
             }));
@@ -1047,14 +1058,31 @@ mod tests {
         }
 
         fn read_vf_curve(&mut self) -> Result<VfCurveReading, HwError> {
+            let st = self.state.lock().unwrap();
+            let base_points = [
+                (0u8, 700_000u32, 1_200_000u32),
+                (1u8, 750_000u32, 1_300_000u32),
+                (2u8, 800_000u32, 1_400_000u32),
+                (3u8, 850_000u32, 1_500_000u32),
+            ];
+            let points = base_points
+                .iter()
+                .map(|&(index, voltage_uv, base_freq_khz)| {
+                    let offset_khz = st.applied_vf_offsets.get(&index).copied().unwrap_or(0);
+                    let effective_freq_khz = i64::from(base_freq_khz)
+                        .saturating_add(i64::from(offset_khz))
+                        .max(0) as u32;
+                    VfPoint {
+                        index,
+                        voltage_uv,
+                        base_freq_khz,
+                        effective_freq_khz,
+                        offset_khz,
+                    }
+                })
+                .collect();
             Ok(VfCurveReading {
-                points: vec![VfPoint {
-                    index: 0,
-                    voltage_uv: 800_000,
-                    base_freq_khz: 1_500_000,
-                    effective_freq_khz: 1_500_000,
-                    offset_khz: 0,
-                }],
+                points,
                 clock_domain_divisor: 2,
             })
         }
@@ -1110,6 +1138,30 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
             st.fan_manual = false;
+            Ok(())
+        }
+
+        fn apply_vf_point_offsets(
+            &mut self,
+            point_offsets_khz: &BTreeMap<u8, i32>,
+        ) -> Result<(), HwError> {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls += 1;
+            if st.fail_vf_rollback {
+                return Err(HwError::NvApi(NvApiError::RollbackFailed {
+                    apply_status: String::from("simulated vf write failure"),
+                    rollback_status: String::from("simulated vf rollback failure"),
+                }));
+            }
+            for (&idx, &off) in point_offsets_khz {
+                st.applied_vf_offsets.insert(idx, off);
+            }
+            Ok(())
+        }
+
+        fn reset_vf_point_offsets(&mut self) -> Result<(), HwError> {
+            let mut st = self.state.lock().unwrap();
+            st.applied_vf_offsets.clear();
             Ok(())
         }
 
@@ -1898,10 +1950,26 @@ mod tests {
 
         over_vbios.power_limit_mw = 120_000;
         over_vbios.core.mode = CoreMode::NvApiVfCurve;
+        over_vbios
+            .core
+            .point_offsets_khz
+            .insert(2, crate::hw::nvapi::VF_POINT_OFFSET_MAX_KHZ + 1);
         assert!(matches!(
-            fixture.state.set_boot_profile_as(":1.10", over_vbios).await,
-            Err(fdo::Error::NotSupported(_))
+            fixture
+                .state
+                .set_boot_profile_as(":1.10", over_vbios.clone())
+                .await,
+            Err(fdo::Error::InvalidArgs(_))
         ));
+
+        over_vbios.core.point_offsets_khz.insert(2, 0);
+        over_vbios.core.point_offsets_khz.insert(3, -50_000);
+        fixture
+            .state
+            .set_boot_profile_as(":1.10", over_vbios.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.state.get_boot_profile().unwrap(), over_vbios);
 
         let valid = make_profile("boot-ok", 130_000, 40, 80);
         fixture
@@ -2061,6 +2129,86 @@ mod tests {
             logs.iter()
                 .any(|(_, cat, msg)| cat == "Aviso" && msg.contains("MODO SEGURO ATIVADO")),
             "esperado registro de modo seguro em GetRecentLogs: {logs:?}"
+        );
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_as_allows_valid_and_enforces_polkit_and_limits() {
+        use crate::hw::nvapi::VF_POINT_OFFSET_MAX_KHZ;
+
+        // 1. Polkit negado bloqueia antes de mutar o hardware
+        let denied_fixture = setup_fixture("vf_polkit_deny", MockPolkitAuthorizer::deny_all());
+        let mut flattened_map = BTreeMap::new();
+        flattened_map.insert(0, 0);
+        flattened_map.insert(1, 0);
+        flattened_map.insert(2, 0);
+        flattened_map.insert(3, -100_000);
+
+        let deny_err = denied_fixture
+            .state
+            .apply_vf_curve_as(":1.10", flattened_map.clone())
+            .await;
+        assert!(
+            matches!(deny_err, Err(fdo::Error::AccessDenied(_))),
+            "esperado AccessDenied, obtido: {deny_err:?}"
+        );
+        assert_eq!(denied_fixture.hw_state.lock().unwrap().write_calls, 0);
+        denied_fixture.worker.shutdown().await.unwrap();
+
+        // 2. Polkit permitido com curva achatada monotonica valida deve retornar Ok(())
+        let fixture = setup_fixture("vf_allow_valid", MockPolkitAuthorizer::allow_all());
+        let ok_res = fixture
+            .state
+            .apply_vf_curve_as(":1.10", flattened_map.clone())
+            .await;
+        assert!(
+            ok_res.is_ok(),
+            "esperado Ok(()) para curva achatada monotonica valida, obtido: {ok_res:?}"
+        );
+        assert_eq!(
+            fixture.hw_state.lock().unwrap().applied_vf_offsets,
+            flattened_map
+        );
+
+        // 3. Limite fora da faixa segura deve ser rejeitado com InvalidArgs
+        let mut invalid_map = BTreeMap::new();
+        invalid_map.insert(2, VF_POINT_OFFSET_MAX_KHZ + 1);
+        let invalid_err = fixture.state.apply_vf_curve_as(":1.10", invalid_map).await;
+        assert!(
+            matches!(invalid_err, Err(fdo::Error::InvalidArgs(_))),
+            "esperado InvalidArgs para offset acima de VF_POINT_OFFSET_MAX_KHZ, obtido: {invalid_err:?}"
+        );
+
+        // 4. Curva nao monotonica deve ser rejeitada com InvalidArgs sem alterar o estado
+        let mut non_mono_map = BTreeMap::new();
+        non_mono_map.insert(2, 0);
+        non_mono_map.insert(3, -200_000);
+        let non_mono_err = fixture.state.apply_vf_curve_as(":1.10", non_mono_map).await;
+        assert!(
+            matches!(non_mono_err, Err(fdo::Error::InvalidArgs(_))),
+            "esperado InvalidArgs para curva nao monotonica, obtido: {non_mono_err:?}"
+        );
+        assert_eq!(
+            fixture.hw_state.lock().unwrap().applied_vf_offsets,
+            flattened_map
+        );
+
+        // 5. Falha de rollback na escrita V/F deve ativar safe_mode_active == true
+        fixture.hw_state.lock().unwrap().fail_vf_rollback = true;
+        let rb_err = fixture
+            .state
+            .apply_vf_curve_as(":1.10", flattened_map)
+            .await;
+        assert!(
+            matches!(rb_err, Err(fdo::Error::Failed(_))),
+            "esperado Failed em RollbackFailed, obtido: {rb_err:?}"
+        );
+        let diag = fixture.state.get_diagnostics().await.unwrap();
+        assert!(
+            diag.safe_mode_active,
+            "RollbackFailed em ApplyVfCurve deve ativar safe_mode_active"
         );
 
         fixture.worker.shutdown().await.unwrap();

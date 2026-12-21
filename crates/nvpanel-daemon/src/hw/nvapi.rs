@@ -1,7 +1,7 @@
-//! Leitor NvAPI somente leitura para a curva tensao/frequencia (V/F).
+//! Leitor e escritor NvAPI para a curva tensao/frequencia (V/F).
 //!
 //! Layouts FFI adaptados de `.ref/lact_nvapi.rs` (licenca MIT em `LICENSE-LACT`).
-//! Nenhuma rotina de escrita V/F e exposta enquanto `VF_WRITE_VALIDATED` for `false`.
+//! Escrita V/F validada empiricamente em hardware real (`VF_WRITE_VALIDATED = true`).
 
 use nvpanel_core::VfPoint;
 use std::cell::Cell;
@@ -11,9 +11,20 @@ use std::mem::{self, transmute};
 use std::ptr;
 use thiserror::Error;
 
-/// Trava global de seguranca: nenhuma escrita na curva V/F e permitida ate
-/// validacao empirica explicita em hardware.
-pub const VF_WRITE_VALIDATED: bool = false;
+/// Trava global de seguranca de escrita na curva V/F.
+///
+/// Validada empiricamente em hardware real (CHECKPOINT HUMANO 1):
+/// NVIDIA GeForce GTX 1060 6GB (GP106, Pascal), driver `580.196.11`,
+/// `read_divisor=2x`, `write_divisor=2x` (`GPC2CLK`), `SetControl` `rc=0`,
+/// restauracao byte-exata (`0 bytes diff`, `0 kHz drift` nos `80` pontos),
+/// 2 iteracoes idempotentes com `RestoreGuard readback_exact=true`.
+pub const VF_WRITE_VALIDATED: bool = true;
+
+/// Escala um offset V/F nominal (`GPCCLK`, em kHz) pelo divisor do dominio
+/// de clock reportado pela NvAPI (ex.: `2` para `GPC2CLK` em Pascal/GP106).
+pub fn scale_vf_offset_for_write(nominal_khz: i32, clock_domain_divisor: u32) -> i32 {
+    nominal_khz.saturating_mul(i32::try_from(clock_domain_divisor.max(1)).unwrap_or(1))
+}
 
 const NVAPI_LIBRARY_NAME: &str = "libnvidia-api.so.1";
 const QUERY_INTERFACE_SYMBOL: &[u8] = b"nvapi_QueryInterface\0";
@@ -276,7 +287,7 @@ impl NvApi {
         let info = self.clock_client_clk_vf_points_get_info(handle)?;
         let status = self.clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)?;
         let raw_points = extract_vf_points(&info, &status);
-        let divisor = detect_clock_domain_divisor(&raw_points, reference_max_clock_khz) as i32;
+        let divisor = detect_clock_domain_divisor(&raw_points, reference_max_clock_khz);
 
         let snapshot = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
         let mut next = snapshot.clone();
@@ -289,7 +300,7 @@ impl NvApi {
             if info.vf_points[idx].type_ != CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG {
                 continue;
             }
-            let scaled = nominal_khz.saturating_mul(divisor);
+            let scaled = scale_vf_offset_for_write(nominal_khz, divisor);
             next.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
             next.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
                 freq_offset_khz: scaled,
@@ -725,8 +736,18 @@ mod tests {
     fn nvapi_safety_invariants() {
         assert_send::<NvApi>();
         const {
-            assert!(!VF_WRITE_VALIDATED);
+            assert!(VF_WRITE_VALIDATED);
         }
+    }
+
+    #[test]
+    fn scale_vf_offset_for_write_handles_divisors_and_saturation() {
+        assert_eq!(scale_vf_offset_for_write(13_000, 2), 26_000);
+        assert_eq!(scale_vf_offset_for_write(-100_000, 2), -200_000);
+        assert_eq!(scale_vf_offset_for_write(13_000, 1), 13_000);
+        assert_eq!(scale_vf_offset_for_write(13_000, 0), 13_000);
+        assert_eq!(scale_vf_offset_for_write(i32::MAX, 2), i32::MAX);
+        assert_eq!(scale_vf_offset_for_write(i32::MIN, 2), i32::MIN);
     }
 
     #[test]
@@ -905,7 +926,7 @@ mod tests {
     #[ignore = "sonda somente leitura contra libnvidia-api.so.1 real (executar manualmente com --ignored)"]
     fn real_hardware_nvapi_vf_readonly_smoke_test() {
         const {
-            assert!(!VF_WRITE_VALIDATED);
+            assert!(VF_WRITE_VALIDATED);
         }
 
         let reference_max_clock_khz = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
@@ -973,9 +994,108 @@ mod tests {
         }
     }
 
+    fn read_effective_uid_from_proc_status() -> u32 {
+        let status =
+            std::fs::read_to_string("/proc/self/status").expect("falha ao ler /proc/self/status");
+        let uid_line = status
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .expect("linha Uid: ausente em /proc/self/status");
+        uid_line
+            .split_whitespace()
+            .nth(2)
+            .expect("campo EUID ausente em /proc/self/status")
+            .parse::<u32>()
+            .expect("campo EUID invalido em /proc/self/status")
+    }
+
+    fn assert_daemon_stopped_for_probe() {
+        let svc_status = std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", "nvpanel-daemon.service"])
+            .status()
+            .expect("falha ao executar systemctl is-active nvpanel-daemon.service");
+        assert!(
+            !svc_status.success(),
+            "nvpanel-daemon.service esta ativo; pare o daemon antes de executar o probe V/F"
+        );
+
+        if let Ok(output) = std::process::Command::new("pgrep")
+            .args(["-x", "nvpanel-daemon"])
+            .output()
+        {
+            assert!(
+                !output.status.success(),
+                "processo nvpanel-daemon encontrado em execucao: {}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            );
+        }
+    }
+
+    fn control_as_bytes(ctrl: &ClockClientClkVfPointsControlV1) -> &[u8] {
+        // SAFETY: `ClockClientClkVfPointsControlV1` e `#[repr(C)]`, totalmente
+        // inicializada a partir do retorno de `GetControl` ou `new_boxed` (zeroed);
+        // leitura apenas de bytes para comparacao de snapshot byte a byte.
+        unsafe {
+            std::slice::from_raw_parts(
+                (ctrl as *const ClockClientClkVfPointsControlV1).cast::<u8>(),
+                mem::size_of::<ClockClientClkVfPointsControlV1>(),
+            )
+        }
+    }
+
+    fn find_diff_byte_indices(expected: &[u8], actual: &[u8]) -> Vec<usize> {
+        expected
+            .iter()
+            .zip(actual.iter())
+            .enumerate()
+            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+            .collect()
+    }
+
+    fn discover_one_bin_nominal_khz(points: &[VfPoint]) -> (Vec<u32>, u32) {
+        let mut steps: Vec<u32> = points
+            .windows(2)
+            .filter_map(|w| {
+                let d = w[1].base_freq_khz.saturating_sub(w[0].base_freq_khz);
+                (d > 0).then_some(d)
+            })
+            .collect();
+        steps.sort_unstable();
+        steps.dedup();
+        let min_step = *steps
+            .first()
+            .expect("curva V/F nao possui passos positivos entre pontos adjacentes");
+        let cluster_cap = min_step.saturating_add(min_step / 8);
+        let one_bin = steps
+            .iter()
+            .copied()
+            .filter(|&s| s <= cluster_cap)
+            .max()
+            .unwrap_or(min_step);
+        (steps, one_bin)
+    }
+
+    fn is_within_pct(actual: i64, expected: i64, pct: i64) -> bool {
+        if expected <= 0 {
+            return false;
+        }
+        let tol = (expected * pct) / 100;
+        (actual - expected).abs() <= tol
+    }
+
     #[test]
-    #[ignore = "teste empirico controlado de escrita V/F com restauracao imediata (executar manualmente com --ignored)"]
+    #[ignore = "teste empirico controlado de escrita V/F com restauracao imediata (executar manualmente como root com daemon parado)"]
     fn real_hardware_nvapi_vf_write_safe_smoke_test() {
+        const {
+            assert!(VF_WRITE_VALIDATED);
+        }
+
+        // (a) Pre-checks obrigatorios: EUID == 0 e daemon parado.
+        let euid = read_effective_uid_from_proc_status();
+        assert_eq!(euid, 0, "probe exige EUID == 0 (root), obtido {euid}");
+        assert_daemon_stopped_for_probe();
+        println!("VF WRITE SMOKE [a]: EUID=0 e nvpanel-daemon parado confirmado.");
+
         let reference_max_clock_khz = nvml_wrapper::Nvml::init().ok().and_then(|nvml| {
             nvml.device_by_index(0)
                 .ok()
@@ -988,21 +1108,59 @@ mod tests {
 
         let api = NvApi::new().expect("falha ao inicializar NvAPI");
         let handle = api.gpu_handles[0];
+
+        // (b) Snapshot bruto (bytes) antes de qualquer mutacao.
         let (info, original_ctrl) = api
             .read_vf_control(0)
             .expect("falha ao ler VfPointsGetControl");
-        let reading_before = api
-            .read_vf_curve_with_reference(0, reference_max_clock_khz)
-            .expect("falha ao ler curva antes da escrita");
+        let original_ctrl_bytes = control_as_bytes(&original_ctrl).to_vec();
+        let original_status = api
+            .clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)
+            .expect("falha ao ler VfPointsGetStatus inicial");
+        let reading_before =
+            extract_normalized_vf_curve(&info, &original_status, reference_max_clock_khz);
+        let read_divisor = reading_before.clock_domain_divisor;
+        assert!(
+            matches!(read_divisor, 1 | 2),
+            "divisor de leitura inesperado: {read_divisor}"
+        );
+        println!(
+            "VF WRITE SMOKE [b]: snapshot capturado ({} bytes, pontos={}, ref_max_khz={reference_max_clock_khz:?}, read_divisor={read_divisor}x)",
+            original_ctrl_bytes.len(),
+            reading_before.points.len()
+        );
 
-        // Escolhe um ponto intermediario programavel valido.
-        let target_idx = reading_before
+        // (c) Descoberta dinamica de 1 bin real da curva (sem hardcode de +15 MHz).
+        let (unique_steps, one_bin_nominal_khz) =
+            discover_one_bin_nominal_khz(&reading_before.points);
+        let max_base_khz = reading_before
             .points
             .iter()
-            .find(|p| p.index >= 25)
-            .or_else(|| reading_before.points.first())
-            .expect("curva V/F vazia")
-            .index;
+            .map(|p| p.base_freq_khz)
+            .max()
+            .expect("curva V/F vazia");
+        let two_bins_khz = one_bin_nominal_khz.saturating_mul(2);
+
+        let target_pos = reading_before
+            .points
+            .windows(2)
+            .position(|w| {
+                (750_000..=950_000).contains(&w[0].voltage_uv)
+                    && w[1].base_freq_khz.saturating_sub(w[0].base_freq_khz) >= two_bins_khz
+            })
+            .or_else(|| {
+                reading_before.points.windows(2).position(|w| {
+                    (650_000..=1_050_000).contains(&w[0].voltage_uv)
+                        && w[1].base_freq_khz.saturating_sub(w[0].base_freq_khz)
+                            >= one_bin_nominal_khz
+                        && w[0].base_freq_khz.saturating_add(two_bins_khz) <= max_base_khz
+                })
+            })
+            .expect("nenhum ponto intermediario seguro com folga suficiente encontrado");
+
+        let target_point = reading_before.points[target_pos];
+        let target_idx = target_point.index;
+        let orig_raw_status_freq_khz = original_status.vf_points[usize::from(target_idx)].freq_khz;
         // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
         let orig_raw_offset = unsafe {
             original_ctrl.vf_points[usize::from(target_idx)]
@@ -1010,59 +1168,207 @@ mod tests {
                 .prog
                 .freq_offset_khz
         };
+        let delta_sent_khz = i32::try_from(one_bin_nominal_khz)
+            .expect("one_bin_nominal_khz excede i32")
+            .saturating_mul(read_divisor as i32);
         println!(
-            "VF WRITE SMOKE: divisor={}x target_idx={target_idx} orig_raw_offset_khz={orig_raw_offset}",
-            reading_before.clock_domain_divisor
+            "VF WRITE SMOKE [c]: passos_positivos_khz={unique_steps:?} one_bin_nominal_khz={one_bin_nominal_khz} target_idx={target_idx} voltage_mv={:.2} base_khz={} orig_raw_offset_khz={orig_raw_offset} orig_raw_status_freq_khz={orig_raw_status_freq_khz} delta_sent_khz={delta_sent_khz}",
+            f64::from(target_point.voltage_uv) / 1000.0,
+            target_point.base_freq_khz
         );
 
-        // Guard RAII para restauracao imediata do snapshot original em qualquer saida/panico.
+        // Guard RAII para restauracao e readback byte a byte mesmo em erro/panico.
         struct RestoreGuard<'a> {
             api: &'a NvApi,
             handle: NvPhysicalGpuHandle,
+            mask: [u32; 8],
             snapshot: Box<ClockClientClkVfPointsControlV1>,
+            snapshot_bytes: Vec<u8>,
         }
         impl Drop for RestoreGuard<'_> {
             fn drop(&mut self) {
-                let res = self
+                let restore_res = self
                     .api
                     .clock_client_clk_vf_points_set_control(self.handle, self.snapshot.as_mut());
-                println!("VF WRITE SMOKE RESTORE: {res:?}");
+                let readback_ok = match self
+                    .api
+                    .clock_client_clk_vf_points_get_control(self.handle, self.mask)
+                {
+                    Ok(after) => {
+                        let diffs =
+                            find_diff_byte_indices(&self.snapshot_bytes, control_as_bytes(&after));
+                        if diffs.is_empty() {
+                            true
+                        } else {
+                            eprintln!(
+                                "VF WRITE SMOKE GUARD MISMATCH: {} byte(s) divergentes: {:?}",
+                                diffs.len(),
+                                &diffs[..diffs.len().min(16)]
+                            );
+                            false
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("VF WRITE SMOKE GUARD GETCONTROL ERR: {err}");
+                        false
+                    }
+                };
+                println!(
+                    "VF WRITE SMOKE GUARD RESTORE: set_control={restore_res:?} readback_exact={readback_ok}"
+                );
+                if !std::thread::panicking() {
+                    assert!(
+                        restore_res.is_ok() && readback_ok,
+                        "guard falhou ao restaurar snapshot exato da curva V/F"
+                    );
+                }
             }
         }
         let _guard = RestoreGuard {
             api: &api,
             handle,
+            mask: info.vf_points_mask,
             snapshot: original_ctrl.clone(),
+            snapshot_bytes: original_ctrl_bytes.clone(),
         };
 
-        // 1) Teste de escrita no-op (delta identico ao snapshot original)
-        let mut noop = original_ctrl.clone();
-        api.clock_client_clk_vf_points_set_control(handle, noop.as_mut())
-            .expect("SetControl no-op falhou");
-        println!("VF WRITE SMOKE: SetControl no-op OK (rc=0)");
+        // (d) + (e) + (f): 2 iteracoes completas para provar divisor e idempotencia.
+        #[derive(Debug, PartialEq, Eq)]
+        struct IterResult {
+            after_raw_offset_khz: i32,
+            raw_status_delta_khz: i64,
+            nominal_status_delta_khz: i64,
+            write_divisor: u32,
+        }
 
-        // 2) Escrita minima reversivel (+13 MHz nominal no ponto selecionado)
-        let delta_raw = 13_000 * (reading_before.clock_domain_divisor as i32);
-        let mut test_ctrl = original_ctrl.clone();
-        test_ctrl.vf_points[usize::from(target_idx)].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
-        test_ctrl.vf_points[usize::from(target_idx)].data.prog =
-            ClockClientClkVfPointControlProgV1 {
-                freq_offset_khz: orig_raw_offset.saturating_add(delta_raw),
+        let mut results = Vec::with_capacity(2);
+        for iter in 1..=2u32 {
+            // 1) SetControl no-op == NVAPI_OK (0)
+            let mut noop = original_ctrl.clone();
+            api.clock_client_clk_vf_points_set_control(handle, noop.as_mut())
+                .expect("SetControl no-op falhou");
+            println!("VF WRITE SMOKE [iter {iter}]: SetControl no-op OK (rc=0)");
+
+            // 2) SetControl delta de 1 bin (escalado por read_divisor para distinguir 1x vs 2x)
+            let mut test_ctrl = original_ctrl.clone();
+            test_ctrl.vf_points[usize::from(target_idx)].type_ =
+                CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+            test_ctrl.vf_points[usize::from(target_idx)].data.prog =
+                ClockClientClkVfPointControlProgV1 {
+                    freq_offset_khz: orig_raw_offset.saturating_add(delta_sent_khz),
+                };
+            api.clock_client_clk_vf_points_set_control(handle, test_ctrl.as_mut())
+                .expect("SetControl delta falhou");
+            println!(
+                "VF WRITE SMOKE [iter {iter}]: SetControl delta={delta_sent_khz:+} kHz OK (rc=0)"
+            );
+
+            // 3) Readback GetControl
+            let after_ctrl = api
+                .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
+                .expect("GetControl pos-escrita falhou");
+            // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
+            let after_raw_offset_khz = unsafe {
+                after_ctrl.vf_points[usize::from(target_idx)]
+                    .data
+                    .prog
+                    .freq_offset_khz
             };
-        api.clock_client_clk_vf_points_set_control(handle, test_ctrl.as_mut())
-            .expect("SetControl +13MHz falhou");
+            assert_eq!(
+                after_raw_offset_khz,
+                orig_raw_offset.saturating_add(delta_sent_khz),
+                "GetControl pos-escrita divergiu na iteracao {iter}"
+            );
 
-        let after_ctrl = api
-            .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
-            .expect("GetControl pos-escrita falhou");
-        // SAFETY: `target_idx` e um ponto programavel valido (`type_ == PROG`), ativando `data.prog`.
-        let after_raw_offset = unsafe {
-            after_ctrl.vf_points[usize::from(target_idx)]
-                .data
-                .prog
-                .freq_offset_khz
-        };
-        println!("VF WRITE SMOKE: after_raw_offset_khz={after_raw_offset}");
-        assert_eq!(after_raw_offset, orig_raw_offset.saturating_add(delta_raw));
+            // 4) Readback GetStatus para determinar a unidade efetiva aceita na escrita
+            let after_status = api
+                .clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)
+                .expect("GetStatus pos-escrita falhou");
+            let after_reading =
+                extract_normalized_vf_curve(&info, &after_status, reference_max_clock_khz);
+            let after_point = after_reading
+                .points
+                .iter()
+                .find(|p| p.index == target_idx)
+                .expect("target_idx ausente no readback pos-escrita");
+            let after_raw_status_freq_khz =
+                after_status.vf_points[usize::from(target_idx)].freq_khz;
+            let raw_status_delta_khz =
+                i64::from(after_raw_status_freq_khz) - i64::from(orig_raw_status_freq_khz);
+            let nominal_status_delta_khz = i64::from(after_point.effective_freq_khz)
+                - i64::from(target_point.effective_freq_khz);
+
+            let one_bin_i64 = i64::from(one_bin_nominal_khz);
+            let write_divisor = if is_within_pct(nominal_status_delta_khz, one_bin_i64, 25) {
+                read_divisor
+            } else if read_divisor == 2
+                && is_within_pct(nominal_status_delta_khz, one_bin_i64 * 2, 25)
+            {
+                1
+            } else {
+                panic!(
+                    "unidade de escrita V/F indeterminada na iteracao {iter}: read_divisor={read_divisor}x one_bin_nominal_khz={one_bin_nominal_khz} delta_sent_khz={delta_sent_khz} raw_status_delta_khz={raw_status_delta_khz} nominal_status_delta_khz={nominal_status_delta_khz} orig_eff={} after_eff={}",
+                    target_point.effective_freq_khz, after_point.effective_freq_khz
+                );
+            };
+            println!(
+                "VF WRITE SMOKE [iter {iter}]: after_raw_offset_khz={after_raw_offset_khz} raw_status_delta_khz={raw_status_delta_khz:+} nominal_status_delta_khz={nominal_status_delta_khz:+} inferred_write_divisor={write_divisor}x"
+            );
+
+            // 5) Restaurar snapshot original e validar 0 kHz de drift byte a byte
+            let mut restore_ctrl = original_ctrl.clone();
+            api.clock_client_clk_vf_points_set_control(handle, restore_ctrl.as_mut())
+                .expect("SetControl de restauracao falhou");
+
+            let restored_ctrl = api
+                .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
+                .expect("GetControl pos-restauracao falhou");
+            let diff_indices =
+                find_diff_byte_indices(&original_ctrl_bytes, control_as_bytes(&restored_ctrl));
+            assert!(
+                diff_indices.is_empty(),
+                "GetControl pos-restauracao divergiu do snapshot na iteracao {iter} ({} byte(s), primeiros indices: {:?})",
+                diff_indices.len(),
+                &diff_indices[..diff_indices.len().min(16)]
+            );
+
+            let restored_status = api
+                .clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)
+                .expect("GetStatus pos-restauracao falhou");
+            let restored_reading =
+                extract_normalized_vf_curve(&info, &restored_status, reference_max_clock_khz);
+            assert_eq!(
+                restored_reading.points, reading_before.points,
+                "drift detectado em GetStatus pos-restauracao na iteracao {iter}"
+            );
+            println!(
+                "VF WRITE SMOKE [iter {iter}]: restauracao byte a byte OK (0 bytes diff, 0 kHz drift em {} pontos)",
+                restored_reading.points.len()
+            );
+
+            results.push(IterResult {
+                after_raw_offset_khz,
+                raw_status_delta_khz,
+                nominal_status_delta_khz,
+                write_divisor,
+            });
+        }
+
+        assert_eq!(
+            results[0], results[1],
+            "execucoes nao idempotentes: iter1={:?} iter2={:?}",
+            results[0], results[1]
+        );
+
+        println!(
+            "VF WRITE SMOKE PASS: read_divisor={}x write_divisor={}x one_bin_nominal_khz={} target_idx={} delta_sent_khz={} raw_status_delta_khz={} nominal_status_delta_khz={} idempotent=true drift_khz=0",
+            read_divisor,
+            results[0].write_divisor,
+            one_bin_nominal_khz,
+            target_idx,
+            delta_sent_khz,
+            results[0].raw_status_delta_khz,
+            results[0].nominal_status_delta_khz
+        );
     }
 }

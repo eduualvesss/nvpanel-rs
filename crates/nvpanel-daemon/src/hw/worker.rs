@@ -312,20 +312,20 @@ fn run_worker_loop_inner<B: GpuBackend>(
             }) => {
                 let res = if !VF_WRITE_VALIDATED {
                     Err(HwError::VfWriteNotValidated)
-                } else if let Err(err) = validate_vf_point_offsets(&point_offsets_khz) {
-                    Err(err)
                 } else {
                     backend
-                        .apply_vf_point_offsets(&point_offsets_khz)
-                        .map_err(|err| match err {
-                            HwError::NvApi(NvApiError::RollbackFailed {
-                                apply_status,
-                                rollback_status,
-                            }) => HwError::RollbackFailed {
-                                apply_error: apply_status,
-                                rollback_error: rollback_status,
-                            },
-                            other => other,
+                        .read_vf_curve()
+                        .and_then(|reading| {
+                            validate_vf_curve_application(
+                                &reading.points,
+                                &point_offsets_khz,
+                                false,
+                            )
+                        })
+                        .and_then(|()| {
+                            backend
+                                .apply_vf_point_offsets(&point_offsets_khz)
+                                .map_err(map_nvapi_rollback_err)
                         })
                 };
                 let _ = reply.send(res);
@@ -369,7 +369,22 @@ fn safe_shutdown<B: GpuBackend>(backend: &mut B) -> Result<(), HwError> {
     Ok(())
 }
 
-fn validate_vf_point_offsets(point_offsets_khz: &BTreeMap<u8, i32>) -> Result<(), HwError> {
+fn map_nvapi_rollback_err(err: HwError) -> HwError {
+    match err {
+        HwError::NvApi(NvApiError::RollbackFailed {
+            apply_status,
+            rollback_status,
+        }) => HwError::RollbackFailed {
+            apply_error: apply_status,
+            rollback_error: rollback_status,
+        },
+        other => other,
+    }
+}
+
+pub(crate) fn validate_vf_point_offsets(
+    point_offsets_khz: &BTreeMap<u8, i32>,
+) -> Result<(), HwError> {
     for (&index, &offset_khz) in point_offsets_khz {
         if !(VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ).contains(&offset_khz) {
             return Err(HwError::NvApi(NvApiError::OffsetOutOfRange {
@@ -379,6 +394,50 @@ fn validate_vf_point_offsets(point_offsets_khz: &BTreeMap<u8, i32>) -> Result<()
                 max_khz: VF_POINT_OFFSET_MAX_KHZ,
             }));
         }
+    }
+    Ok(())
+}
+
+/// Valida os limites de offset por ponto e a monotonia nao-decrescente da curva
+/// V/F resultante. Curvas achatadas (`eff == prev_eff`) sao explicitamente permitidas.
+pub fn validate_vf_curve_application(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+    clear_unmentioned: bool,
+) -> Result<(), HwError> {
+    validate_vf_point_offsets(point_offsets_khz)?;
+    if current_points.len() < 2 {
+        return Ok(());
+    }
+
+    let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
+    sorted.sort_by_key(|p| p.index);
+
+    let mut prev: Option<(u8, u32)> = None;
+    for p in sorted {
+        let eff = if let Some(&off) = point_offsets_khz.get(&p.index) {
+            if off >= 0 {
+                p.base_freq_khz.saturating_add(off as u32)
+            } else {
+                p.base_freq_khz.saturating_sub(off.unsigned_abs())
+            }
+        } else if clear_unmentioned {
+            p.base_freq_khz
+        } else {
+            p.effective_freq_khz
+        };
+
+        if let Some((prev_index, prev_freq_khz)) = prev {
+            if eff < prev_freq_khz {
+                return Err(HwError::NonMonotonicVfCurve {
+                    index: p.index,
+                    prev_index,
+                    prev_freq_khz,
+                    freq_khz: eff,
+                });
+            }
+        }
+        prev = Some((p.index, eff));
     }
     Ok(())
 }
@@ -421,13 +480,22 @@ fn apply_profile_atomic<B: GpuBackend>(
     backend: &mut B,
     profile: &GpuProfile,
 ) -> Result<Option<ActiveFanCurve>, HwError> {
-    // 1. Trava de escrita na curva V/F e faixa segura.
-    if profile.core.mode == CoreMode::NvApiVfCurve {
+    // 1. Trava de escrita na curva V/F, faixa segura e monotonia antes de qualquer mutacao.
+    let prior_vf_offsets = if profile.core.mode == CoreMode::NvApiVfCurve {
         if !VF_WRITE_VALIDATED {
             return Err(HwError::VfWriteNotValidated);
         }
-        validate_vf_point_offsets(&profile.core.point_offsets_khz)?;
-    }
+        let current_vf = backend.read_vf_curve()?;
+        validate_vf_curve_application(&current_vf.points, &profile.core.point_offsets_khz, false)?;
+        let snapshot_offsets: BTreeMap<u8, i32> = current_vf
+            .points
+            .iter()
+            .map(|p| (p.index, p.offset_khz))
+            .collect();
+        Some(snapshot_offsets)
+    } else {
+        None
+    };
 
     // 2. Consulta limites reais da VBIOS e valida locked clocks.
     let limits = backend.read_limits()?;
@@ -467,6 +535,7 @@ fn apply_profile_atomic<B: GpuBackend>(
     let snap = backend.snapshot()?;
 
     // 6. Aplicacao ordenada com rollback atomico em caso de erro em qualquer etapa.
+    let mut vf_mutated = false;
     let apply_result: Result<Option<ActiveFanCurve>, HwError> = (|| {
         backend.set_power_limit_mw(target_power_mw)?;
         match profile.core.mode {
@@ -478,7 +547,10 @@ fn apply_profile_atomic<B: GpuBackend>(
             }
             CoreMode::NvApiVfCurve => {
                 backend.set_core_offset_mhz(profile.core.offset_mhz)?;
-                backend.apply_vf_point_offsets(&profile.core.point_offsets_khz)?;
+                backend
+                    .apply_vf_point_offsets(&profile.core.point_offsets_khz)
+                    .map_err(map_nvapi_rollback_err)?;
+                vf_mutated = true;
             }
         }
         backend.set_mem_offset_mhz(profile.mem_offset_mhz)?;
@@ -516,6 +588,19 @@ fn apply_profile_atomic<B: GpuBackend>(
                 apply_error: err.to_string(),
                 rollback_error: rollback_err.to_string(),
             });
+        }
+        if vf_mutated {
+            if let Some(ref offsets) = prior_vf_offsets {
+                if let Err(vf_rb_err) = backend.apply_vf_point_offsets(offsets) {
+                    error!(
+                        "falha ao restaurar curva V/F no rollback atomico apos erro ({err}): {vf_rb_err}"
+                    );
+                    return Err(HwError::RollbackFailed {
+                        apply_error: err.to_string(),
+                        rollback_error: vf_rb_err.to_string(),
+                    });
+                }
+            }
         }
         return Err(err);
     }
@@ -623,8 +708,10 @@ mod tests {
         temp_sequence: VecDeque<Result<u32, String>>,
         fail_mem_offset: bool,
         fail_fan_manual: bool,
+        fail_vf_rollback: bool,
         fan_auto_calls: usize,
         applied_fan_speeds: Vec<u8>,
+        applied_vf_offsets: BTreeMap<u8, i32>,
         write_calls: usize,
         reset_called: bool,
     }
@@ -652,8 +739,10 @@ mod tests {
                 temp_sequence: VecDeque::new(),
                 fail_mem_offset: false,
                 fail_fan_manual: false,
+                fail_vf_rollback: false,
                 fan_auto_calls: 0,
                 applied_fan_speeds: Vec::new(),
+                applied_vf_offsets: BTreeMap::new(),
                 write_calls: 0,
                 reset_called: false,
             }));
@@ -716,14 +805,31 @@ mod tests {
         }
 
         fn read_vf_curve(&mut self) -> Result<VfCurveReading, HwError> {
+            let st = self.state.lock().unwrap();
+            let base_points = [
+                (0u8, 700_000u32, 1_200_000u32),
+                (1u8, 750_000u32, 1_300_000u32),
+                (2u8, 800_000u32, 1_400_000u32),
+                (3u8, 850_000u32, 1_500_000u32),
+            ];
+            let points = base_points
+                .iter()
+                .map(|&(index, voltage_uv, base_freq_khz)| {
+                    let offset_khz = st.applied_vf_offsets.get(&index).copied().unwrap_or(0);
+                    let effective_freq_khz = i64::from(base_freq_khz)
+                        .saturating_add(i64::from(offset_khz))
+                        .max(0) as u32;
+                    VfPoint {
+                        index,
+                        voltage_uv,
+                        base_freq_khz,
+                        effective_freq_khz,
+                        offset_khz,
+                    }
+                })
+                .collect();
             Ok(VfCurveReading {
-                points: vec![VfPoint {
-                    index: 0,
-                    voltage_uv: 800_000,
-                    base_freq_khz: 1_500_000,
-                    effective_freq_khz: 1_500_000,
-                    offset_khz: 0,
-                }],
+                points,
                 clock_domain_divisor: 2,
             })
         }
@@ -783,6 +889,30 @@ mod tests {
             st.write_calls += 1;
             st.fan_auto_calls += 1;
             st.fan_manual = false;
+            Ok(())
+        }
+
+        fn apply_vf_point_offsets(
+            &mut self,
+            point_offsets_khz: &BTreeMap<u8, i32>,
+        ) -> Result<(), HwError> {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls += 1;
+            if st.fail_vf_rollback {
+                return Err(HwError::NvApi(NvApiError::RollbackFailed {
+                    apply_status: String::from("simulated vf write error"),
+                    rollback_status: String::from("simulated vf rollback error"),
+                }));
+            }
+            for (&idx, &off) in point_offsets_khz {
+                st.applied_vf_offsets.insert(idx, off);
+            }
+            Ok(())
+        }
+
+        fn reset_vf_point_offsets(&mut self) -> Result<(), HwError> {
+            let mut st = self.state.lock().unwrap();
+            st.applied_vf_offsets.clear();
             Ok(())
         }
 
@@ -877,11 +1007,45 @@ mod tests {
         let (mock, state) = MockGpuBackend::new();
         let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
 
-        // 1. Rejeita CoreMode::NvApiVfCurve enquanto VF_WRITE_VALIDATED == false
-        let mut vf_profile = GpuProfile::stock_default();
-        vf_profile.core.mode = CoreMode::NvApiVfCurve;
-        let err = worker.apply_profile(vf_profile).await.unwrap_err();
-        assert!(matches!(err, HwError::VfWriteNotValidated));
+        // 1. Rejeita offsets V/F fora da faixa segura e curva nao monotonica sem mutacao
+        let mut vf_out_of_range = GpuProfile::stock_default();
+        vf_out_of_range.core.mode = CoreMode::NvApiVfCurve;
+        vf_out_of_range
+            .core
+            .point_offsets_khz
+            .insert(2, VF_POINT_OFFSET_MAX_KHZ + 1);
+        let err = worker.apply_profile(vf_out_of_range).await.unwrap_err();
+        assert!(matches!(
+            err,
+            HwError::NvApi(NvApiError::OffsetOutOfRange { .. })
+        ));
+
+        let mut vf_too_low = GpuProfile::stock_default();
+        vf_too_low.core.mode = CoreMode::NvApiVfCurve;
+        vf_too_low
+            .core
+            .point_offsets_khz
+            .insert(2, VF_POINT_OFFSET_MIN_KHZ - 1);
+        let err = worker.apply_profile(vf_too_low).await.unwrap_err();
+        assert!(matches!(
+            err,
+            HwError::NvApi(NvApiError::OffsetOutOfRange { .. })
+        ));
+
+        let mut vf_non_mono = GpuProfile::stock_default();
+        vf_non_mono.core.mode = CoreMode::NvApiVfCurve;
+        vf_non_mono.core.point_offsets_khz.insert(2, 0);
+        vf_non_mono.core.point_offsets_khz.insert(3, -200_000);
+        let err = worker.apply_profile(vf_non_mono).await.unwrap_err();
+        assert!(matches!(
+            err,
+            HwError::NonMonotonicVfCurve {
+                index: 3,
+                prev_index: 2,
+                prev_freq_khz: 1_400_000,
+                freq_khz: 1_300_000,
+            }
+        ));
 
         // 2. Rejeita locked_max_clock_mhz > 0 quando locked_clocks_supported == false
         let mut locked_profile = GpuProfile::stock_default();
@@ -1184,6 +1348,121 @@ mod tests {
 
         let applied = state.lock().unwrap().applied_fan_speeds.clone();
         assert_eq!(applied, vec![40, 70]);
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_accepts_monotonic_flattened_and_rejects_invalid() {
+        let (mock, state) = MockGpuBackend::new();
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        // Curva achatada monotonica valida: 1200 <= 1300 <= 1400 <= 1400 kHz
+        let mut flattened = BTreeMap::new();
+        flattened.insert(0, 0);
+        flattened.insert(1, 0);
+        flattened.insert(2, 0);
+        flattened.insert(3, -100_000);
+
+        let res = worker.apply_vf_curve(flattened.clone()).await;
+        assert!(
+            res.is_ok(),
+            "esperado Ok(()) para curva achatada monotonica valida, obtido: {res:?}"
+        );
+        assert_eq!(state.lock().unwrap().applied_vf_offsets, flattened);
+
+        // Offset fora dos limites seguros deve ser rejeitado
+        let mut out_of_range = BTreeMap::new();
+        out_of_range.insert(2, VF_POINT_OFFSET_MAX_KHZ + 1);
+        let err = worker.apply_vf_curve(out_of_range).await.unwrap_err();
+        assert!(
+            matches!(err, HwError::NvApi(NvApiError::OffsetOutOfRange { .. })),
+            "esperado OffsetOutOfRange, obtido: {err:?}"
+        );
+
+        let mut too_low = BTreeMap::new();
+        too_low.insert(2, VF_POINT_OFFSET_MIN_KHZ - 1);
+        let err = worker.apply_vf_curve(too_low).await.unwrap_err();
+        assert!(
+            matches!(err, HwError::NvApi(NvApiError::OffsetOutOfRange { .. })),
+            "esperado OffsetOutOfRange, obtido: {err:?}"
+        );
+
+        // Curva nao monotonica deve ser rejeitada (1400 -> 1300 kHz)
+        let mut non_mono = BTreeMap::new();
+        non_mono.insert(2, 0);
+        non_mono.insert(3, -200_000);
+        let err = worker.apply_vf_curve(non_mono).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HwError::NonMonotonicVfCurve {
+                    index: 3,
+                    prev_index: 2,
+                    prev_freq_khz: 1_400_000,
+                    freq_khz: 1_300_000,
+                }
+            ),
+            "esperado NonMonotonicVfCurve, obtido: {err:?}"
+        );
+        // Curva achatada valida permanece intacta
+        assert_eq!(state.lock().unwrap().applied_vf_offsets, flattened);
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_vf_curve_rolls_back_vf_offsets_on_mem_failure() {
+        let (mock, state) = MockGpuBackend::new();
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut prior = BTreeMap::new();
+        prior.insert(0, 0);
+        prior.insert(1, 0);
+        prior.insert(2, 0);
+        prior.insert(3, -50_000);
+        worker.apply_vf_curve(prior.clone()).await.unwrap();
+        assert_eq!(state.lock().unwrap().applied_vf_offsets, prior);
+
+        state.lock().unwrap().fail_mem_offset = true;
+
+        let mut candidate = GpuProfile::stock_default();
+        candidate.name = String::from("vf-rollback-test");
+        candidate.core.mode = CoreMode::NvApiVfCurve;
+        candidate.core.point_offsets_khz.insert(0, 0);
+        candidate.core.point_offsets_khz.insert(1, 0);
+        candidate.core.point_offsets_khz.insert(2, 0);
+        candidate.core.point_offsets_khz.insert(3, -100_000);
+        candidate.mem_offset_mhz = 250;
+
+        let err = worker.apply_profile(candidate).await.unwrap_err();
+        assert!(matches!(err, HwError::Nvml(_)));
+        assert_eq!(
+            state.lock().unwrap().applied_vf_offsets,
+            prior,
+            "rollback deve restaurar offsets V/F anteriores"
+        );
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_propagates_rollback_failed() {
+        let (mock, state) = MockGpuBackend::new();
+        state.lock().unwrap().fail_vf_rollback = true;
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut valid = BTreeMap::new();
+        valid.insert(0, 0);
+        valid.insert(1, 0);
+        valid.insert(2, 0);
+        valid.insert(3, -100_000);
+
+        let err = worker.apply_vf_curve(valid).await.unwrap_err();
+        assert!(
+            matches!(err, HwError::RollbackFailed { .. }),
+            "esperado HwError::RollbackFailed, obtido: {err:?}"
+        );
 
         worker.shutdown().await.unwrap();
     }

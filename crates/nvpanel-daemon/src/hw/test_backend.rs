@@ -402,6 +402,13 @@ impl GpuBackend for FaultInjectingBackend {
     ) -> Result<(), HwError> {
         self.reload_config();
         if self.flags.fail_vf_write {
+            if self.flags.fail_restore_snapshot {
+                self.record_op("apply_vf_point_offsets:ROLLBACK_ERR");
+                return Err(HwError::NvApi(NvApiError::RollbackFailed {
+                    apply_status: String::from("falha injetada em apply_vf_point_offsets"),
+                    rollback_status: String::from("falha injetada no rollback V/F"),
+                }));
+            }
             self.record_op("apply_vf_point_offsets:ERR");
             return Err(HwError::NvApi(NvApiError::ApiStatus {
                 call: "FaultInjectingBackend::apply_vf_point_offsets",
