@@ -30,7 +30,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             container(
                 row![
                     status_badge("Somente Leitura", BadgeTone::Warning),
-                    text("VF_WRITE_VALIDATED=false: leitura NvAPI real ativa, mas escrita travada ate validacao empirica como root no GTX 1060.")
+                    text("VF_WRITE_VALIDATED=false: leitura NvAPI real ativa, mas escrita travada ate validacao empirica como root na GTX 1060.")
                         .font(theme::font_ui())
                         .size(theme::TEXT_LABEL)
                         .color(theme::TEXT_PRIMARY)
@@ -119,8 +119,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .spacing(12)
     .align_y(Alignment::Center);
 
+    let chart_title = if editable {
+        "Curva V/F (Clique para inspecionar; arraste pontos para ajustar)"
+    } else {
+        "Curva V/F (Somente leitura; clique para inspecionar)"
+    };
     let chart_panel = section_card(
-        "Curva V/F (Clique para inspecionar; arraste quando escrita estiver validada)",
+        chart_title,
         column![chart_widget, legend].spacing(8).width(Length::Fill),
     );
 

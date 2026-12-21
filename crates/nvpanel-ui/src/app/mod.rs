@@ -258,10 +258,10 @@ pub(crate) fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::staged::compute_diff;
+    use crate::staged::{compute_diff, ChangeDomain};
     use crate::state::{BatchApplyOutcome, TimingChoice};
     use crate::views::daemon_logs::build_diagnostics_report;
-    use nvpanel_core::{ColorRangeKind, ColorSpaceKind, DisplayModeInfo, FanMode};
+    use nvpanel_core::{ColorRangeKind, ColorSpaceKind, CoreMode, DisplayModeInfo, FanMode};
 
     fn sample_telemetry() -> GpuTelemetry {
         GpuTelemetry {
@@ -549,5 +549,115 @@ mod tests {
 
         let _ = app.update(Message::ClearTelemetryHistory);
         assert_eq!(app.chart_caches.realtime_gen, before_rt + 1);
+    }
+
+    #[test]
+    fn realtime_headless_flow_survives_clear_zero_one_and_multiple_samples() {
+        let mut app = sample_app_with_data();
+        for (temp, core, power, vram) in [(58, 1750, 62_000, 900), (63, 1810, 88_000, 1400)] {
+            let mut t = sample_telemetry();
+            t.temp_c = temp;
+            t.core_clock_mhz = core;
+            t.power_draw_mw = power;
+            t.vram_used_mb = vram;
+            app.history.push(&t);
+        }
+
+        let _ = app.update(Message::SelectScreen(Screen::Realtime));
+        assert!(app.history.samples.len() >= 4);
+        let _ = app.view();
+
+        let _ = app.update(Message::ClearTelemetryHistory);
+        assert!(app.history.samples.is_empty());
+        let _ = app.view();
+
+        let mut single = sample_telemetry();
+        single.temp_c = 50;
+        app.history.push(&single);
+        assert_eq!(app.history.samples.len(), 1);
+        let _ = app.view();
+
+        let mut second = sample_telemetry();
+        second.temp_c = 55;
+        second.core_clock_mhz = 1780;
+        app.history.push(&second);
+        let mut third = sample_telemetry();
+        third.temp_c = 61;
+        third.core_clock_mhz = 1860;
+        app.history.push(&third);
+        assert_eq!(app.history.samples.len(), 3);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn select_polling_interval_invalidates_realtime_chart_cache() {
+        let mut app = sample_app_with_data();
+        let before_rt = app.chart_caches.realtime_gen;
+
+        let _ = app.update(Message::SelectPollingInterval(PollingInterval::Ms500));
+        assert_eq!(app.polling_interval, PollingInterval::Ms500);
+        assert_eq!(app.chart_caches.realtime_gen, before_rt + 1);
+    }
+
+    #[test]
+    fn diagnostics_report_includes_bootloader_recovery_guide_once() {
+        let app = sample_app_with_data();
+        let report = build_diagnostics_report(&app);
+        assert_eq!(
+            report
+                .matches("=== Guia de Recuperacao de Bootloader (nvpanel-rs) ===")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn vf_curve_switches_readonly_and_editable_modes_dynamically() {
+        let mut app = sample_app_with_data();
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = false;
+        }
+        let _ = app.view();
+        app.staged.tuning.vf_offsets_khz.insert(1, 26_000);
+        let readonly_profile = app.staged.tuning.build_profile("custom", false);
+        assert!(readonly_profile.is_ok());
+        if let Ok(prof) = readonly_profile {
+            assert_eq!(prof.core.mode, CoreMode::NvmlOffset);
+            assert!(prof.core.point_offsets_khz.is_empty());
+        }
+
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let _ = app.view();
+        let editable_profile = app.staged.tuning.build_profile("custom", true);
+        assert!(editable_profile.is_ok());
+        if let Ok(prof) = editable_profile {
+            assert_eq!(prof.core.mode, CoreMode::NvApiVfCurve);
+            assert_eq!(prof.core.point_offsets_khz.get(&1), Some(&26_000));
+        }
+    }
+
+    #[test]
+    fn vf_reset_curve_stages_zero_offsets_for_non_zero_hardware_points() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(pt) = app.vf_curve.get_mut(1) {
+            pt.offset_khz = 26_000;
+            pt.effective_freq_khz = pt.base_freq_khz + 26_000;
+        }
+        assert!(app.applied.tuning.vf_offsets_khz.is_empty());
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+
+        let _ = app.update(Message::VfResetCurve);
+
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&0));
+        assert!(!app.staged.tuning.vf_offsets_khz.contains_key(&0));
+        let diff = compute_diff(&app.applied, &app.staged);
+        assert!(diff.iter().any(|c| c.domain == ChangeDomain::VfCurve));
     }
 }

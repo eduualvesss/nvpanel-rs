@@ -17,20 +17,22 @@ fn realtime_chart_card<'a>(
     y_max: f32,
     cache: &'a iced::widget::canvas::Cache,
 ) -> Element<'a, Message> {
-    let cur = values
-        .last()
-        .map(|v| format!("{v:.0} {unit}"))
-        .unwrap_or_else(|| format!("-- {unit}"));
-    let mm = if let (Some(&first), false) = (values.first(), values.is_empty()) {
+    let mut finite_vals = values.iter().copied().filter(|v| v.is_finite());
+    let (cur, mm) = if let Some(first) = finite_vals.next() {
         let mut lo = first;
         let mut hi = first;
-        for &v in &values {
+        let mut last = first;
+        for v in finite_vals {
             lo = lo.min(v);
             hi = hi.max(v);
+            last = v;
         }
-        format!("Min {lo:.0} / Max {hi:.0} {unit}")
+        (
+            format!("{last:.0} {unit}"),
+            format!("Min {lo:.0} / Max {hi:.0} {unit}"),
+        )
     } else {
-        String::from("Sem amostras")
+        (format!("-- {unit}"), String::from("Sem amostras"))
     };
 
     let header_right: Element<'a, Message> = row![

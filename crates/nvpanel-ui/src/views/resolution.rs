@@ -274,7 +274,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                text("O driver nvidia-drm 580xx com KWin 6 nao expoe 'scaling mode' (Full/Stretch) nativo para saidas DRM. Para resolucoes esticadas em jogos, use Gamescope:")
+                text("O driver nvidia-drm 580xx com KWin 6 nao expoe 'scaling mode' (Full/Stretch) nativo para saidas DRM e pode rejeitar modos customizados escalados. Para resolucoes esticadas em jogos, use Gamescope:")
                     .font(theme::font_ui())
                     .size(theme::TEXT_LABEL)
                     .color(theme::TEXT_SECONDARY),

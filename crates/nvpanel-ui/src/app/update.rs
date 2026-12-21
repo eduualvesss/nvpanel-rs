@@ -113,6 +113,7 @@ impl NvPanelApp {
             }
             Message::SelectPollingInterval(iv) => {
                 self.polling_interval = iv;
+                self.chart_caches.invalidate_realtime();
                 Task::none()
             }
             Message::BatchApplyFinished(epoch, res) => self.handle_batch_apply_finished(epoch, res),
@@ -245,6 +246,11 @@ impl NvPanelApp {
             }
             Message::VfResetCurve => {
                 self.staged.tuning.vf_offsets_khz.clear();
+                for p in &self.vf_curve {
+                    if p.offset_khz != 0 {
+                        self.staged.tuning.vf_offsets_khz.insert(p.index, 0);
+                    }
+                }
                 self.chart_caches.invalidate_vf();
                 Task::none()
             }
