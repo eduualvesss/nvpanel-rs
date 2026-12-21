@@ -125,15 +125,23 @@ pub fn validate_custom_mode_against_edid(
     let preview = compute_cvt_timing(req.width, req.height, req.refresh_mhz, req.timing)
         .map_err(|err| err.to_string())?;
 
+    let min_v_mhz = limits.min_v_hz.saturating_mul(1000);
     let max_v_mhz = limits.max_v_hz.saturating_mul(1000);
+    let min_h_hz = limits.min_h_khz.saturating_mul(1000);
     let max_h_hz = limits.max_h_khz.saturating_mul(1000);
     let max_pclk_khz = u64::from(limits.max_pclk_mhz).saturating_mul(1000);
 
-    let v_exceeded = limits.max_v_hz > 0 && req.refresh_mhz > max_v_mhz;
-    let h_exceeded = limits.max_h_khz > 0 && preview.horizontal_freq_hz > max_h_hz;
+    let min_v_exceeded = limits.min_v_hz > 0 && req.refresh_mhz < min_v_mhz;
+    let max_v_exceeded = limits.max_v_hz > 0 && req.refresh_mhz > max_v_mhz;
+    // Alguns monitores (ex.: Philips 24M2N3200L) reportam minH == maxH == 200 kHz no descritor 0xFD
+    // apesar de aceitar DTDs de 67.5..159.8 kHz; so valida limite inferior H quando min_h < max_h.
+    let min_h_exceeded = limits.min_h_khz > 0
+        && limits.min_h_khz < limits.max_h_khz
+        && preview.horizontal_freq_hz < min_h_hz;
+    let max_h_exceeded = limits.max_h_khz > 0 && preview.horizontal_freq_hz > max_h_hz;
     let pclk_exceeded = limits.max_pclk_mhz > 0 && preview.pixel_clock_khz > max_pclk_khz;
 
-    if !v_exceeded && !h_exceeded && !pclk_exceeded {
+    if !min_v_exceeded && !max_v_exceeded && !min_h_exceeded && !max_h_exceeded && !pclk_exceeded {
         return Ok(());
     }
 
@@ -143,14 +151,28 @@ pub fn validate_custom_mode_against_edid(
     };
 
     let mut reasons = Vec::new();
-    if v_exceeded {
+    if min_v_exceeded {
+        reasons.push(format!(
+            "V-freq {:.3} Hz < minimo {} Hz",
+            f64::from(req.refresh_mhz) / 1000.0,
+            limits.min_v_hz
+        ));
+    }
+    if max_v_exceeded {
         reasons.push(format!(
             "V-freq {:.3} Hz > limite {} Hz",
             f64::from(req.refresh_mhz) / 1000.0,
             limits.max_v_hz
         ));
     }
-    if h_exceeded {
+    if min_h_exceeded {
+        reasons.push(format!(
+            "H-freq {:.3} kHz < minimo {} kHz",
+            f64::from(preview.horizontal_freq_hz) / 1000.0,
+            limits.min_h_khz
+        ));
+    }
+    if max_h_exceeded {
         reasons.push(format!(
             "H-freq {:.3} kHz > limite {} kHz",
             f64::from(preview.horizontal_freq_hz) / 1000.0,
@@ -165,25 +187,29 @@ pub fn validate_custom_mode_against_edid(
         ));
     }
 
-    let suggestion = max_cvt_refresh_mhz_for_limits(
-        req.width,
-        req.height,
-        TimingStandard::Reduced,
-        max_h_hz,
-        if limits.max_v_hz > 0 {
-            limits.max_v_hz
-        } else {
-            540
-        },
-        max_pclk_khz,
-    )
-    .map(|mhz| {
-        format!(
-            " Maior taxa compativel estimada em CVT-RB: {} Hz.",
-            mhz / 1000
+    let suggestion = if max_v_exceeded || max_h_exceeded || pclk_exceeded {
+        max_cvt_refresh_mhz_for_limits(
+            req.width,
+            req.height,
+            TimingStandard::Reduced,
+            max_h_hz,
+            if limits.max_v_hz > 0 {
+                limits.max_v_hz
+            } else {
+                540
+            },
+            max_pclk_khz,
         )
-    })
-    .unwrap_or_default();
+        .map(|mhz| {
+            format!(
+                " Maior taxa compativel estimada em CVT-RB: {} Hz.",
+                mhz / 1000
+            )
+        })
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     Err(format!(
         "Modo {}x{} @ {:.3} Hz ({timing_label}) excede os limites EDID de {} ({}).{suggestion}",
@@ -243,5 +269,53 @@ mod tests {
             ..req_full
         };
         assert!(validate_custom_mode_against_edid(&req_ok, &limits).is_ok());
+    }
+
+    #[test]
+    fn validate_custom_mode_checks_min_v_and_distinct_min_h_without_breaking_degenerate_edid() {
+        let philips = parse_edid_range_limits(&philips_24m2n3200l_edid()).unwrap();
+
+        // Abaixo de min_v_hz = 48 Hz deve ser rejeitado sem sugestao de "maior taxa compativel".
+        let req_low_v = CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 30_000,
+            timing: TimingStandard::Reduced,
+        };
+        let err_low_v = validate_custom_mode_against_edid(&req_low_v, &philips).unwrap_err();
+        assert!(err_low_v.contains("< minimo 48 Hz"), "erro: {err_low_v}");
+        assert!(
+            !err_low_v.contains("Maior taxa compativel"),
+            "erro nao deve sugerir taxa maxima quando abaixo do minimo: {err_low_v}"
+        );
+
+        // No Philips 24M2N3200L (minH == maxH == 200), 1920x1080@60 e 1280x1080@170 passam na faixa EDID;
+        // a falha empirica do modo 32 e rejeicao de framebuffer no KWin/NVIDIA DRM.
+        let req_60 = CustomModeRequest {
+            refresh_mhz: 60_000,
+            ..req_low_v.clone()
+        };
+        assert!(validate_custom_mode_against_edid(&req_60, &philips).is_ok());
+
+        let req_1280x1080 = CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1280,
+            height: 1080,
+            refresh_mhz: 170_000,
+            timing: TimingStandard::Reduced,
+        };
+        assert!(validate_custom_mode_against_edid(&req_1280x1080, &philips).is_ok());
+
+        // Quando min_h_khz > 0 e min_h_khz < max_h_khz, H-freq abaixo do minimo deve falhar.
+        let strict_limits = EdidRangeLimits {
+            min_v_hz: 48,
+            max_v_hz: 180,
+            min_h_khz: 100,
+            max_h_khz: 200,
+            max_pclk_mhz: 600,
+        };
+        let err_low_h = validate_custom_mode_against_edid(&req_60, &strict_limits).unwrap_err();
+        assert!(err_low_h.contains("< minimo 100 kHz"), "erro: {err_low_h}");
     }
 }
