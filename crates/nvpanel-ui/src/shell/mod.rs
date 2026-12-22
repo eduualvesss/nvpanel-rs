@@ -154,6 +154,10 @@ fn zone_main_area(app: &NvPanelApp) -> Element<'_, Message> {
         ));
     }
 
+    if let Some(ref err) = app.last_apply_error {
+        body = body.push(views::apply_error_banner(err));
+    }
+
     let screen_content: Element<'_, Message> = match screen {
         Screen::Overview => views::overview::view(app),
         Screen::Realtime => views::realtime::view(app),

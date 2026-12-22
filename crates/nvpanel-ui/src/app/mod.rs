@@ -11,7 +11,7 @@ mod update_profiles;
 pub(crate) use apply::{combine_log_results, validate_batch_apply_plan};
 
 use crate::shell;
-use crate::staged::AppSettingsSnapshot;
+use crate::staged::{AppSettingsSnapshot, ChangeDomain};
 use crate::state::{
     Category, CustomModeForm, EdidLimitsUi, LogFilter, LogRecord, Message, NewProfileModal,
     PollingInterval, Screen, ServiceStatus, TelemetryHistory, ThreeDScope, ToastLevel, ToastState,
@@ -61,11 +61,15 @@ pub struct NvPanelApp {
     pub applied: AppSettingsSnapshot,
     pub staged: AppSettingsSnapshot,
     pub apply_in_flight: bool,
+    pub failed_domains: BTreeSet<ChangeDomain>,
+    pub last_apply_error: Option<String>,
+    pub(crate) pending_apply_plan: Option<apply::BatchApplyPlan>,
 
     // Buffers de texto / selecoes locais
     pub core_offset_input: String,
     pub mem_offset_input: String,
     pub power_limit_input: String,
+    pub temp_limit_input: String,
     pub selected_vf_point_idx: Option<usize>,
     pub selected_output: Option<String>,
     pub selected_edid_limits: Option<EdidLimitsUi>,
@@ -73,9 +77,11 @@ pub struct NvPanelApp {
     pub selected_color_channel: crate::state::ColorChannelSelection,
     pub three_d_scope: ThreeDScope,
     pub selected_three_d_program: Option<String>,
+    pub three_d_program_detail: Option<GpuProfile>,
     pub selected_three_d_key: String,
     pub selected_profile_name: Option<String>,
     pub selected_profile_detail: Option<GpuProfile>,
+    pub selected_profile_baseline: Option<GpuProfile>,
     pub pending_delete_profile: Option<String>,
     pub inspector_gs_width: String,
     pub inspector_gs_height: String,
@@ -91,6 +97,9 @@ pub struct NvPanelApp {
     pub logs_in_flight: bool,
     pub busy_action: bool,
     pub profile_detail_request_id: u64,
+    pub quick_profile_request_id: u64,
+    pub three_d_detail_request_id: u64,
+    pub clear_tuning_dirty_on_snapshot: bool,
 
     // Cache de geometria dos widgets Canvas
     pub chart_caches: ChartCaches,
@@ -140,6 +149,7 @@ impl NvPanelApp {
             core_offset_input: String::from("0"),
             mem_offset_input: String::from("0"),
             power_limit_input: String::from("120.0"),
+            temp_limit_input: String::from("83"),
             selected_vf_point_idx: None,
             selected_output: None,
             selected_edid_limits: None,
@@ -147,9 +157,11 @@ impl NvPanelApp {
             selected_color_channel: crate::state::ColorChannelSelection::All,
             three_d_scope: ThreeDScope::Global,
             selected_three_d_program: None,
+            three_d_program_detail: None,
             selected_three_d_key: String::from(THREE_D_OPTIONS[0].key),
             selected_profile_name: None,
             selected_profile_detail: None,
+            selected_profile_baseline: None,
             pending_delete_profile: None,
             inspector_gs_width: String::from("1280"),
             inspector_gs_height: String::from("1024"),
@@ -163,9 +175,15 @@ impl NvPanelApp {
             logs_in_flight: false,
             busy_action: false,
             profile_detail_request_id: 0,
+            quick_profile_request_id: 0,
+            three_d_detail_request_id: 0,
+            clear_tuning_dirty_on_snapshot: false,
             applied,
             staged,
             apply_in_flight: false,
+            failed_domains: BTreeSet::new(),
+            last_apply_error: None,
+            pending_apply_plan: None,
             chart_caches: ChartCaches::default(),
         }
     }
@@ -215,6 +233,7 @@ impl NvPanelApp {
             "{:.1}",
             f64::from(self.staged.tuning.power_limit_mw) / 1000.0
         );
+        self.temp_limit_input = self.staged.tuning.temp_limit_c.to_string();
     }
 
     pub(crate) fn active_output(&self) -> Option<&DisplayOutputInfo> {
@@ -238,6 +257,12 @@ impl NvPanelApp {
             .map(|t| t.power_max_mw)
             .filter(|&v| v > 0)
             .unwrap_or(140_000)
+    }
+
+    pub(crate) fn temp_limit_range_c(&self) -> Option<(u32, u32)> {
+        let t = self.telemetry.as_ref()?;
+        (t.temp_min_limit_c > 0 && t.temp_max_limit_c > t.temp_min_limit_c)
+            .then_some((t.temp_min_limit_c, t.temp_max_limit_c))
     }
 }
 
@@ -285,10 +310,13 @@ mod tests {
             fan_rpm: vec![],
             temp_limit_c: 83,
             default_temp_limit_c: 83,
+            temp_min_limit_c: 60,
+            temp_max_limit_c: 92,
             vram_used_mb: 640,
             vram_total_mb: 6144,
             active_profile: String::from("stock"),
             active_lease_count: 0,
+            ..Default::default()
         }
     }
 
@@ -659,5 +687,620 @@ mod tests {
         assert!(!app.staged.tuning.vf_offsets_khz.contains_key(&0));
         let diff = compute_diff(&app.applied, &app.staged);
         assert!(diff.iter().any(|c| c.domain == ChangeDomain::VfCurve));
+    }
+
+    #[test]
+    fn failed_vf_error_does_not_cascade_into_fan_control_and_recovers_cleanly() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        // Usuario edita VfCurve com valor invalido (nao monotonico) e tenta aplicar
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::VfPointDragged(1, -900_000));
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err(String::from("curva V/F nao monotonica")),
+        ));
+        assert!(!app.apply_in_flight);
+        assert!(app.last_apply_error.is_some());
+
+        // Agora usuario muda para FanControl sem reiniciar o app, ajusta ventoinha e clica Aplicar.
+        // O erro anterior de VfCurve NAO pode vazar no plano nem no GpuProfile enviado ao daemon.
+        let _ = app.update(Message::SelectScreen(Screen::FanControl));
+        let _ = app.update(Message::FanModeSelected(FanMode::Manual));
+        let _ = app.update(Message::ManualFanSpeedChanged(65));
+
+        let plan = validate_batch_apply_plan(&app)
+            .expect("plano de FanControl nao pode falhar por erro residual de VfCurve")
+            .expect("plano de FanControl deve existir");
+        assert!(
+            !plan.need_vf,
+            "erro anterior de VfCurve nao pode disparar ApplyVfCurve a partir de FanControl"
+        );
+        let prof = plan
+            .profile_opt
+            .expect("profile_opt deve ser gerado para FanControl");
+        assert_eq!(prof.core.mode, CoreMode::NvmlOffset);
+        assert!(prof.core.point_offsets_khz.is_empty());
+        assert_eq!(prof.fan.mode, FanMode::Manual);
+        assert_eq!(prof.fan.speed_percent, 65);
+    }
+
+    #[test]
+    fn quick_profile_with_env_3d_does_not_poison_global_three_d_applies() {
+        let mut app = sample_app_with_data();
+        app.three_d_scope = ThreeDScope::Global;
+        let _ = app.update(Message::SelectScreen(Screen::FanControl));
+
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("jogo_dxvk");
+        prof.fan.mode = FanMode::Manual;
+        prof.fan.speed_percent = 70;
+        prof.env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("144"));
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::QuickProfileSelected(prof.name.clone()));
+        let _ = app.update(Message::QuickProfileLoaded(
+            epoch,
+            app.quick_profile_request_id,
+            Ok(Box::new(prof)),
+        ));
+
+        assert!(
+            app.staged.three_d.env_3d.is_empty(),
+            "QuickProfileLoaded nao pode sujar staged.three_d"
+        );
+        let plan = validate_batch_apply_plan(&app)
+            .expect("THREE_D_GLOBAL_ERROR nao pode bloquear aplicacao de perfil/fan");
+        assert!(plan.is_some());
+    }
+
+    #[test]
+    fn concurrent_edit_during_apply_in_flight_is_not_clobbered_as_applied() {
+        let mut app = sample_app_with_data();
+        let _ = app.update(Message::SelectScreen(Screen::ClocksPower));
+        let _ = app.update(Message::CoreOffsetChanged(100));
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        // Enquanto o Polkit esta aberto, usuario move slider para +180 MHz
+        let _ = app.update(Message::CoreOffsetChanged(180));
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Ok(BatchApplyOutcome {
+                done: vec![String::from("Tuning")],
+                pending_display_change: None,
+            }),
+        ));
+
+        assert_eq!(app.applied.tuning.core_offset_mhz, 100);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 180);
+        assert!(!compute_diff(&app.applied, &app.staged).is_empty());
+    }
+
+    #[test]
+    fn daemon_snapshot_after_fan_apply_preserves_custom_fan_curve_and_active_vf() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let _ = app.update(Message::SelectScreen(Screen::FanControl));
+        let _ = app.update(Message::FanModeSelected(FanMode::Curve));
+        let _ = app.update(Message::FanCurveNodeDragged(0, 40, 45));
+        app.applied.tuning.vf_offsets_khz.insert(1, -25_000);
+        app.staged.tuning.vf_offsets_khz.insert(1, -25_000);
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Ok(BatchApplyOutcome {
+                done: vec![String::from("Tuning")],
+                pending_display_change: None,
+            }),
+        ));
+
+        let mut tel = sample_telemetry();
+        tel.fan_control_policy = FanMode::Curve;
+        tel.active_fan_curve = app.applied.tuning.fan_curve.clone();
+        let snap = crate::ipc::DaemonSnapshot {
+            telemetry: tel,
+            diagnostics: app.daemon_diagnostics.clone().unwrap(),
+            profiles: Vec::new(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = app.update(Message::DaemonSnapshotLoaded(epoch, Ok(Box::new(snap))));
+
+        assert_eq!(app.applied.tuning.fan_curve.points[0].speed_percent, 45);
+        assert_eq!(app.staged.tuning.fan_curve.points[0].speed_percent, 45);
+        assert_eq!(app.applied.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+    }
+
+    #[test]
+    fn batch_apply_does_not_schedule_duplicate_vf_write_when_profile_already_includes_vf() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::CoreOffsetChanged(0));
+        let _ = app.update(Message::FanModeSelected(FanMode::Manual));
+        let _ = app.update(Message::ManualFanSpeedChanged(60));
+        let _ = app.update(Message::VfPointDragged(1, 25_000));
+
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(plan.profile_opt.is_some());
+        assert!(
+            !plan.has_separate_vf_apply(),
+            "quando ApplyProfile ja envia NvApiVfCurve, nao deve chamar ApplyVfCurve duplicado em seguida"
+        );
+    }
+
+    #[test]
+    fn vf_curve_loaded_syncs_hardware_offsets_and_flatten_900mv_enforces_monotonicity() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let curve = vec![
+            VfPoint {
+                index: 44,
+                voltage_uv: 893_750,
+                base_freq_khz: 1_670_500,
+                effective_freq_khz: 1_720_500,
+                offset_khz: 50_000,
+            },
+            VfPoint {
+                index: 45,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_683_000,
+                effective_freq_khz: 1_683_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 46,
+                voltage_uv: 912_500,
+                base_freq_khz: 1_708_500,
+                effective_freq_khz: 1_708_500,
+                offset_khz: 0,
+            },
+        ];
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(curve)));
+
+        assert_eq!(app.applied.tuning.vf_offsets_khz.get(&44), Some(&50_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&44), Some(&50_000));
+
+        // Simula CoreOffset ativo + Achatar a partir de 900 mV
+        let _ = app.update(Message::CoreOffsetChanged(210));
+        let _ = app.update(Message::VfFlattenFrom900Mv);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+
+        let eff_44 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[0], &app.staged.tuning.vf_offsets_khz);
+        let eff_45 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[1], &app.staged.tuning.vf_offsets_khz);
+        let eff_46 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[2], &app.staged.tuning.vf_offsets_khz);
+        assert!(eff_45 >= eff_44, "idx 45 ({eff_45}) < idx 44 ({eff_44})");
+        assert!(eff_46 >= eff_45, "idx 46 ({eff_46}) < idx 45 ({eff_45})");
+
+        // Passo exato Pascal 12.5 MHz (12_500 kHz)
+        let _ = app.update(Message::VfPointSelected(1));
+        let before_45 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[1], &app.staged.tuning.vf_offsets_khz);
+        let _ = app.update(Message::VfPointStepDeltaKhz(12_500));
+        let after_45 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[1], &app.staged.tuning.vf_offsets_khz);
+        assert_eq!(after_45 - before_45, 12_500);
+
+        let _ = app.update(Message::VfShiftAllKhz(-12_500));
+        let shifted_45 =
+            crate::widgets::effective_vf_khz(&app.vf_curve[1], &app.staged.tuning.vf_offsets_khz);
+        assert_eq!(shifted_45, before_45);
+    }
+
+    #[test]
+    fn consecutive_fan_applies_and_critical_temp_bounds_never_panic_or_violate_validate() {
+        let mut app = sample_app_with_data();
+        let _ = app.update(Message::SelectScreen(Screen::FanControl));
+
+        // 1. Ponto ultimo em 90C + FanCriticalTempChanged(83) nao pode entrar em panico nem violar validate
+        app.staged.tuning.fan_mode = FanMode::Curve;
+        app.staged
+            .tuning
+            .fan_curve
+            .points
+            .last_mut()
+            .unwrap()
+            .temp_c = 90;
+        let _ = app.update(Message::FanCriticalTempChanged(83));
+        assert!(app.staged.tuning.fan_curve.critical_temp_c > 90);
+        assert!(app.staged.tuning.fan_curve.validate().is_ok());
+
+        // 2. Ponto ultimo em 96C (>95C) + FanCriticalTempChanged(83) nao pode entrar em panico no clamp
+        app.staged
+            .tuning
+            .fan_curve
+            .points
+            .last_mut()
+            .unwrap()
+            .temp_c = 96;
+        let _ = app.update(Message::FanCriticalTempChanged(83));
+        assert!(app.staged.tuning.fan_curve.critical_temp_c > 96);
+
+        // 3. Troca Manual(ZeroRpm=true) -> Curve limpa zero_rpm
+        let _ = app.update(Message::FanModeSelected(FanMode::Manual));
+        let _ = app.update(Message::ToggleZeroRpm(true));
+        assert!(app.staged.tuning.zero_rpm);
+        let _ = app.update(Message::FanModeSelected(FanMode::Curve));
+        assert!(!app.staged.tuning.zero_rpm);
+
+        // 4. Tres aplicacoes consecutivas com DaemonSnapshotLoaded intermediario
+        app.staged.tuning.fan_curve = nvpanel_core::FanCurveConfig::default();
+        for (idx, speed) in [(0usize, 44u8), (0usize, 52u8), (1usize, 66u8)] {
+            let _ = app.update(Message::FanCurveNodeDragged(
+                idx,
+                40 + (idx as u8) * 15,
+                speed,
+            ));
+            let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+            let sent_curve = plan.profile_opt.as_ref().unwrap().fan_curve.clone();
+            let epoch = app.daemon_epoch;
+            let _ = app.update(Message::ApplyStagedChanges);
+            let _ = app.update(Message::BatchApplyFinished(
+                epoch,
+                Ok(BatchApplyOutcome {
+                    done: vec![String::from("Tuning")],
+                    pending_display_change: None,
+                }),
+            ));
+            let mut tel = sample_telemetry();
+            tel.fan_control_policy = FanMode::Curve;
+            tel.active_fan_curve = sent_curve.clone();
+            let snap = crate::ipc::DaemonSnapshot {
+                telemetry: tel,
+                diagnostics: app.daemon_diagnostics.clone().unwrap(),
+                profiles: Vec::new(),
+                boot_profile: GpuProfile::stock_default(),
+                leases: Vec::new(),
+            };
+            let _ = app.update(Message::DaemonSnapshotLoaded(epoch, Ok(Box::new(snap))));
+            assert_eq!(app.applied.tuning.fan_curve, sent_curve);
+            assert_eq!(app.staged.tuning.fan_curve, sent_curve);
+        }
+    }
+
+    #[test]
+    fn temp_limit_and_saved_profile_boot_persistence_sync_correctly() {
+        // 1. Race de inicializacao: VfCurveLoaded com +210MHz chega ANTES de DaemonSnapshotLoaded(core_offset=+210)
+        let mut boot_app = NvPanelApp::new_headless();
+        boot_app.daemon_status = ServiceStatus::Connected;
+        let epoch = boot_app.daemon_epoch;
+        let curve = vec![VfPoint {
+            index: 45,
+            voltage_uv: 900_000,
+            base_freq_khz: 1_683_000,
+            effective_freq_khz: 1_893_000,
+            offset_khz: 210_000,
+        }];
+        let _ = boot_app.update(Message::VfCurveLoaded(epoch, Ok(curve)));
+        let mut tel_oc = sample_telemetry();
+        tel_oc.core_offset_mhz = 210;
+        let snap_oc = crate::ipc::DaemonSnapshot {
+            telemetry: tel_oc,
+            diagnostics: SystemDiagnostics {
+                nvml_available: true,
+                nvapi_available: true,
+                vf_write_validated: true,
+                locked_clocks_supported: false,
+                vf_clock_divisor: 2,
+                nvkms_device_accessible: true,
+                drm_modeset: true,
+                drm_fbdev: true,
+                safe_mode_active: false,
+                safe_mode_reason: String::new(),
+                daemon_version: String::from("0.1.0"),
+            },
+            profiles: vec![String::from("overclock")],
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = boot_app.update(Message::DaemonSnapshotLoaded(epoch, Ok(Box::new(snap_oc))));
+        assert!(
+            boot_app.applied.tuning.vf_offsets_khz.is_empty(),
+            "core_offset_mhz != 0 no daemon deve manter vf_offsets_khz vazio mesmo se VfCurveLoaded chegou antes"
+        );
+        assert!(boot_app.staged.tuning.vf_offsets_khz.is_empty());
+
+        // 2. TempLimitChanged aparece no diff e gera profile_opt com temp_limit_c=85
+        let mut app = sample_app_with_data();
+        app.saved_profiles = vec![String::from("overclock")];
+        app.applied.tuning.profile_name = String::from("overclock");
+        app.applied.tuning.persist_boot = true;
+        app.staged.tuning.profile_name = String::from("overclock");
+        app.staged.tuning.persist_boot = true;
+
+        let _ = app.update(Message::SelectScreen(Screen::ClocksPower));
+        let _ = app.update(Message::TempLimitChanged(85));
+        let diff = compute_diff(&app.applied, &app.staged);
+        assert!(
+            diff.iter()
+                .any(|c| c.label == "Temp Limit" && c.to == "85 C"),
+            "TempLimitChanged deve gerar StagedChange visivel: {diff:?}"
+        );
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert_eq!(plan.profile_opt.as_ref().unwrap().temp_limit_c, 85);
+        assert!(plan.save_profile_to_disk);
+        assert!(plan.update_boot_profile);
+
+        // 3. Apenas Curva V/F modificada em perfil salvo com persist_boot=true deve manter
+        // separate_vf_apply + atualizar TOML do perfil e boot.toml.
+        let mut vf_app = sample_app_with_data();
+        if let Some(diag) = vf_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        vf_app.saved_profiles = vec![String::from("overclock")];
+        vf_app.applied.tuning.profile_name = String::from("overclock");
+        vf_app.applied.tuning.persist_boot = true;
+        vf_app.staged.tuning.profile_name = String::from("overclock");
+        vf_app.staged.tuning.persist_boot = true;
+        let _ = vf_app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = vf_app.update(Message::VfPointDragged(0, -50_000));
+        let vf_plan = validate_batch_apply_plan(&vf_app).unwrap().unwrap();
+        assert!(vf_plan.has_separate_vf_apply());
+        assert!(vf_plan.profile_opt.is_some());
+        assert!(vf_plan.save_profile_to_disk);
+        assert!(vf_plan.update_boot_profile);
+    }
+
+    #[test]
+    fn quick_profile_switching_syncs_all_screens_isolates_inspector_and_switches_stock() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.saved_profiles = vec![String::from("perfil_a"), String::from("perfil_b")];
+
+        // Abre inspetor em AppProfiles para 'perfil_a' com gamescope custom
+        let _ = app.update(Message::SelectScreen(Screen::AppProfiles));
+        let mut prof_a = GpuProfile::stock_default();
+        prof_a.name = String::from("perfil_a");
+        prof_a.gamescope.width = 1600;
+        prof_a.gamescope.height = 900;
+        prof_a.gamescope.refresh_hz = 144;
+        let _ = app.update(Message::SelectProfile(String::from("perfil_a")));
+        let _ = app.update(Message::ProfileDetailLoaded(
+            app.daemon_epoch,
+            app.profile_detail_request_id,
+            Ok(Box::new(prof_a)),
+        ));
+        assert_eq!(app.inspector_gs_width, "1600");
+
+        // Inspecionar 'perfil_b' (gamescope.width=0) deve limpar inspector_gs_* para defaults
+        let mut prof_b = GpuProfile::stock_default();
+        prof_b.name = String::from("perfil_b");
+        prof_b.core.mode = CoreMode::NvApiVfCurve;
+        prof_b.core.point_offsets_khz.insert(45, -50_000);
+        prof_b.power_limit_mw = 132_000;
+        prof_b.temp_limit_c = 84;
+        prof_b.fan.mode = FanMode::Curve;
+        prof_b.fan_curve.points[0].speed_percent = 38;
+        prof_b.fan_update_interval_ms = 500;
+        let _ = app.update(Message::SelectProfile(String::from("perfil_b")));
+        let _ = app.update(Message::ProfileDetailLoaded(
+            app.daemon_epoch,
+            app.profile_detail_request_id,
+            Ok(Box::new(prof_b.clone())),
+        ));
+        assert_eq!(app.inspector_gs_width, "1280");
+        assert_eq!(app.inspector_gs_height, "1024");
+        assert_eq!(app.inspector_gs_hz, "180");
+
+        // Trocar QuickProfile enquanto estiver na tela VfCurve deve carregar todos os
+        // parametros de 'perfil_b' no staged.tuning sem depender de ClocksPower estar ativa,
+        // e sem sobrescrever selected_profile_name para o inspetor de AppProfiles.
+        let _ = app.update(Message::SelectProfile(String::from("perfil_a")));
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::QuickProfileSelected(String::from("perfil_b")));
+        let _ = app.update(Message::QuickProfileLoaded(
+            app.daemon_epoch,
+            app.quick_profile_request_id,
+            Ok(Box::new(prof_b.clone())),
+        ));
+        assert_eq!(app.staged.tuning.profile_name, "perfil_b");
+        assert_eq!(app.staged.tuning.power_limit_mw, 132_000);
+        assert_eq!(app.staged.tuning.temp_limit_c, 84);
+        assert_eq!(app.staged.tuning.fan_curve.points[0].speed_percent, 38);
+        assert_eq!(app.staged.tuning.fan_update_interval_ms, 500);
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&-50_000));
+        assert_eq!(app.selected_profile_name.as_deref(), Some("perfil_a"));
+
+        // Aplicar e alternar explicitamente 'perfil_b' -> 'stock' deve gerar plano com 'stock'
+        app.applied = app.staged.clone();
+        let _ = app.update(Message::QuickProfileSelected(String::from("stock")));
+        assert_eq!(app.staged.tuning.profile_name, "stock");
+        let plan_stock = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert_eq!(plan_stock.profile_opt.as_ref().unwrap().name, "stock");
+        assert!(!plan_stock.save_profile_to_disk);
+    }
+
+    #[test]
+    fn profile_applied_finished_three_d_isolation_and_delete_cleanup() {
+        let mut app = sample_app_with_data();
+        app.saved_profiles = vec![String::from("jogo_a"), String::from("jogo_b")];
+
+        // 1. Manage3d(Program) carrega env_3d sem poluir inspetor de AppProfiles nem staged.tuning
+        let _ = app.update(Message::SelectScreen(Screen::Manage3d));
+        let _ = app.update(Message::SelectThreeDScope(ThreeDScope::Program));
+        let _ = app.update(Message::SelectThreeDProgram(String::from("jogo_a")));
+        let mut p_3d = GpuProfile::stock_default();
+        p_3d.name = String::from("jogo_a");
+        p_3d.core.offset_mhz = 150;
+        p_3d.env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("120"));
+        let _ = app.update(Message::ThreeDProgramLoaded(
+            app.daemon_epoch,
+            app.three_d_detail_request_id,
+            Ok(Box::new(p_3d.clone())),
+        ));
+        assert_eq!(
+            app.staged.three_d.env_3d.get("DXVK_FRAME_RATE"),
+            Some(&String::from("120"))
+        );
+        assert!(app.selected_profile_detail.is_none());
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+
+        // 2. ProfileAppliedFinished limpa failed_domains e forca sincronizacao no proximo snapshot
+        app.failed_domains.insert(ChangeDomain::Tuning);
+        app.staged.tuning.core_offset_mhz = 99;
+        app.staged.tuning.vf_offsets_khz.insert(45, -25_000);
+        let _ = app.update(Message::ProfileAppliedFinished(
+            app.daemon_epoch,
+            String::from("Perfil 'jogo_b' aplicado."),
+            Ok(()),
+        ));
+        assert!(app.failed_domains.is_empty());
+        assert!(app.clear_tuning_dirty_on_snapshot);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+
+        let mut tel_b = sample_telemetry();
+        tel_b.active_profile = String::from("jogo_b");
+        tel_b.core_offset_mhz = 120;
+        tel_b.temp_limit_c = 84;
+        let snap_b = crate::ipc::DaemonSnapshot {
+            telemetry: tel_b,
+            diagnostics: app.daemon_diagnostics.clone().unwrap(),
+            profiles: app.saved_profiles.clone(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = app.update(Message::DaemonSnapshotLoaded(
+            app.daemon_epoch,
+            Ok(Box::new(snap_b)),
+        ));
+        assert_eq!(app.applied.tuning.profile_name, "jogo_b");
+        assert_eq!(app.staged.tuning.profile_name, "jogo_b");
+        assert_eq!(app.staged.tuning.core_offset_mhz, 120);
+        assert_eq!(app.staged.tuning.temp_limit_c, 84);
+
+        // 3. Excluir 'jogo_a' limpa selecao de ThreeD e staged.tuning se coincidirem
+        app.staged.tuning.profile_name = String::from("jogo_a");
+        let _ = app.update(Message::ConfirmDeleteProfile(String::from("jogo_a")));
+        assert!(app.selected_three_d_program.is_none());
+        assert!(app.three_d_program_detail.is_none());
+        assert_eq!(app.staged.tuning.profile_name, "custom");
+    }
+
+    #[test]
+    fn vf_flatten_after_active_nvml_offset_preserves_zeroed_chart_even_after_failed_apply_and_resets_on_discard(
+    ) {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 50;
+        }
+        app.applied.tuning.core_offset_mhz = 50;
+        app.staged.tuning.core_offset_mhz = 50;
+        app.core_offset_input = String::from("50");
+
+        let hw_curve_50mhz = vec![
+            VfPoint {
+                index: 44,
+                voltage_uv: 893_750,
+                base_freq_khz: 1_658_500,
+                effective_freq_khz: 1_708_500,
+                offset_khz: 50_000,
+            },
+            VfPoint {
+                index: 45,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_683_500,
+                effective_freq_khz: 1_733_500,
+                offset_khz: 50_000,
+            },
+            VfPoint {
+                index: 46,
+                voltage_uv: 912_500,
+                base_freq_khz: 1_708_500,
+                effective_freq_khz: 1_758_500,
+                offset_khz: 50_000,
+            },
+        ];
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz.clone())));
+        assert_eq!(app.vf_curve[0].offset_khz, 50_000);
+
+        // Usuario clica "Achatar a partir de 900 mV" com +50 MHz NVML ativo
+        let _ = app.update(Message::VfFlattenFrom900Mv);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(app.vf_curve[0].offset_khz, 0);
+        assert_eq!(app.vf_curve[0].effective_freq_khz, 1_658_500);
+        assert!(!app.staged.tuning.vf_offsets_khz.contains_key(&44));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&0));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&46), Some(&-25_000));
+
+        // Aplicar falha e dispara recarga da curva real do hardware (+50 MHz ainda ativo no daemon)
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err(String::from("erro simulado")),
+        ));
+        assert!(!app.apply_in_flight);
+        assert!(app.vf_curve_in_flight);
+
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz.clone())));
+        assert!(!app.vf_curve_in_flight);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(
+            app.vf_curve[0].offset_khz, 0,
+            "grafico V/F nao pode exibir +50 MHz residual enquanto staged.core_offset_mhz == 0"
+        );
+        assert_eq!(app.vf_curve[0].effective_freq_khz, 1_658_500);
+        assert_eq!(
+            crate::widgets::effective_vf_khz(&app.vf_curve[0], &app.staged.tuning.vf_offsets_khz),
+            1_658_500
+        );
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&0));
+
+        // DiscardFailedDomains reverte para +50 MHz e solicita recarga da curva V/F real
+        let _ = app.update(Message::DiscardFailedDomains);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 50);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(
+            app.vf_curve_in_flight,
+            "DiscardFailedDomains deve solicitar recarga da curva V/F quando applied.core_offset_mhz != 0"
+        );
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz.clone())));
+        assert_eq!(app.vf_curve[0].offset_khz, 50_000);
+        assert_eq!(app.vf_curve[0].effective_freq_khz, 1_708_500);
+
+        // Novo achatamento seguido de DiscardStagedChanges tambem deve restaurar +50 MHz reais
+        let _ = app.update(Message::VfFlattenFrom900Mv);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(app.vf_curve[0].offset_khz, 0);
+
+        let _ = app.update(Message::DiscardStagedChanges);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 50);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(
+            app.vf_curve_in_flight,
+            "DiscardStagedChanges deve solicitar recarga da curva V/F quando applied.core_offset_mhz != 0"
+        );
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz)));
+        assert_eq!(app.vf_curve[0].offset_khz, 50_000);
+        assert_eq!(app.vf_curve[0].effective_freq_khz, 1_708_500);
     }
 }

@@ -8,7 +8,9 @@ use iced::widget::{
     button, column, container, pick_list, row, slider, text, text_input, toggler, Space,
 };
 use iced::{Alignment, Element, Length};
-use nvpanel_core::FanMode;
+use nvpanel_core::{
+    FanMode, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ,
+};
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     if let ServiceStatus::Offline(err) = &app.daemon_status {
@@ -145,6 +147,30 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         };
         let deleting_this = app.pending_delete_profile.as_deref() == Some(prof.name.as_str());
 
+        let eff_power_mw = if prof.power_limit_mw > 0 {
+            prof.power_limit_mw
+        } else {
+            app.telemetry
+                .as_ref()
+                .map(|t| t.power_default_mw)
+                .filter(|&v| v > 0)
+                .unwrap_or(120_000)
+        };
+        let def_temp_c = app
+            .telemetry
+            .as_ref()
+            .map(|t| t.default_temp_limit_c)
+            .filter(|&v| v > 0)
+            .unwrap_or(83);
+        let eff_temp_c = if prof.temp_limit_c > 0 {
+            prof.temp_limit_c
+        } else {
+            def_temp_c
+        };
+        let p_min_w = f64::from(app.power_min_mw()) as f32 / 1000.0;
+        let p_max_w = f64::from(app.power_max_mw().max(app.power_min_mw() + 1_000)) as f32 / 1000.0;
+        let eff_power_w = (f64::from(eff_power_mw) as f32 / 1000.0).clamp(p_min_w, p_max_w);
+
         let mut col = column![
             row![
                 text(&prof.name)
@@ -154,15 +180,72 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 Space::with_width(Length::Fill),
                 status_badge(
                     format!(
-                        "{:+} MHz / {:+} MHz / {:.0} W",
-                        prof.core.offset_mhz,
-                        prof.mem_offset_mhz,
-                        f64::from(prof.power_limit_mw) / 1000.0
+                        "{:+} MHz / {:+} MHz / {:.0} W / {} C",
+                        prof.core.offset_mhz, prof.mem_offset_mhz, eff_power_w, eff_temp_c
                     ),
                     BadgeTone::Neutral,
                 ),
             ]
             .align_y(Alignment::Center),
+            column![
+                row![
+                    text("Core Offset")
+                        .font(theme::font_ui())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_SECONDARY),
+                    Space::with_width(Length::Fill),
+                    text(format!("{:+} MHz", prof.core.offset_mhz))
+                        .font(theme::font_mono_semibold())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .align_y(Alignment::Center),
+                slider(
+                    CORE_OFFSET_MIN_MHZ as f32..=CORE_OFFSET_MAX_MHZ as f32,
+                    prof.core.offset_mhz as f32,
+                    |v| Message::InspectorCoreOffsetChanged(v.round() as i32),
+                )
+                .width(Length::Fill)
+                .style(theme::slider_style),
+                row![
+                    text("Memory Offset")
+                        .font(theme::font_ui())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_SECONDARY),
+                    Space::with_width(Length::Fill),
+                    text(format!("{:+} MHz", prof.mem_offset_mhz))
+                        .font(theme::font_mono_semibold())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .align_y(Alignment::Center),
+                slider(
+                    MEM_OFFSET_MIN_MHZ as f32..=MEM_OFFSET_MAX_MHZ as f32,
+                    prof.mem_offset_mhz as f32,
+                    |v| Message::InspectorMemOffsetChanged(v.round() as i32),
+                )
+                .width(Length::Fill)
+                .style(theme::slider_style),
+                row![
+                    text("Power Limit")
+                        .font(theme::font_ui())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_SECONDARY),
+                    Space::with_width(Length::Fill),
+                    text(format!("{eff_power_w:.0} W"))
+                        .font(theme::font_mono_semibold())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .align_y(Alignment::Center),
+                slider(p_min_w..=p_max_w, eff_power_w, |v| {
+                    Message::InspectorPowerLimitWattsChanged(v.round())
+                })
+                .step(1.0_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style),
+            ]
+            .spacing(4),
             toggler(prof.auto_switch)
                 .label("Troca automatica quando o executavel estiver rodando")
                 .on_toggle(Message::InspectorAutoSwitchToggled)
@@ -225,6 +308,34 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+            );
+        }
+
+        if let Some((t_min, t_max)) = app.temp_limit_range_c() {
+            col = col.push(
+                column![
+                    row![
+                        text("Temp Limit")
+                            .font(theme::font_ui())
+                            .size(theme::TEXT_LABEL)
+                            .color(theme::TEXT_SECONDARY),
+                        Space::with_width(Length::Fill),
+                        text(format!("{eff_temp_c} C"))
+                            .font(theme::font_mono_semibold())
+                            .size(theme::TEXT_LABEL)
+                            .color(theme::TEXT_PRIMARY),
+                    ]
+                    .align_y(Alignment::Center),
+                    slider(
+                        t_min as f32..=t_max as f32,
+                        eff_temp_c.clamp(t_min, t_max) as f32,
+                        |v| Message::InspectorTempLimitChanged(v.round() as u32),
+                    )
+                    .step(1.0_f32)
+                    .width(Length::Fill)
+                    .style(theme::slider_style),
+                ]
+                .spacing(4),
             );
         }
 

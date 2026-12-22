@@ -96,7 +96,7 @@ pub(crate) fn render_top_menu_overlay(app: &NvPanelApp, kind: TopMenuKind) -> El
 
 pub(crate) fn render_new_profile_modal(app: &NvPanelApp) -> Element<'_, Message> {
     let modal = &app.new_profile_modal;
-    let mut presets = vec![String::from("stock")];
+    let mut presets = vec![String::from("stock"), String::from("atual (staging)")];
     for p in &app.saved_profiles {
         if !presets.contains(p) {
             presets.push(p.clone());

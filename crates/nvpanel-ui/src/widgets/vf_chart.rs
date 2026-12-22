@@ -149,9 +149,9 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
                                 plot,
                             );
                             let base_mhz = p.base_freq_khz as f32 / 1000.0;
-                            let raw_delta_mhz = new_mhz - base_mhz;
-                            let snapped_mhz = (raw_delta_mhz / 13.0).round() * 13.0;
-                            let offset_khz = (snapped_mhz * 1000.0).round() as i32;
+                            let raw_delta_khz = (new_mhz - base_mhz) * 1000.0;
+                            let offset_khz =
+                                ((raw_delta_khz / 12_500.0).round() * 12_500.0).round() as i32;
                             let clamped = offset_khz.clamp(-500_000, 300_000);
                             return (
                                 event::Status::Captured,

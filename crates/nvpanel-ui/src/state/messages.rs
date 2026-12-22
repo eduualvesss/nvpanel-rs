@@ -32,6 +32,8 @@ pub enum Message {
     // --- Rodape persistente (Applied vs Staged) ---
     ApplyStagedChanges,
     DiscardStagedChanges,
+    DiscardFailedDomains,
+    DismissApplyError,
     RestoreDefaultsStaged,
     DismissToast,
 
@@ -63,13 +65,14 @@ pub enum Message {
     PowerLimitWattsChanged(f32),
     PowerLimitInputChanged(String),
     TempLimitChanged(u32),
+    TempLimitInputChanged(String),
     TogglePersistBoot(bool),
 
     // --- Tela 4: Curva V/F ---
     VfPointSelected(usize),
     VfPointDragged(u8, i32),
-    VfPointStepDelta(i32),
-    VfShiftAll(i32),
+    VfPointStepDeltaKhz(i32),
+    VfShiftAllKhz(i32),
     VfFlattenFrom900Mv,
     VfResetCurve,
 
@@ -116,11 +119,13 @@ pub enum Message {
     // --- Tela 8: Gerenciar Configuracoes 3D ---
     SelectThreeDScope(ThreeDScope),
     SelectThreeDProgram(String),
+    ThreeDProgramLoaded(u64, u64, Result<Box<GpuProfile>, String>),
     SelectThreeDRow(String),
     SetThreeDOption(String, String),
     SaveProgramThreeD,
 
     // --- Tela 9: Perfis por Aplicativo ---
+    QuickProfileLoaded(u64, u64, Result<Box<GpuProfile>, String>),
     SelectProfile(String),
     ProfileDetailLoaded(u64, u64, Result<Box<GpuProfile>, String>),
     OpenNewProfileModal,
@@ -135,6 +140,10 @@ pub enum Message {
     InspectorAutoSwitchToggled(bool),
     InspectorExecChanged(String),
     InspectorPresetChanged(String),
+    InspectorCoreOffsetChanged(i32),
+    InspectorMemOffsetChanged(i32),
+    InspectorPowerLimitWattsChanged(f32),
+    InspectorTempLimitChanged(u32),
     InspectorFanModeChanged(FanMode),
     InspectorHasVibranceToggled(bool),
     InspectorVibranceChanged(i32),
@@ -151,6 +160,7 @@ pub enum Message {
     ConfirmDeleteProfile(String),
     ReleaseLease(String),
     CopyLaunchCommand(String),
+    ProfileAppliedFinished(u64, String, Result<(), String>),
     ProfileMutationFinished(u64, String, Result<(), String>),
     LeaseReleased(u64, Result<(), String>),
 

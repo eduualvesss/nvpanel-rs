@@ -110,10 +110,21 @@ async fn run_status() -> Result<()> {
     println!("Perfil ativo:     {}", telemetry.active_profile);
     println!("Leases ativos:    {}", telemetry.active_lease_count);
     println!("P-State:          {}", format_pstate(telemetry.pstate));
-    println!(
-        "Temperatura:      {} C (limite {} C / padrao {} C)",
-        telemetry.temp_c, telemetry.temp_limit_c, telemetry.default_temp_limit_c
-    );
+    if telemetry.temp_max_limit_c > 0 && telemetry.temp_min_limit_c > 0 {
+        println!(
+            "Temperatura:      {} C (limite {} C / padrao {} C | faixa {}..={} C)",
+            telemetry.temp_c,
+            telemetry.temp_limit_c,
+            telemetry.default_temp_limit_c,
+            telemetry.temp_min_limit_c,
+            telemetry.temp_max_limit_c
+        );
+    } else {
+        println!(
+            "Temperatura:      {} C (limite {} C / padrao {} C)",
+            telemetry.temp_c, telemetry.temp_limit_c, telemetry.default_temp_limit_c
+        );
+    }
     println!(
         "VRAM:             {} MiB / {} MiB",
         telemetry.vram_used_mb, telemetry.vram_total_mb

@@ -45,6 +45,29 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         );
     }
 
+    if app.staged.tuning.core_offset_mhz != 0 {
+        content = content.push(
+            container(
+                row![
+                    status_badge("Offset Global Ativo", BadgeTone::Warning),
+                    text(format!(
+                        "Clocks & Energia aplica {:+} MHz global (NvmlOffset). Editar a curva V/F zera esse offset global para evitar conflito.",
+                        app.staged.tuning.core_offset_mhz
+                    ))
+                    .font(theme::font_ui())
+                    .size(theme::TEXT_LABEL)
+                    .color(theme::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::warning_banner_style),
+        );
+    }
+
     let toolbar = container(
         row![
             button(text("Achatar a partir de 900 mV").size(theme::TEXT_LABEL))
@@ -52,21 +75,21 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 .style(theme::secondary_button_style)
                 .on_press_maybe(editable.then_some(Message::VfFlattenFrom900Mv)),
             button(
-                text("Deslocar Tudo +15 MHz")
+                text("Deslocar Tudo +12.5 MHz")
                     .font(theme::font_mono())
                     .size(theme::TEXT_LABEL)
             )
             .padding([5.0, 10.0])
             .style(theme::secondary_button_style)
-            .on_press_maybe(editable.then_some(Message::VfShiftAll(15))),
+            .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(12_500))),
             button(
-                text("Deslocar Tudo -15 MHz")
+                text("Deslocar Tudo -12.5 MHz")
                     .font(theme::font_mono())
                     .size(theme::TEXT_LABEL)
             )
             .padding([5.0, 10.0])
             .style(theme::secondary_button_style)
-            .on_press_maybe(editable.then_some(Message::VfShiftAll(-15))),
+            .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(-12_500))),
             Space::with_width(Length::Fill),
             button(text("Resetar Curva Stock").size(theme::TEXT_LABEL))
                 .padding([5.0, 10.0])
@@ -158,23 +181,23 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 Space::with_height(Length::Fixed(8.0)),
                 row![
                     button(
-                        text("-13 MHz")
+                        text("-12.5 MHz")
                             .font(theme::font_mono())
                             .size(theme::TEXT_LABEL)
                     )
                     .padding([5.0, 10.0])
                     .width(Length::Fill)
                     .style(theme::secondary_button_style)
-                    .on_press_maybe(editable.then_some(Message::VfPointStepDelta(-13))),
+                    .on_press_maybe(editable.then_some(Message::VfPointStepDeltaKhz(-12_500))),
                     button(
-                        text("+13 MHz")
+                        text("+12.5 MHz")
                             .font(theme::font_mono())
                             .size(theme::TEXT_LABEL)
                     )
                     .padding([5.0, 10.0])
                     .width(Length::Fill)
                     .style(theme::secondary_button_style)
-                    .on_press_maybe(editable.then_some(Message::VfPointStepDelta(13))),
+                    .on_press_maybe(editable.then_some(Message::VfPointStepDeltaKhz(12_500))),
                 ]
                 .spacing(8)
                 .width(Length::Fill),

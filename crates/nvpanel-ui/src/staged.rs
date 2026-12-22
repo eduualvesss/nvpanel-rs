@@ -4,7 +4,7 @@
 
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CoreMode, CoreTuning,
-    FanCurveConfig, FanCurvePoint, FanMode, FanTarget, GpuProfile, GpuTelemetry,
+    FanCurveConfig, FanMode, FanTarget, GpuProfile, GpuTelemetry,
 };
 use std::collections::BTreeMap;
 
@@ -44,32 +44,7 @@ impl Default for TuningState {
 }
 
 pub fn default_5_point_curve() -> FanCurveConfig {
-    FanCurveConfig {
-        points: vec![
-            FanCurvePoint {
-                temp_c: 35,
-                speed_percent: 25,
-            },
-            FanCurvePoint {
-                temp_c: 50,
-                speed_percent: 40,
-            },
-            FanCurvePoint {
-                temp_c: 65,
-                speed_percent: 60,
-            },
-            FanCurvePoint {
-                temp_c: 75,
-                speed_percent: 80,
-            },
-            FanCurvePoint {
-                temp_c: 82,
-                speed_percent: 100,
-            },
-        ],
-        hysteresis_c: 3,
-        critical_temp_c: 85,
-    }
+    FanCurveConfig::default()
 }
 
 impl TuningState {
@@ -87,7 +62,21 @@ impl TuningState {
             t.active_profile.clone()
         };
         let persist_boot = boot_profile_name.is_some_and(|b| b == profile_name && b != "stock");
-        let manual_fan_speed = t.fan_speeds_percent.first().copied().unwrap_or(50).min(100);
+        let manual_fan_speed = if t.fan_control_policy == FanMode::Manual {
+            t.fan_target_speed_percent.min(100)
+        } else {
+            t.fan_speeds_percent.first().copied().unwrap_or(50).min(100)
+        };
+        let fan_curve = if t.active_fan_curve.points.is_empty() {
+            FanCurveConfig::default()
+        } else {
+            t.active_fan_curve.clone()
+        };
+        let fan_update_interval_ms = if t.fan_update_interval_ms == 0 {
+            nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS
+        } else {
+            t.fan_update_interval_ms
+        };
         Self {
             profile_name,
             core_offset_mhz: t.core_offset_mhz,
@@ -95,6 +84,8 @@ impl TuningState {
             power_limit_mw,
             temp_limit_c: if t.temp_limit_c > 0 {
                 t.temp_limit_c
+            } else if t.default_temp_limit_c > 0 {
+                t.default_temp_limit_c
             } else {
                 83
             },
@@ -102,19 +93,29 @@ impl TuningState {
             fan_mode: t.fan_control_policy,
             manual_fan_speed,
             zero_rpm: manual_fan_speed == 0 && t.fan_control_policy == FanMode::Manual,
-            fan_curve: default_5_point_curve(),
-            fan_update_interval_ms: 1000,
+            fan_curve,
+            fan_update_interval_ms,
             vf_offsets_khz: BTreeMap::new(),
         }
     }
 
-    pub fn from_profile(profile: &GpuProfile, default_power_mw: u32, persist_boot: bool) -> Self {
+    pub fn from_profile(
+        profile: &GpuProfile,
+        default_power_mw: u32,
+        default_temp_limit_c: u32,
+        persist_boot: bool,
+    ) -> Self {
         let power_limit_mw = if profile.power_limit_mw > 0 {
             profile.power_limit_mw
         } else if default_power_mw > 0 {
             default_power_mw
         } else {
             120_000
+        };
+        let fallback_temp_c = if default_temp_limit_c > 0 {
+            default_temp_limit_c
+        } else {
+            83
         };
         let mut curve = profile.fan_curve.clone();
         if curve.points.is_empty() {
@@ -125,13 +126,21 @@ impl TuningState {
             core_offset_mhz: profile.core.offset_mhz,
             mem_offset_mhz: profile.mem_offset_mhz,
             power_limit_mw,
-            temp_limit_c: 83,
+            temp_limit_c: if profile.temp_limit_c > 0 {
+                profile.temp_limit_c
+            } else {
+                fallback_temp_c
+            },
             persist_boot,
             fan_mode: profile.fan.mode,
             manual_fan_speed: profile.fan.speed_percent.min(100),
             zero_rpm: profile.fan.mode == FanMode::Manual && profile.fan.speed_percent == 0,
             fan_curve: curve,
-            fan_update_interval_ms: 1000,
+            fan_update_interval_ms: if profile.fan_update_interval_ms == 0 {
+                nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS
+            } else {
+                profile.fan_update_interval_ms
+            },
             vf_offsets_khz: profile.core.point_offsets_khz.clone(),
         }
     }
@@ -140,6 +149,15 @@ impl TuningState {
         &self,
         target_name: &str,
         vf_write_validated: bool,
+    ) -> Result<GpuProfile, String> {
+        self.build_profile_with_temp(target_name, vf_write_validated, self.temp_limit_c > 0)
+    }
+
+    pub fn build_profile_with_temp(
+        &self,
+        target_name: &str,
+        vf_write_validated: bool,
+        temp_limit_supported: bool,
     ) -> Result<GpuProfile, String> {
         let core_mode = if vf_write_validated && !self.vf_offsets_khz.is_empty() {
             CoreMode::NvApiVfCurve
@@ -159,6 +177,11 @@ impl TuningState {
         let profile = GpuProfile {
             name: target_name.to_owned(),
             power_limit_mw: self.power_limit_mw,
+            temp_limit_c: if temp_limit_supported {
+                self.temp_limit_c
+            } else {
+                0
+            },
             mem_offset_mhz: self.mem_offset_mhz,
             core: CoreTuning {
                 mode: core_mode,
@@ -175,6 +198,7 @@ impl TuningState {
                 speed_percent,
             },
             fan_curve: self.fan_curve.clone(),
+            fan_update_interval_ms: self.fan_update_interval_ms,
             ..GpuProfile::default()
         };
         profile.validate().map_err(|err| err.to_string())?;
@@ -234,7 +258,7 @@ impl AppSettingsSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeDomain {
     Tuning,
     VfCurve,
@@ -267,6 +291,14 @@ pub fn compute_diff(
 ) -> Vec<StagedChange> {
     let mut changes = Vec::new();
 
+    if applied.tuning.profile_name != staged.tuning.profile_name {
+        changes.push(StagedChange {
+            domain: ChangeDomain::Tuning,
+            label: String::from("Perfil Ativo"),
+            from: applied.tuning.profile_name.clone(),
+            to: staged.tuning.profile_name.clone(),
+        });
+    }
     if applied.tuning.core_offset_mhz != staged.tuning.core_offset_mhz {
         changes.push(StagedChange {
             domain: ChangeDomain::Tuning,
@@ -289,6 +321,14 @@ pub fn compute_diff(
             label: String::from("Power Limit"),
             from: format!("{:.1} W", f64::from(applied.tuning.power_limit_mw) / 1000.0),
             to: format!("{:.1} W", f64::from(staged.tuning.power_limit_mw) / 1000.0),
+        });
+    }
+    if applied.tuning.temp_limit_c != staged.tuning.temp_limit_c {
+        changes.push(StagedChange {
+            domain: ChangeDomain::Tuning,
+            label: String::from("Temp Limit"),
+            from: format!("{} C", applied.tuning.temp_limit_c),
+            to: format!("{} C", staged.tuning.temp_limit_c),
         });
     }
     if applied.tuning.persist_boot != staged.tuning.persist_boot {

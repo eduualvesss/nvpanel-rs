@@ -1,13 +1,16 @@
 //! Sincronizacao assincrona com `org.nvpanel.Daemon` e `org.nvpanel.Kde`,
 //! preservando `staged` sujo e invalidando `chart_caches` nos dominios corretos.
 
-use crate::app::apply::fetch_combined_logs;
+use crate::app::apply::{apply_domain_snapshot, fetch_combined_logs};
+use crate::app::update::zero_vf_curve_offsets;
 use crate::app::{current_unix_ms, NvPanelApp};
 use crate::ipc::{self, DaemonSnapshot, KdeSnapshot};
-use crate::staged::{compute_diff, TuningState};
+use crate::staged::{AppSettingsSnapshot, ChangeDomain, TuningState};
 use crate::state::{read_output_edid_limits, LogRecord, Message, ServiceStatus};
 use iced::Task;
-use nvpanel_core::{ColorRangeKind, ColorSpaceKind, GpuTelemetry, PendingDisplayChange, VfPoint};
+use nvpanel_core::{
+    ColorRangeKind, ColorSpaceKind, FanMode, GpuTelemetry, PendingDisplayChange, VfPoint,
+};
 use tracing::warn;
 
 impl NvPanelApp {
@@ -56,6 +59,24 @@ impl NvPanelApp {
         })
     }
 
+    pub(crate) fn fetch_quick_profile_task(&mut self, name: String) -> Task<Message> {
+        self.quick_profile_request_id = self.quick_profile_request_id.wrapping_add(1);
+        let req_id = self.quick_profile_request_id;
+        let epoch = self.daemon_epoch;
+        Task::perform(ipc::fetch_profile(name), move |res| {
+            Message::QuickProfileLoaded(epoch, req_id, res.map(Box::new))
+        })
+    }
+
+    pub(crate) fn fetch_three_d_program_task(&mut self, name: String) -> Task<Message> {
+        self.three_d_detail_request_id = self.three_d_detail_request_id.wrapping_add(1);
+        let req_id = self.three_d_detail_request_id;
+        let epoch = self.daemon_epoch;
+        Task::perform(ipc::fetch_profile(name), move |res| {
+            Message::ThreeDProgramLoaded(epoch, req_id, res.map(Box::new))
+        })
+    }
+
     pub(crate) fn handle_daemon_snapshot_loaded(
         &mut self,
         epoch: u64,
@@ -66,7 +87,26 @@ impl NvPanelApp {
         }
         match res {
             Ok(snap) => {
-                let was_dirty = !compute_diff(&self.applied, &self.staged).is_empty();
+                let force_sync_tuning = std::mem::take(&mut self.clear_tuning_dirty_on_snapshot);
+                let tuning_dirty = !force_sync_tuning
+                    && (self.applied.tuning.profile_name != self.staged.tuning.profile_name
+                        || self.applied.tuning.core_offset_mhz
+                            != self.staged.tuning.core_offset_mhz
+                        || self.applied.tuning.mem_offset_mhz != self.staged.tuning.mem_offset_mhz
+                        || self.applied.tuning.power_limit_mw != self.staged.tuning.power_limit_mw
+                        || self.applied.tuning.temp_limit_c != self.staged.tuning.temp_limit_c
+                        || self.applied.tuning.persist_boot != self.staged.tuning.persist_boot);
+                let fan_dirty = !force_sync_tuning
+                    && (self.applied.tuning.fan_mode != self.staged.tuning.fan_mode
+                        || self.applied.tuning.manual_fan_speed
+                            != self.staged.tuning.manual_fan_speed
+                        || self.applied.tuning.zero_rpm != self.staged.tuning.zero_rpm
+                        || self.applied.tuning.fan_curve != self.staged.tuning.fan_curve
+                        || self.applied.tuning.fan_update_interval_ms
+                            != self.staged.tuning.fan_update_interval_ms);
+                let vf_dirty = !force_sync_tuning
+                    && self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
+
                 self.daemon_status = ServiceStatus::Connected;
                 self.history.push(&snap.telemetry);
                 self.saved_profiles = snap.profiles;
@@ -76,11 +116,54 @@ impl NvPanelApp {
 
                 let boot_name =
                     (snap.boot_profile.name != "stock").then_some(snap.boot_profile.name.as_str());
-                let new_tuning = TuningState::from_telemetry(&snap.telemetry, boot_name);
-                self.applied.tuning = new_tuning.clone();
-                if !was_dirty {
-                    self.staged.tuning = new_tuning;
+                let mut new_tuning = TuningState::from_telemetry(&snap.telemetry, boot_name);
+                if snap.telemetry.fan_control_policy == FanMode::Curve
+                    && snap.telemetry.active_fan_curve.points.is_empty()
+                    && self.applied.tuning.fan_mode == FanMode::Curve
+                {
+                    new_tuning.fan_curve = self.applied.tuning.fan_curve.clone();
+                    new_tuning.fan_update_interval_ms = self.applied.tuning.fan_update_interval_ms;
+                }
+                if snap.telemetry.core_offset_mhz != 0 {
+                    new_tuning.vf_offsets_khz.clear();
+                } else if (force_sync_tuning
+                    || (self.telemetry.is_none() && self.applied.tuning.vf_offsets_khz.is_empty()))
+                    && !self.vf_curve.is_empty()
+                {
+                    new_tuning.vf_offsets_khz = self
+                        .vf_curve
+                        .iter()
+                        .filter(|p| p.offset_khz != 0)
+                        .map(|p| (p.index, p.offset_khz))
+                        .collect();
+                } else {
+                    new_tuning.vf_offsets_khz = self.applied.tuning.vf_offsets_khz.clone();
+                }
+
+                let mut snap_view = self.applied.clone();
+                snap_view.tuning = new_tuning;
+
+                apply_domain_snapshot(&mut self.applied, &snap_view, ChangeDomain::Tuning);
+                apply_domain_snapshot(&mut self.applied, &snap_view, ChangeDomain::Fan);
+                if force_sync_tuning
+                    || snap.telemetry.core_offset_mhz != 0
+                    || (self.telemetry.is_none() && !snap_view.tuning.vf_offsets_khz.is_empty())
+                {
+                    apply_domain_snapshot(&mut self.applied, &snap_view, ChangeDomain::VfCurve);
+                    if !vf_dirty {
+                        apply_domain_snapshot(&mut self.staged, &snap_view, ChangeDomain::VfCurve);
+                    }
+                }
+                if !tuning_dirty {
+                    apply_domain_snapshot(&mut self.staged, &snap_view, ChangeDomain::Tuning);
                     self.sync_input_buffers_from_staged();
+                }
+                if !fan_dirty {
+                    apply_domain_snapshot(&mut self.staged, &snap_view, ChangeDomain::Fan);
+                }
+                if !vf_dirty && self.telemetry.is_some() {
+                    let _: &AppSettingsSnapshot = &self.applied;
+                    apply_domain_snapshot(&mut self.staged, &self.applied, ChangeDomain::VfCurve);
                 }
                 self.telemetry = Some(snap.telemetry);
                 self.chart_caches.invalidate_realtime();
@@ -190,7 +273,32 @@ impl NvPanelApp {
         }
         self.vf_curve_in_flight = false;
         match res {
-            Ok(points) => {
+            Ok(mut points) => {
+                let vf_dirty =
+                    self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
+                let daemon_core_offset = self
+                    .telemetry
+                    .as_ref()
+                    .map_or(self.applied.tuning.core_offset_mhz, |t| t.core_offset_mhz);
+                if daemon_core_offset == 0 {
+                    let hw_offsets: std::collections::BTreeMap<u8, i32> = points
+                        .iter()
+                        .filter(|p| p.offset_khz != 0)
+                        .map(|p| (p.index, p.offset_khz))
+                        .collect();
+                    self.applied.tuning.vf_offsets_khz = hw_offsets.clone();
+                    if !vf_dirty {
+                        self.staged.tuning.vf_offsets_khz = hw_offsets;
+                    }
+                } else if !vf_dirty {
+                    self.applied.tuning.vf_offsets_khz.clear();
+                    self.staged.tuning.vf_offsets_khz.clear();
+                }
+
+                if daemon_core_offset != 0 && self.staged.tuning.core_offset_mhz == 0 {
+                    zero_vf_curve_offsets(&mut points);
+                }
+
                 self.vf_curve = points;
                 if self.selected_vf_point_idx.is_none() && !self.vf_curve.is_empty() {
                     self.selected_vf_point_idx = Some(self.vf_curve.len() / 2);
@@ -253,6 +361,7 @@ impl NvPanelApp {
         self.daemon_status = ServiceStatus::Connecting;
         self.kde_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
+        self.pending_apply_plan = None;
         self.telemetry_in_flight = false;
         self.pending_sync_in_flight = false;
         self.vf_curve_in_flight = false;
@@ -269,6 +378,7 @@ impl NvPanelApp {
         self.daemon_epoch = self.daemon_epoch.wrapping_add(1);
         self.daemon_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
+        self.pending_apply_plan = None;
         self.telemetry_in_flight = false;
         self.vf_curve_in_flight = false;
         Task::batch([

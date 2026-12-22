@@ -101,6 +101,16 @@ fn run_reset_mode() {
                 } else {
                     info!("GPU restaurada para stock via nvpanel-daemon --reset");
                 }
+                let stock_temp_path = lock_path.with_file_name("stock_temp_limit_c");
+                if let Ok(raw) = std::fs::read_to_string(&stock_temp_path) {
+                    if let Ok(stock_c) = raw.trim().parse::<u32>() {
+                        if (40..=110).contains(&stock_c) {
+                            if let Err(err) = backend.set_temp_limit_c(stock_c) {
+                                warn!("falha ao restaurar Temp Limit padrao ({stock_c} C) em --reset: {err}");
+                            }
+                        }
+                    }
+                }
             }
             Err(err) => {
                 error!("falha ao inicializar backend da GPU em --reset: {err}");
@@ -197,6 +207,19 @@ async fn run_daemon() -> Result<()> {
         (boot_plan.safe_mode_active, boot_plan.safe_mode_reason);
 
     let worker = spawn_hw_worker()?;
+
+    #[cfg(not(feature = "test-backend"))]
+    if let Some(parent) = watchdog_cfg.lock_path.parent() {
+        let stock_temp_path = parent.join("stock_temp_limit_c");
+        if !stock_temp_path.exists() {
+            if let Ok(limits) = worker.read_limits().await {
+                if (40..=110).contains(&limits.temp_default_c) && limits.temp_max_c > 0 {
+                    let _ = std::fs::create_dir_all(parent);
+                    let _ = std::fs::write(&stock_temp_path, limits.temp_default_c.to_string());
+                }
+            }
+        }
+    }
 
     let vf_clock_divisor = match worker.read_vf_curve().await {
         Ok(reading) => reading.clock_domain_divisor,

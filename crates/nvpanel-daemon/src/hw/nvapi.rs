@@ -226,10 +226,14 @@ impl NvApi {
 
         let info = self.clock_client_clk_vf_points_get_info(handle)?;
         let status = self.clock_client_clk_vf_points_get_status(handle, info.vf_points_mask)?;
+        let control = self
+            .clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)
+            .ok();
 
-        Ok(extract_normalized_vf_curve(
+        Ok(extract_normalized_vf_curve_with_control(
             &info,
             &status,
+            control.as_deref(),
             reference_max_clock_khz,
         ))
     }
@@ -531,14 +535,48 @@ fn normalize_vf_points(points: &mut [VfPoint], divisor: u32) {
     }
 }
 
+#[cfg(test)]
 fn extract_normalized_vf_curve(
     info: &ClockClientClkVfPointsInfoV1,
     status: &ClockClientClkVfPointsStatusV3,
     reference_max_clock_khz: Option<u32>,
 ) -> VfCurveReading {
+    extract_normalized_vf_curve_with_control(info, status, None, reference_max_clock_khz)
+}
+
+pub(crate) fn extract_normalized_vf_curve_with_control(
+    info: &ClockClientClkVfPointsInfoV1,
+    status: &ClockClientClkVfPointsStatusV3,
+    control: Option<&ClockClientClkVfPointsControlV1>,
+    reference_max_clock_khz: Option<u32>,
+) -> VfCurveReading {
     let mut points = extract_vf_points(info, status);
     let clock_domain_divisor = detect_clock_domain_divisor(&points, reference_max_clock_khz);
     normalize_vf_points(&mut points, clock_domain_divisor);
+
+    if let Some(ctrl) = control {
+        let div = i64::from(clock_domain_divisor.max(1));
+        for pt in &mut points {
+            let idx = usize::from(pt.index);
+            if idx >= NVAPI_VF_POINTS_COUNT
+                || !is_mask_bit_set(&ctrl.vf_points_mask, idx)
+                || info.vf_points[idx].type_ != CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
+            {
+                continue;
+            }
+            // SAFETY: `info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG`,
+            // portanto o campo ativo da union `data` e `prog`.
+            let raw_ctrl_off = unsafe { ctrl.vf_points[idx].data.prog.freq_offset_khz };
+            let ctrl_off_khz = (i64::from(raw_ctrl_off) / div)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32;
+            if ctrl_off_khz != 0 && pt.offset_khz == 0 {
+                pt.offset_khz = ctrl_off_khz;
+                pt.base_freq_khz = (i64::from(pt.effective_freq_khz) - i64::from(ctrl_off_khz))
+                    .clamp(0, i64::from(u32::MAX)) as u32;
+            }
+        }
+    }
 
     VfCurveReading {
         points,
@@ -920,6 +958,45 @@ mod tests {
         assert_eq!(pts[0].base_freq_khz, 500);
         assert_eq!(pts[0].effective_freq_khz, 502);
         assert_eq!(pts[0].offset_khz, 1);
+    }
+
+    #[test]
+    fn extract_vf_curve_reconstructs_offset_and_base_from_control_when_status_shifts_tuple_base() {
+        let mut info = ClockClientClkVfPointsInfoV1::new_boxed();
+        info.vf_points_mask[0] = (1 << 0) | (1 << 1);
+        for idx in [0usize, 1] {
+            info.vf_points[idx].b_voltage_based = 1;
+            info.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        }
+
+        let mut status = ClockClientClkVfPointsStatusV3::new_boxed(info.vf_points_mask);
+        status.b_vf_tuple_base_supported = 1;
+        // idx 0 sem offset
+        status.vf_points[0].voltage_uv = 900_000;
+        status.vf_points[0].freq_khz = 3_366_000;
+        status.vf_points[0].vf_tuple_base.freq_khz = 3_366_000;
+        // idx 1 teve -38 MHz (-76 MHz GPC2CLK) aplicado via SetControl: driver 580
+        // deslocou vf_tuple_base para igualar freq_khz (3720 MHz GPC2CLK = 1860 MHz nominal).
+        status.vf_points[1].voltage_uv = 1_100_000;
+        status.vf_points[1].freq_khz = 3_720_000;
+        status.vf_points[1].vf_tuple_base.freq_khz = 3_720_000;
+
+        let mut control = ClockClientClkVfPointsControlV1::new_boxed(info.vf_points_mask);
+        control.vf_points[1].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        control.vf_points[1].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: -76_000,
+        };
+
+        let reading = extract_normalized_vf_curve_with_control(
+            &info,
+            &status,
+            Some(&control),
+            Some(1_911_000),
+        );
+        assert_eq!(reading.clock_domain_divisor, 2);
+        assert_eq!(reading.points[1].effective_freq_khz, 1_860_000);
+        assert_eq!(reading.points[1].offset_khz, -38_000);
+        assert_eq!(reading.points[1].base_freq_khz, 1_898_000);
     }
 
     #[test]

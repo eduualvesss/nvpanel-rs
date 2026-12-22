@@ -79,7 +79,83 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         .telemetry
         .as_ref()
         .map(|t| t.default_temp_limit_c)
+        .filter(|&v| v > 0)
         .unwrap_or(83);
+    let temp_range = app.temp_limit_range_c();
+    let temp_block: Element<'_, Message> = if let Some((t_min, t_max)) = temp_range {
+        column![
+            row![
+                text("Limite de Temperatura (Acoustic Target)")
+                    .font(theme::font_ui_medium())
+                    .size(theme::TEXT_BODY)
+                    .color(theme::TEXT_PRIMARY),
+                Space::with_width(Length::Fill),
+                text(format!("{temp_limit_c} C (padrao {def_temp_limit_c} C)"))
+                    .font(theme::font_mono_semibold())
+                    .size(theme::TEXT_BODY)
+                    .color(theme::TEXT_PRIMARY),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                slider(
+                    t_min as f32..=t_max as f32,
+                    temp_limit_c.clamp(t_min, t_max) as f32,
+                    |v| Message::TempLimitChanged(v.round() as u32),
+                )
+                .step(1.0_f32)
+                .width(Length::Fill)
+                .style(theme::slider_style),
+                text_input("83", &app.temp_limit_input)
+                    .on_input(Message::TempLimitInputChanged)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_BODY)
+                    .padding([5.0, 8.0])
+                    .width(Length::Fixed(86.0))
+                    .style(theme::text_input_style),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                text(format!("Min {t_min} C"))
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+                Space::with_width(Length::Fill),
+                text(format!("Max {t_max} C (VBIOS)"))
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+            ],
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        container(
+            row![
+                column![
+                    text("Limite de Temperatura (Acoustic Target)")
+                        .font(theme::font_ui_medium())
+                        .size(theme::TEXT_BODY)
+                        .color(theme::TEXT_PRIMARY),
+                    text(format!(
+                        "Valor atual reportado pela VBIOS/NVML (padrao {def_temp_limit_c} C)."
+                    ))
+                    .font(theme::font_ui())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                status_badge(format!("{temp_limit_c} C (VBIOS)"), BadgeTone::Neutral),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(theme::inset_surface_style)
+        .into()
+    };
 
     // 2/3 controles
     let controls = column![
@@ -201,31 +277,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             ],
         ]
         .spacing(6),
-        // Temp Limit (somente leitura quando NVML nao suporta escrita)
-        container(
-            row![
-                column![
-                    text("Limite de Temperatura (Acoustic Target)")
-                        .font(theme::font_ui_medium())
-                        .size(theme::TEXT_BODY)
-                        .color(theme::TEXT_PRIMARY),
-                    text(format!(
-                        "Valor atual reportado pela VBIOS/NVML (padrao {def_temp_limit_c} C)."
-                    ))
-                    .font(theme::font_ui())
-                    .size(theme::TEXT_MICRO)
-                    .color(theme::TEXT_MUTED),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                status_badge(format!("{temp_limit_c} C (VBIOS)"), BadgeTone::Neutral),
-            ]
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .style(theme::inset_surface_style),
+        // Temp Limit (editavel via NVML AcousticCurr quando VBIOS declara Min/Max)
+        temp_block,
         toggler(app.staged.tuning.persist_boot)
             .label("Persistir configuracoes ao iniciar o daemon (systemd)")
             .on_toggle(Message::TogglePersistBoot)

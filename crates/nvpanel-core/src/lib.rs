@@ -44,6 +44,10 @@ pub enum CoreError {
     InvalidCriticalTemp { critical: u8, max_point: u8 },
     #[error("nome de perfil invalido '{0}': permitido apenas [a-zA-Z0-9_-] com 1..=64 caracteres")]
     InvalidProfileName(String),
+    #[error(
+        "limite de temperatura invalido ({value} C): esperado 0 (padrao VBIOS) ou {min}..={max} C"
+    )]
+    InvalidTempLimitC { value: u32, min: u32, max: u32 },
     #[error("mapa de offsets V/F excede o limite de pontos ({count} > {max})")]
     TooManyVfPointOffsets { count: usize, max: usize },
     #[error("offset de nucleo fora da faixa conservadora {min}..={max} MHz: {value} MHz")]
@@ -290,12 +294,16 @@ impl Default for FanCurveConfig {
         Self {
             points: vec![
                 FanCurvePoint {
-                    temp_c: 40,
-                    speed_percent: 30,
+                    temp_c: 35,
+                    speed_percent: 25,
                 },
                 FanCurvePoint {
-                    temp_c: 60,
-                    speed_percent: 55,
+                    temp_c: 50,
+                    speed_percent: 40,
+                },
+                FanCurvePoint {
+                    temp_c: 65,
+                    speed_percent: 60,
                 },
                 FanCurvePoint {
                     temp_c: 75,
@@ -670,14 +678,24 @@ pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> 
     Ok(())
 }
 
+pub const DEFAULT_FAN_UPDATE_INTERVAL_MS: u32 = 1000;
+
+fn default_fan_update_interval_ms() -> u32 {
+    DEFAULT_FAN_UPDATE_INTERVAL_MS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct GpuProfile {
     pub name: String,
     pub power_limit_mw: u32,
+    #[serde(default)]
+    pub temp_limit_c: u32,
     pub mem_offset_mhz: i32,
     pub core: CoreTuning,
     pub fan: FanTarget,
     pub fan_curve: FanCurveConfig,
+    #[serde(default = "default_fan_update_interval_ms")]
+    pub fan_update_interval_ms: u32,
     #[serde(default)]
     pub process_name: String,
     #[serde(default)]
@@ -697,10 +715,12 @@ impl Default for GpuProfile {
         Self {
             name: String::from("default"),
             power_limit_mw: 0,
+            temp_limit_c: 0,
             mem_offset_mhz: 0,
             core: CoreTuning::default(),
             fan: FanTarget::default(),
             fan_curve: FanCurveConfig::default(),
+            fan_update_interval_ms: DEFAULT_FAN_UPDATE_INTERVAL_MS,
             process_name: String::new(),
             auto_switch: false,
             has_vibrance_override: false,
@@ -718,6 +738,7 @@ impl GpuProfile {
         Self {
             name: String::from("stock"),
             power_limit_mw: 0,
+            temp_limit_c: 0,
             mem_offset_mhz: 0,
             core: CoreTuning {
                 mode: CoreMode::NvmlOffset,
@@ -730,6 +751,7 @@ impl GpuProfile {
                 speed_percent: 0,
             },
             fan_curve: FanCurveConfig::default(),
+            fan_update_interval_ms: DEFAULT_FAN_UPDATE_INTERVAL_MS,
             process_name: String::new(),
             auto_switch: false,
             has_vibrance_override: false,
@@ -767,6 +789,13 @@ impl GpuProfile {
                 max: MEM_OFFSET_MAX_MHZ,
             });
         }
+        if self.temp_limit_c != 0 && !(40..=110).contains(&self.temp_limit_c) {
+            return Err(CoreError::InvalidTempLimitC {
+                value: self.temp_limit_c,
+                min: 40,
+                max: 110,
+            });
+        }
         validate_process_name(&self.process_name)?;
         if self.has_vibrance_override {
             validate_vibrance(self.vibrance_override)?;
@@ -799,7 +828,7 @@ pub struct VfPoint {
     pub offset_khz: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct GpuTelemetry {
     pub gpu_index: u32,
     pub name: String,
@@ -819,12 +848,57 @@ pub struct GpuTelemetry {
     pub fan_speeds_percent: Vec<u8>,
     pub fan_control_policy: FanMode,
     pub fan_rpm: Vec<u32>,
+    pub fan_min_speed_percent: u8,
+    pub fan_max_speed_percent: u8,
+    pub fan_target_speed_percent: u8,
+    pub fan_update_interval_ms: u32,
+    pub active_fan_curve: FanCurveConfig,
     pub temp_limit_c: u32,
     pub default_temp_limit_c: u32,
+    pub temp_min_limit_c: u32,
+    pub temp_max_limit_c: u32,
     pub vram_used_mb: u64,
     pub vram_total_mb: u64,
     pub active_profile: String,
     pub active_lease_count: u32,
+}
+
+impl Default for GpuTelemetry {
+    fn default() -> Self {
+        Self {
+            gpu_index: 0,
+            name: String::new(),
+            pci_bus_id: String::new(),
+            driver_version: String::new(),
+            pstate: 0,
+            temp_c: 0,
+            power_draw_mw: 0,
+            power_limit_mw: 0,
+            power_min_mw: 0,
+            power_max_mw: 0,
+            power_default_mw: 0,
+            core_clock_mhz: 0,
+            mem_clock_mhz: 0,
+            core_offset_mhz: 0,
+            mem_offset_mhz: 0,
+            fan_speeds_percent: Vec::new(),
+            fan_control_policy: FanMode::Auto,
+            fan_rpm: Vec::new(),
+            fan_min_speed_percent: 0,
+            fan_max_speed_percent: 100,
+            fan_target_speed_percent: 0,
+            fan_update_interval_ms: DEFAULT_FAN_UPDATE_INTERVAL_MS,
+            active_fan_curve: FanCurveConfig::default(),
+            temp_limit_c: 0,
+            default_temp_limit_c: 0,
+            temp_min_limit_c: 0,
+            temp_max_limit_c: 0,
+            vram_used_mb: 0,
+            vram_total_mb: 0,
+            active_profile: String::new(),
+            active_lease_count: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
@@ -2086,8 +2160,15 @@ mod tests {
             fan_speeds_percent: vec![45],
             fan_control_policy: FanMode::Manual,
             fan_rpm: vec![1200],
+            fan_min_speed_percent: 38,
+            fan_max_speed_percent: 100,
+            fan_target_speed_percent: 45,
+            fan_update_interval_ms: 1000,
+            active_fan_curve: FanCurveConfig::default(),
             temp_limit_c: 83,
             default_temp_limit_c: 83,
+            temp_min_limit_c: 60,
+            temp_max_limit_c: 92,
             vram_used_mb: 1024,
             vram_total_mb: 6144,
             active_profile: String::from("jogo_eficiencia"),
@@ -3448,5 +3529,44 @@ speed_percent = 90
         ] {
             assert!(!sig.contains('v'), "assinatura dinamica em {name}: {sig}");
         }
+    }
+
+    #[test]
+    fn temp_limit_c_backward_compat_toml_roundtrip_and_bounds() {
+        let legacy_toml = r#"
+name = "legacy_oc"
+power_limit_mw = 135000
+mem_offset_mhz = 400
+[core]
+mode = "NvmlOffset"
+offset_mhz = 100
+locked_max_clock_mhz = 0
+[core.point_offsets_khz]
+[fan]
+mode = "Auto"
+speed_percent = 0
+[fan_curve]
+hysteresis_c = 3
+critical_temp_c = 85
+[[fan_curve.points]]
+temp_c = 35
+speed_percent = 25
+"#;
+        let parsed = GpuProfile::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(parsed.temp_limit_c, 0);
+
+        let mut custom = GpuProfile::stock_default();
+        custom.name = String::from("temp_85");
+        custom.temp_limit_c = 85;
+        let roundtrip = GpuProfile::from_toml_str(&custom.to_toml_string().unwrap()).unwrap();
+        assert_eq!(roundtrip.temp_limit_c, 85);
+
+        let mut bad_low = GpuProfile::stock_default();
+        bad_low.temp_limit_c = 25;
+        assert!(bad_low.validate().is_err());
+
+        let mut bad_high = GpuProfile::stock_default();
+        bad_high.temp_limit_c = 120;
+        assert!(bad_high.validate().is_err());
     }
 }

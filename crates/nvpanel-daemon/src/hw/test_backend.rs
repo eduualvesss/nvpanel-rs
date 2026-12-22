@@ -75,6 +75,7 @@ pub struct FaultInjectingBackend {
     flags: FaultFlags,
     limits: GpuLimits,
     power_limit_mw: u32,
+    temp_limit_c: u32,
     core_offset_mhz: i32,
     mem_offset_mhz: i32,
     fan_manual: bool,
@@ -102,10 +103,16 @@ impl FaultInjectingBackend {
                 power_min_mw: DEFAULT_POWER_MIN_MW,
                 power_max_mw: DEFAULT_POWER_MAX_MW,
                 power_default_mw: DEFAULT_POWER_DEFAULT_MW,
+                temp_min_c: 60,
+                temp_max_c: 92,
+                temp_default_c: 83,
                 fan_count: 1,
+                fan_min_speed_percent: 0,
+                fan_max_speed_percent: 100,
                 locked_clocks_supported: false,
             },
             power_limit_mw: DEFAULT_POWER_DEFAULT_MW,
+            temp_limit_c: 83,
             core_offset_mhz: 0,
             mem_offset_mhz: 0,
             fan_manual: false,
@@ -291,12 +298,15 @@ impl GpuBackend for FaultInjectingBackend {
             fan_speeds_percent: vec![self.fan_speed_percent],
             fan_control_policy: fan_policy,
             fan_rpm: vec![fan_rpm],
-            temp_limit_c: 83,
-            default_temp_limit_c: 83,
+            temp_limit_c: self.temp_limit_c,
+            default_temp_limit_c: self.limits.temp_default_c,
+            temp_min_limit_c: self.limits.temp_min_c,
+            temp_max_limit_c: self.limits.temp_max_c,
             vram_used_mb: 512,
             vram_total_mb: 6144,
             active_profile: active_profile.to_owned(),
             active_lease_count,
+            ..Default::default()
         })
     }
 
@@ -317,6 +327,7 @@ impl GpuBackend for FaultInjectingBackend {
         self.reload_config();
         Ok(HardwareSnapshot {
             power_limit_mw: self.power_limit_mw,
+            temp_limit_c: self.temp_limit_c,
             core_offset_mhz: self.core_offset_mhz,
             mem_offset_mhz: self.mem_offset_mhz,
             fans: vec![FanSnapshot {
@@ -337,6 +348,13 @@ impl GpuBackend for FaultInjectingBackend {
         }
         self.power_limit_mw = mw;
         self.record_op(format!("set_power_limit_mw({mw}):OK"));
+        Ok(())
+    }
+
+    fn set_temp_limit_c(&mut self, temp_c: u32) -> Result<(), HwError> {
+        self.reload_config();
+        self.temp_limit_c = temp_c;
+        self.record_op(format!("set_temp_limit_c({temp_c}):OK"));
         Ok(())
     }
 
@@ -441,6 +459,9 @@ impl GpuBackend for FaultInjectingBackend {
             )));
         }
         self.power_limit_mw = snap.power_limit_mw;
+        if snap.temp_limit_c > 0 {
+            self.temp_limit_c = snap.temp_limit_c;
+        }
         self.core_offset_mhz = snap.core_offset_mhz;
         self.mem_offset_mhz = snap.mem_offset_mhz;
         if let Some(fan) = snap.fans.first() {
@@ -454,6 +475,7 @@ impl GpuBackend for FaultInjectingBackend {
     fn reset_to_stock(&mut self) -> Result<(), HwError> {
         self.reload_config();
         self.power_limit_mw = self.limits.power_default_mw;
+        self.temp_limit_c = self.limits.temp_default_c;
         self.core_offset_mhz = 0;
         self.mem_offset_mhz = 0;
         self.fan_manual = false;

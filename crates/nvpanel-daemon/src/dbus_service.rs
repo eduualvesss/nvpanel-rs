@@ -389,10 +389,48 @@ impl DaemonState {
     ) -> fdo::Result<()> {
         self.authorize(sender, ACTION_APPLY_PROFILE).await?;
         let _guard = self.apply_lock.lock().await;
+
+        let (previous_base, should_apply_now) = {
+            let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
+            let prev = mgr.base_profile().clone();
+            let mut next_base = prev.clone();
+            if point_offsets_khz.is_empty() || point_offsets_khz.values().all(|&v| v == 0) {
+                next_base.core.mode = CoreMode::NvmlOffset;
+                if prev.core.mode == CoreMode::NvApiVfCurve {
+                    next_base.core.offset_mhz = 0;
+                }
+                next_base.core.point_offsets_khz.clear();
+            } else {
+                next_base.core.mode = CoreMode::NvApiVfCurve;
+                next_base.core.offset_mhz = 0;
+                next_base.core.point_offsets_khz = point_offsets_khz.clone();
+            }
+            let apply_now = mgr.set_base_profile(next_base);
+            (prev, apply_now)
+        };
+
+        if !should_apply_now {
+            self.invalidate_read_cache();
+            self.log_event(
+                "IPC",
+                "ApplyVfCurve atualizado como base (lease ativo mantem hardware)",
+            );
+            return Ok(());
+        }
+
         if let Err(err) = self.lock_coordinator.acquire() {
+            match self.leases.lock() {
+                Ok(mut mgr) => {
+                    let _ = mgr.set_base_profile(previous_base);
+                }
+                Err(lock_err) => {
+                    error!("mutex de leases envenenado ao reverter base apos falha de lock em ApplyVfCurve: {lock_err}");
+                }
+            }
             self.log_event("Aviso", format!("ApplyVfCurve lock falhou: {err}"));
             return Err(watchdog_err_to_fdo(err));
         }
+
         let count = point_offsets_khz.len();
         match self.worker.apply_vf_curve(point_offsets_khz).await {
             Ok(()) => {
@@ -402,6 +440,14 @@ impl DaemonState {
                 Ok(())
             }
             Err(err) => {
+                match self.leases.lock() {
+                    Ok(mut mgr) => {
+                        let _ = mgr.set_base_profile(previous_base);
+                    }
+                    Err(lock_err) => {
+                        error!("mutex de leases envenenado ao reverter base apos erro em ApplyVfCurve: {lock_err}");
+                    }
+                }
                 if let Err(lock_err) = self.lock_coordinator.release_now() {
                     warn!("falha ao remover applying.lock apos erro em ApplyVfCurve: {lock_err}");
                 }
@@ -872,6 +918,24 @@ fn validate_profile_against_limits(
             max_mw: limits.power_max_mw,
         });
     }
+    if limits.temp_max_c == 0 || limits.temp_min_c == 0 {
+        if profile.temp_limit_c > 0 {
+            return Err(HwError::TempLimitUnsupported);
+        }
+    } else {
+        let target_temp_c = if profile.temp_limit_c == 0 {
+            limits.temp_default_c
+        } else {
+            profile.temp_limit_c
+        };
+        if target_temp_c < limits.temp_min_c || target_temp_c > limits.temp_max_c {
+            return Err(HwError::TempLimitOutOfRange {
+                requested_c: target_temp_c,
+                min_c: limits.temp_min_c,
+                max_c: limits.temp_max_c,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -924,6 +988,7 @@ fn profile_err_to_fdo(err: ProfileStoreError) -> fdo::Error {
 fn hw_err_to_fdo(err: HwError) -> fdo::Error {
     match err {
         HwError::PowerLimitOutOfRange { .. }
+        | HwError::TempLimitOutOfRange { .. }
         | HwError::InvalidFanSpeed(_)
         | HwError::InvalidProfile(_)
         | HwError::NonMonotonicVfCurve { .. }
@@ -932,6 +997,7 @@ fn hw_err_to_fdo(err: HwError) -> fdo::Error {
         }
         HwError::VfWriteNotValidated
         | HwError::LockedClocksUnsupported
+        | HwError::TempLimitUnsupported
         | HwError::NvApiUnavailable => fdo::Error::NotSupported(err.to_string()),
         HwError::WorkerQueueFull { .. } => fdo::Error::LimitsExceeded(err.to_string()),
         HwError::Nvml(_)
@@ -962,6 +1028,7 @@ mod tests {
     struct MockHwState {
         limits: GpuLimits,
         power_limit_mw: u32,
+        temp_limit_c: u32,
         core_offset_mhz: i32,
         mem_offset_mhz: i32,
         fan_manual: bool,
@@ -987,10 +1054,16 @@ mod tests {
                     power_min_mw: 60_000,
                     power_max_mw: 140_000,
                     power_default_mw: 120_000,
+                    temp_min_c: 60,
+                    temp_max_c: 92,
+                    temp_default_c: 83,
                     fan_count: 1,
+                    fan_min_speed_percent: 0,
+                    fan_max_speed_percent: 100,
                     locked_clocks_supported: false,
                 },
                 power_limit_mw: 120_000,
+                temp_limit_c: 83,
                 core_offset_mhz: 0,
                 mem_offset_mhz: 0,
                 fan_manual: false,
@@ -1044,12 +1117,15 @@ mod tests {
                     FanMode::Auto
                 },
                 fan_rpm: Vec::new(),
-                temp_limit_c: 83,
-                default_temp_limit_c: 83,
+                temp_limit_c: st.temp_limit_c,
+                default_temp_limit_c: st.limits.temp_default_c,
+                temp_min_limit_c: st.limits.temp_min_c,
+                temp_max_limit_c: st.limits.temp_max_c,
                 vram_used_mb: 512,
                 vram_total_mb: 6144,
                 active_profile: active_profile.to_owned(),
                 active_lease_count,
+                ..Default::default()
             })
         }
 
@@ -1091,6 +1167,7 @@ mod tests {
             let st = self.state.lock().unwrap();
             Ok(HardwareSnapshot {
                 power_limit_mw: st.power_limit_mw,
+                temp_limit_c: st.temp_limit_c,
                 core_offset_mhz: st.core_offset_mhz,
                 mem_offset_mhz: st.mem_offset_mhz,
                 fans: vec![FanSnapshot {
@@ -1105,6 +1182,13 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
             st.power_limit_mw = mw;
+            Ok(())
+        }
+
+        fn set_temp_limit_c(&mut self, temp_c: u32) -> Result<(), HwError> {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls += 1;
+            st.temp_limit_c = temp_c;
             Ok(())
         }
 
@@ -2210,6 +2294,121 @@ mod tests {
             diag.safe_mode_active,
             "RollbackFailed em ApplyVfCurve deve ativar safe_mode_active"
         );
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_updates_base_profile_survives_resume_and_respects_active_leases() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("vf_base_resume", polkit);
+
+        let mut vf_map = BTreeMap::new();
+        vf_map.insert(0, 0);
+        vf_map.insert(1, 0);
+        vf_map.insert(2, 0);
+        vf_map.insert(3, -100_000);
+
+        fixture
+            .state
+            .apply_vf_curve_as(":1.10", vf_map.clone())
+            .await
+            .unwrap();
+
+        // Resume pos-suspensao nao pode apagar a curva V/F aplicada
+        fixture.state.handle_system_resume().await.unwrap();
+        assert_eq!(fixture.hw_state.lock().unwrap().applied_vf_offsets, vf_map);
+
+        // Com lease ativo, ApplyVfCurve atualiza apenas base_profile sem sobrescrever hardware do lease
+        let game = make_profile("game-nvml", 130_000, 90, 200);
+        fixture.state.save_profile_as(":1.10", game).await.unwrap();
+        let lease = fixture
+            .state
+            .acquire_lease_as(":1.20", "game-nvml", 5555)
+            .await
+            .unwrap();
+        assert!(fixture
+            .hw_state
+            .lock()
+            .unwrap()
+            .applied_vf_offsets
+            .is_empty());
+
+        let mut vf_map2 = BTreeMap::new();
+        vf_map2.insert(0, 0);
+        vf_map2.insert(1, 0);
+        vf_map2.insert(2, 0);
+        vf_map2.insert(3, -50_000);
+        fixture
+            .state
+            .apply_vf_curve_as(":1.10", vf_map2.clone())
+            .await
+            .unwrap();
+        // Hardware continua com perfil do lease ativo
+        assert_eq!(fixture.hw_state.lock().unwrap().core_offset_mhz, 90);
+        assert!(fixture
+            .hw_state
+            .lock()
+            .unwrap()
+            .applied_vf_offsets
+            .is_empty());
+
+        // Ao liberar o lease, a nova base V/F e aplicada no hardware
+        fixture
+            .state
+            .release_lease_as(":1.20", &lease.lease_id)
+            .await
+            .unwrap();
+        assert_eq!(fixture.hw_state.lock().unwrap().applied_vf_offsets, vf_map2);
+        assert_eq!(fixture.hw_state.lock().unwrap().core_offset_mhz, 0);
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn boot_profile_persists_clocks_temp_limit_fan_and_vf_across_store_reload() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("persist_reload", polkit);
+
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("gaming-full");
+        prof.power_limit_mw = 135_000;
+        prof.mem_offset_mhz = 200;
+        prof.temp_limit_c = 85;
+        prof.core.mode = CoreMode::NvApiVfCurve;
+        prof.core.point_offsets_khz.insert(3, -100_000);
+        prof.fan.mode = FanMode::Curve;
+        prof.fan_curve.points[0].speed_percent = 33;
+        prof.fan_update_interval_ms = 500;
+
+        // Out-of-range temp_limit_c deve ser rejeitado em SetBootProfile antes de gravar
+        let mut bad = prof.clone();
+        bad.temp_limit_c = 94;
+        assert!(matches!(
+            fixture.state.set_boot_profile_as(":1.10", bad).await,
+            Err(fdo::Error::InvalidArgs(_))
+        ));
+
+        fixture
+            .state
+            .save_profile_as(":1.10", prof.clone())
+            .await
+            .unwrap();
+        fixture
+            .state
+            .set_boot_profile_as(":1.10", prof.clone())
+            .await
+            .unwrap();
+
+        // Simula recarregamento no boot do daemon a partir do ProfileStore em disco
+        let reloaded_store = ProfileStore::new(
+            fixture.root_dir.join("profiles"),
+            fixture.root_dir.join("boot.toml"),
+        );
+        let loaded = reloaded_store.load("gaming-full").unwrap();
+        let boot_loaded = reloaded_store.load_boot_profile().unwrap().unwrap();
+        assert_eq!(loaded, prof);
+        assert_eq!(boot_loaded, prof);
 
         fixture.worker.shutdown().await.unwrap();
     }

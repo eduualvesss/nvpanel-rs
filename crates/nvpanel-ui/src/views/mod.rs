@@ -227,6 +227,47 @@ pub fn rollback_banner<'a>(
     .into()
 }
 
+pub fn apply_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
+    container(
+        row![
+            status_badge("Erro ao Aplicar", BadgeTone::Danger),
+            column![
+                text(
+                    "A ultima aplicacao falhou. Corrija o controle ou descarte o dominio com erro."
+                )
+                .font(theme::font_ui_medium())
+                .size(theme::TEXT_BODY)
+                .color(theme::SEMANTIC_ERR),
+                text(err)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_LABEL)
+                    .color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(
+                text("Descartar erro")
+                    .font(theme::font_ui_medium())
+                    .size(theme::TEXT_LABEL),
+            )
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press(Message::DiscardFailedDomains),
+            button(text("Ocultar").size(theme::TEXT_LABEL))
+                .padding([5.0, 10.0])
+                .style(theme::ghost_button_style(false))
+                .on_press(Message::DismissApplyError),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(theme::error_banner_style)
+    .into()
+}
+
 pub fn offline_service_banner<'a>(
     title: &'a str,
     err: &'a str,

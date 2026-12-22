@@ -76,18 +76,15 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(idx) = state.dragging_idx {
+                    if idx >= self.points.len() {
+                        state.dragging_idx = None;
+                        return (event::Status::Ignored, None);
+                    }
                     let (t_f, s_f) = unmap_from_plot(pos, 20.0, 100.0, 0.0, 100.0, plot);
-                    let min_t = if idx == 0 {
-                        20
-                    } else {
-                        self.points[idx - 1].temp_c.saturating_add(2)
-                    };
-                    let max_t = if idx + 1 >= self.points.len() {
-                        self.critical_temp_c.saturating_sub(2).max(min_t)
-                    } else {
-                        self.points[idx + 1].temp_c.saturating_sub(2).max(min_t)
-                    };
-                    let new_temp = (t_f.round() as u8).clamp(min_t, max_t);
+                    let new_temp =
+                        compute_fan_drag_temp_bounds(self.points, idx, self.critical_temp_c)
+                            .map(|(min_t, max_t)| (t_f.round() as u8).clamp(min_t, max_t))
+                            .unwrap_or(self.points[idx].temp_c);
                     let new_speed = (s_f.round() as u8).clamp(0, 100);
                     return (
                         event::Status::Captured,
@@ -346,5 +343,50 @@ fn draw_fan_grid(frame: &mut Frame, plot: Rectangle) {
             vertical_alignment: alignment::Vertical::Center,
             ..Text::default()
         });
+    }
+}
+
+pub(crate) fn compute_fan_drag_temp_bounds(
+    points: &[FanCurvePoint],
+    idx: usize,
+    critical_temp_c: u8,
+) -> Option<(u8, u8)> {
+    if idx >= points.len() {
+        return None;
+    }
+    let min_t = if idx == 0 {
+        20
+    } else {
+        points[idx - 1].temp_c.saturating_add(1)
+    };
+    let max_t = if idx + 1 >= points.len() {
+        critical_temp_c.saturating_sub(1)
+    } else {
+        points[idx + 1].temp_c.saturating_sub(1)
+    };
+    (min_t <= max_t).then_some((min_t, max_t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fan_drag_bounds_preserve_monotonicity_with_1c_adjacent_points() {
+        let pts = vec![
+            FanCurvePoint {
+                temp_c: 50,
+                speed_percent: 40,
+            },
+            FanCurvePoint {
+                temp_c: 51,
+                speed_percent: 50,
+            },
+            FanCurvePoint {
+                temp_c: 52,
+                speed_percent: 60,
+            },
+        ];
+        assert_eq!(compute_fan_drag_temp_bounds(&pts, 1, 85), Some((51, 51)));
     }
 }

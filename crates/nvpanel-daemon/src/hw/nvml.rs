@@ -34,15 +34,20 @@ pub struct RealGpuBackend {
     nvml: Nvml,
     gpu_index: u32,
     nvapi: Option<NvApi>,
+    default_temp_limit_c: u32,
 }
 
 impl RealGpuBackend {
     pub fn new(gpu_index: u32) -> Result<Self, HwError> {
         let nvml = Nvml::init().map_err(|err| HwError::Nvml(err.to_string()))?;
         // Valida que o indice existe antes de aceitar o backend.
-        let _dev = nvml
+        let dev = nvml
             .device_by_index(gpu_index)
             .map_err(|err| HwError::Nvml(err.to_string()))?;
+        let default_temp_limit_c = log_nvml_read(
+            "temperature_threshold(AcousticCurr)",
+            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+        );
 
         let nvapi = match NvApi::new() {
             Ok(api) => Some(api),
@@ -56,7 +61,32 @@ impl RealGpuBackend {
             nvml,
             gpu_index,
             nvapi,
+            default_temp_limit_c,
         })
+    }
+
+    fn read_temp_limit_range(dev: &Device<'_>) -> (u32, u32) {
+        let min_c = match dev.temperature_threshold(TemperatureThreshold::AcousticMin) {
+            Ok(v) => v,
+            Err(NvmlError::NotSupported) => 0,
+            Err(err) => {
+                warn!("NVML falha ao ler 'temperature_threshold(AcousticMin)': {err}");
+                0
+            }
+        };
+        let max_c = match dev.temperature_threshold(TemperatureThreshold::AcousticMax) {
+            Ok(v) => v,
+            Err(NvmlError::NotSupported) => 0,
+            Err(err) => {
+                warn!("NVML falha ao ler 'temperature_threshold(AcousticMax)': {err}");
+                0
+            }
+        };
+        if min_c > 0 && max_c >= min_c {
+            (min_c, max_c)
+        } else {
+            (0, 0)
+        }
     }
 
     pub fn has_nvapi(&self) -> bool {
@@ -188,15 +218,12 @@ impl GpuBackend for RealGpuBackend {
             "temperature_threshold(AcousticCurr)",
             dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
         );
-        let default_temp_limit_c =
-            match dev.temperature_threshold(TemperatureThreshold::AcousticMax) {
-                Ok(v) => v,
-                Err(NvmlError::NotSupported) => temp_limit_c,
-                Err(err) => {
-                    warn!("NVML falha ao ler 'temperature_threshold(AcousticMax)': {err}");
-                    temp_limit_c
-                }
-            };
+        let default_temp_limit_c = if self.default_temp_limit_c > 0 {
+            self.default_temp_limit_c
+        } else {
+            temp_limit_c
+        };
+        let (temp_min_limit_c, temp_max_limit_c) = Self::read_temp_limit_range(&dev);
 
         let num_fans = log_nvml_read("num_fans", dev.num_fans());
         let mut fan_speeds_percent = Vec::with_capacity(num_fans as usize);
@@ -220,6 +247,18 @@ impl GpuBackend for RealGpuBackend {
             }
         }
 
+        let (fan_min_speed_percent, fan_max_speed_percent) = match dev.min_max_fan_speed() {
+            Ok((min_s, max_s)) => (
+                u8::try_from(min_s).unwrap_or(0).min(100),
+                u8::try_from(max_s).unwrap_or(100).min(100),
+            ),
+            Err(NvmlError::NotSupported) => (0, 100),
+            Err(err) => {
+                warn!("NVML falha ao ler 'min_max_fan_speed': {err}");
+                (0, 100)
+            }
+        };
+
         Ok(GpuTelemetry {
             gpu_index: self.gpu_index,
             name,
@@ -239,8 +278,15 @@ impl GpuBackend for RealGpuBackend {
             fan_speeds_percent,
             fan_control_policy,
             fan_rpm,
+            fan_min_speed_percent,
+            fan_max_speed_percent,
+            fan_target_speed_percent: 0,
+            fan_update_interval_ms: nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS,
+            active_fan_curve: nvpanel_core::FanCurveConfig::default(),
             temp_limit_c,
             default_temp_limit_c,
+            temp_min_limit_c,
+            temp_max_limit_c,
             vram_used_mb,
             vram_total_mb,
             active_profile: active_profile.to_owned(),
@@ -262,11 +308,38 @@ impl GpuBackend for RealGpuBackend {
             .map(arch_supports_locked_clocks)
             .unwrap_or(false);
 
+        let (fan_min_speed_percent, fan_max_speed_percent) = match dev.min_max_fan_speed() {
+            Ok((min_s, max_s)) => (
+                u8::try_from(min_s).unwrap_or(0).min(100),
+                u8::try_from(max_s).unwrap_or(100).min(100),
+            ),
+            Err(NvmlError::NotSupported) => (0, 100),
+            Err(err) => {
+                warn!("NVML falha ao ler 'min_max_fan_speed' em read_limits: {err}");
+                (0, 100)
+            }
+        };
+
+        let (temp_min_c, temp_max_c) = Self::read_temp_limit_range(&dev);
+        let temp_default_c = if self.default_temp_limit_c > 0 {
+            self.default_temp_limit_c
+        } else {
+            log_nvml_read(
+                "temperature_threshold(AcousticCurr)",
+                dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+            )
+        };
+
         Ok(GpuLimits {
             power_min_mw: constraints.min_limit,
             power_max_mw: constraints.max_limit,
             power_default_mw,
+            temp_min_c,
+            temp_max_c,
+            temp_default_c,
             fan_count,
+            fan_min_speed_percent,
+            fan_max_speed_percent,
             locked_clocks_supported,
         })
     }
@@ -289,6 +362,10 @@ impl GpuBackend for RealGpuBackend {
             log_nvml_read("snapshot.gpc_clock_vf_offset", dev.gpc_clock_vf_offset());
         let mem_offset_mhz =
             log_nvml_read("snapshot.mem_clock_vf_offset", dev.mem_clock_vf_offset());
+        let temp_limit_c = log_nvml_read(
+            "snapshot.temperature_threshold(AcousticCurr)",
+            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+        );
 
         let fan_count = dev
             .num_fans()
@@ -315,6 +392,7 @@ impl GpuBackend for RealGpuBackend {
 
         Ok(HardwareSnapshot {
             power_limit_mw,
+            temp_limit_c,
             core_offset_mhz,
             mem_offset_mhz,
             fans,
@@ -325,6 +403,17 @@ impl GpuBackend for RealGpuBackend {
         let mut dev = self.device()?;
         dev.set_power_management_limit(mw)
             .map_err(|err| HwError::Nvml(err.to_string()))
+    }
+
+    fn set_temp_limit_c(&mut self, temp_c: u32) -> Result<(), HwError> {
+        let target = i32::try_from(temp_c)
+            .map_err(|_| HwError::Nvml(format!("temp_limit_c fora da faixa i32: {temp_c}")))?;
+        let dev = self.device()?;
+        dev.set_temperature_threshold(TemperatureThreshold::AcousticCurr, target)
+            .map_err(|err| match err {
+                NvmlError::NotSupported => HwError::TempLimitUnsupported,
+                other => HwError::Nvml(other.to_string()),
+            })
     }
 
     fn set_core_offset_mhz(&mut self, mhz: i32) -> Result<(), HwError> {
@@ -405,6 +494,11 @@ impl GpuBackend for RealGpuBackend {
         if let Err(err) = self.set_power_limit_mw(snap.power_limit_mw) {
             first_err.get_or_insert(err);
         }
+        if snap.temp_limit_c > 0 {
+            if let Err(err) = self.set_temp_limit_c(snap.temp_limit_c) {
+                first_err.get_or_insert(err);
+            }
+        }
         if let Err(err) = self.set_core_offset_mhz(snap.core_offset_mhz) {
             first_err.get_or_insert(err);
         }
@@ -442,6 +536,11 @@ impl GpuBackend for RealGpuBackend {
 
         if let Err(err) = self.set_power_limit_mw(limits.power_default_mw) {
             first_err.get_or_insert(err);
+        }
+        if limits.temp_default_c > 0 && limits.temp_max_c > 0 {
+            if let Err(err) = self.set_temp_limit_c(limits.temp_default_c) {
+                first_err.get_or_insert(err);
+            }
         }
         if let Err(err) = self.set_core_offset_mhz(0) {
             first_err.get_or_insert(err);

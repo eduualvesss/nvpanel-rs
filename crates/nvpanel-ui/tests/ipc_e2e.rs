@@ -188,10 +188,13 @@ impl MockDaemonService {
             fan_rpm: Vec::new(),
             temp_limit_c: 83,
             default_temp_limit_c: 83,
+            temp_min_limit_c: 60,
+            temp_max_limit_c: 92,
             vram_used_mb: 512,
             vram_total_mb: 6144,
             active_profile: String::from("stock"),
             active_lease_count: st.leases.len() as u32,
+            ..Default::default()
         })
     }
 

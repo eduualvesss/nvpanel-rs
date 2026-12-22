@@ -104,6 +104,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             } else {
                 app.staged.tuning.manual_fan_speed
             };
+            let (vbios_min, vbios_max) = app
+                .telemetry
+                .as_ref()
+                .map(|t| (t.fan_min_speed_percent, t.fan_max_speed_percent))
+                .unwrap_or((0, 100));
             section_card(
                 "Velocidade Manual Fixa",
                 column![
@@ -132,6 +137,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .on_toggle(Message::ToggleZeroRpm)
                         .text_size(theme::TEXT_BODY)
                         .style(theme::toggler_style),
+                    text(format!(
+                        "Faixa declarada pelo VBIOS: {}%..{}%.",
+                        vbios_min, vbios_max
+                    ))
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_LABEL)
+                    .color(theme::TEXT_MUTED),
                 ]
                 .spacing(12)
                 .width(Length::Fill),
@@ -202,8 +214,36 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                             .color(theme::SEMANTIC_ERR),
                     ],
                     slider(
-                        83.0..=95.0,
-                        f32::from(app.staged.tuning.fan_curve.critical_temp_c),
+                        {
+                            let min_c = app
+                                .staged
+                                .tuning
+                                .fan_curve
+                                .points
+                                .last()
+                                .map(|p| p.temp_c.saturating_add(1))
+                                .unwrap_or(83)
+                                .clamp(83, 94);
+                            f32::from(min_c)..=f32::from(min_c.max(95))
+                        },
+                        {
+                            let min_c = app
+                                .staged
+                                .tuning
+                                .fan_curve
+                                .points
+                                .last()
+                                .map(|p| p.temp_c.saturating_add(1))
+                                .unwrap_or(83)
+                                .clamp(83, 94);
+                            f32::from(
+                                app.staged
+                                    .tuning
+                                    .fan_curve
+                                    .critical_temp_c
+                                    .clamp(min_c, min_c.max(95)),
+                            )
+                        },
                         |v| Message::FanCriticalTempChanged(v.round() as u8),
                     )
                     .step(1.0_f32)
@@ -211,12 +251,15 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     .style(theme::slider_style),
                 ]
                 .spacing(6),
-                toggler(app.staged.tuning.zero_rpm)
-                    .label("Permitir Zero RPM")
-                    .on_toggle(Message::ToggleZeroRpm)
-                    .text_size(theme::TEXT_BODY)
-                    .style(theme::toggler_style),
                 kv_row("Nos ativos", format!("{}", app.staged.tuning.fan_curve.points.len()), true),
+                kv_row(
+                    "Faixa VBIOS",
+                    app.telemetry
+                        .as_ref()
+                        .map(|t| format!("{}%..{}%", t.fan_min_speed_percent, t.fan_max_speed_percent))
+                        .unwrap_or_else(|| String::from("--")),
+                    true,
+                ),
             ]
             .spacing(12)
             .width(Length::Fill);
