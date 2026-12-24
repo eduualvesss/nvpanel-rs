@@ -2,6 +2,12 @@
 //! com `dbus-daemon` privado efemero, diretorio temporario com limpeza em `Drop`,
 //! resolucao portavel de binarios do workspace e backend mockado reutilizavel.
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test harness; production code denies these lints"
+)]
 #![allow(dead_code)]
 
 use nvpanel_core::{
@@ -213,6 +219,7 @@ fn infer_profile_dir_from_current_exe() -> PathBuf {
 pub struct MockHwState {
     pub limits: GpuLimits,
     pub power_limit_mw: u32,
+    pub temp_limit_c: u32,
     pub core_offset_mhz: i32,
     pub mem_offset_mhz: i32,
     pub fan_manual: bool,
@@ -233,10 +240,16 @@ impl IntegrationMockBackend {
                 power_min_mw: 60_000,
                 power_max_mw: 140_000,
                 power_default_mw: 120_000,
+                temp_min_c: 60,
+                temp_max_c: 92,
+                temp_default_c: 83,
                 fan_count: 1,
+                fan_min_speed_percent: 0,
+                fan_max_speed_percent: 100,
                 locked_clocks_supported: false,
             },
             power_limit_mw: 120_000,
+            temp_limit_c: 83,
             core_offset_mhz: 0,
             mem_offset_mhz: 0,
             fan_manual: false,
@@ -278,8 +291,21 @@ impl GpuBackend for IntegrationMockBackend {
             core_offset_mhz: st.core_offset_mhz,
             mem_offset_mhz: st.mem_offset_mhz,
             fan_speeds_percent: vec![st.fan_speed_percent],
+            fan_control_policy: if st.fan_manual {
+                FanMode::Manual
+            } else {
+                FanMode::Auto
+            },
+            fan_rpm: Vec::new(),
+            temp_limit_c: st.temp_limit_c,
+            default_temp_limit_c: st.limits.temp_default_c,
+            temp_min_limit_c: st.limits.temp_min_c,
+            temp_max_limit_c: st.limits.temp_max_c,
+            vram_used_mb: 512,
+            vram_total_mb: 6144,
             active_profile: active_profile.to_owned(),
             active_lease_count,
+            ..Default::default()
         })
     }
 
@@ -304,6 +330,7 @@ impl GpuBackend for IntegrationMockBackend {
         let st = self.state.lock().unwrap();
         Ok(HardwareSnapshot {
             power_limit_mw: st.power_limit_mw,
+            temp_limit_c: st.temp_limit_c,
             core_offset_mhz: st.core_offset_mhz,
             mem_offset_mhz: st.mem_offset_mhz,
             fans: vec![FanSnapshot {
@@ -318,6 +345,11 @@ impl GpuBackend for IntegrationMockBackend {
         let mut st = self.state.lock().unwrap();
         st.apply_calls += 1;
         st.power_limit_mw = mw;
+        Ok(())
+    }
+
+    fn set_temp_limit_c(&mut self, temp_c: u32) -> Result<(), HwError> {
+        self.state.lock().unwrap().temp_limit_c = temp_c;
         Ok(())
     }
 
@@ -347,6 +379,9 @@ impl GpuBackend for IntegrationMockBackend {
     fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
         let mut st = self.state.lock().unwrap();
         st.power_limit_mw = snap.power_limit_mw;
+        if snap.temp_limit_c > 0 {
+            st.temp_limit_c = snap.temp_limit_c;
+        }
         st.core_offset_mhz = snap.core_offset_mhz;
         st.mem_offset_mhz = snap.mem_offset_mhz;
         if let Some(fan) = snap.fans.first() {
@@ -360,6 +395,7 @@ impl GpuBackend for IntegrationMockBackend {
         let mut st = self.state.lock().unwrap();
         st.reset_calls += 1;
         st.power_limit_mw = st.limits.power_default_mw;
+        st.temp_limit_c = st.limits.temp_default_c;
         st.core_offset_mhz = 0;
         st.mem_offset_mhz = 0;
         st.fan_manual = false;
@@ -391,6 +427,7 @@ pub fn make_profile(name: &str, power_mw: u32, core_mhz: i32, mem_mhz: i32) -> G
             speed_percent: 0,
         },
         fan_curve: FanCurveConfig::default(),
+        ..Default::default()
     }
 }
 

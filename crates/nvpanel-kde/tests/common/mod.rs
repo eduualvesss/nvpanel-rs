@@ -1,10 +1,18 @@
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test harness; production code denies these lints"
+)]
 #![allow(dead_code)]
 
 use nvpanel_kde::color::{ColorController, ColorError, VibranceBackend};
 use nvpanel_kde::color_state::ColorStateStore;
 use nvpanel_kde::dbus_service::KdeState;
 use nvpanel_kde::icc::IccStore;
-use nvpanel_kde::kscreen::{CommandOutput, KScreenBridge, KScreenError, KScreenFuture, KScreenRunner};
+use nvpanel_kde::kscreen::{
+    CommandOutput, KScreenBridge, KScreenError, KScreenFuture, KScreenRunner,
+};
 use nvpanel_kde::rollback::DisplayRollbackManager;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

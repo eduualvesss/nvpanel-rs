@@ -1,6 +1,11 @@
 //! Pilar 1: testes E2E dos binarios reais `nvpanel-cli` e `nvpanel-run` contra
 //! `DaemonService` real em barramento `dbus-daemon` privado efemero.
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration test harness; production code denies these lints"
+)]
+
 mod common;
 
 use common::{
@@ -10,7 +15,7 @@ use common::{
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH};
 use nvpanel_core::{GpuProfile, LeaseInfo};
 use nvpanel_daemon::dbus_service::{
-    spawn_name_owner_watcher_with_shutdown, DaemonService, DaemonState,
+    spawn_name_owner_watcher_with_shutdown, DaemonService, DaemonState, DaemonStateConfig,
 };
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::profiles::ProfileStore;
@@ -99,17 +104,17 @@ impl DaemonHarness {
             stabilization_window: Duration::from_millis(40),
         };
 
-        let state = Arc::new(DaemonState::new(
-            worker.clone(),
-            GpuProfile::stock_default(),
+        let state = Arc::new(DaemonState::new(DaemonStateConfig {
+            worker: worker.clone(),
+            base_profile: GpuProfile::stock_default(),
             profiles,
             watchdog,
-            Arc::new(AllowAllPolkit),
-            tokio::runtime::Handle::current(),
-            false,
-            String::new(),
-            2,
-        ));
+            polkit: Arc::new(AllowAllPolkit),
+            runtime: tokio::runtime::Handle::current(),
+            safe_mode_active: false,
+            safe_mode_reason: String::new(),
+            vf_clock_divisor: 2,
+        }));
 
         let server_conn = zbus::connection::Builder::address(bus.address())
             .serve_at(DAEMON_OBJECT_PATH, DaemonService::new(Arc::clone(&state)))

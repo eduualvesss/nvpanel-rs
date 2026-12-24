@@ -1,7 +1,9 @@
 //! Fluxo compartilhado de execucao com lease (`nvpanel-run` e `nvpanel-cli run`).
 
+use crate::kde_proxy::connect_kde;
 use crate::proxy::{connect_daemon, format_dbus_error};
 use anyhow::{bail, Context, Result};
+use nvpanel_core::GpuProfile;
 use std::future::Future;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
@@ -90,45 +92,99 @@ where
     exec_result
 }
 
+/// Constroi o comando final aplicando `gamescope` (quando habilitado no perfil)
+/// e devolve `(executavel, args_finais)`.
+pub fn build_command_invocation(
+    args: &RunArgs,
+    profile: Option<&GpuProfile>,
+) -> Result<(String, Vec<String>)> {
+    if let Some(prof) = profile {
+        if prof.gamescope.enabled {
+            let mut gs_args = prof.gamescope.build_args()?;
+            gs_args.push(String::from("--"));
+            gs_args.push(args.command.clone());
+            gs_args.extend(args.command_args.iter().cloned());
+            return Ok((String::from("gamescope"), gs_args));
+        }
+    }
+    Ok((args.command.clone(), args.command_args.clone()))
+}
+
 /// Conecta no daemon, adquire lease do perfil salvo ANTES de iniciar o processo filho,
-/// executa o comando herdando stdio, libera o lease ao encerrar (ou em falha de spawn)
-/// e retorna o codigo de saida exato do processo filho.
+/// aplica `env_3d`, `gamescope` e `vibrance_override` quando configurados no perfil,
+/// executa o comando herdando stdio, libera o lease e restaura o Digital Vibrance ao encerrar.
 pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
     let (_connection, proxy) = connect_daemon().await?;
     let caller_pid = std::process::id();
 
-    run_with_lease_lifecycle(
+    let profile = match proxy.get_profile(&args.profile_name).await {
+        Ok(prof) => Some(prof),
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: {}",
+                format_dbus_error(
+                    "org.nvpanel.Daemon",
+                    "systemctl status nvpanel-daemon.service",
+                    &format!(
+                        "falha ao consultar perfil '{}' antes de iniciar (seguindo sem env_3d/gamescope/vibrance_override)",
+                        args.profile_name
+                    ),
+                    err,
+                )
+            );
+            None
+        }
+    };
+    let (program, program_args) = build_command_invocation(args, profile.as_ref())?;
+
+    let saved_vibrance: Vec<(String, i32)> = if let Some(ref prof) = profile {
+        if prof.has_vibrance_override {
+            apply_vibrance_override(prof.vibrance_override).await
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let result = run_with_lease_lifecycle(
         &args.profile_name,
         caller_pid,
-        |profile, pid| {
+        |profile_name, pid| {
             let proxy = proxy.clone();
-            let profile = profile.to_owned();
+            let profile_name = profile_name.to_owned();
             async move {
-                let info = proxy.acquire_lease(&profile, pid).await.map_err(|err| {
-                    format_dbus_error(
-                        "org.nvpanel.Daemon",
-                        "systemctl status nvpanel-daemon.service",
-                        &format!("falha ao adquirir lease para o perfil '{profile}'"),
-                        err,
-                    )
-                })?;
+                let info = proxy
+                    .acquire_lease(&profile_name, pid)
+                    .await
+                    .map_err(|err| {
+                        format_dbus_error(
+                            "org.nvpanel.Daemon",
+                            "systemctl status nvpanel-daemon.service",
+                            &format!("falha ao adquirir lease para o perfil '{profile_name}'"),
+                            err,
+                        )
+                    })?;
                 Ok(info.lease_id)
             }
         },
         || async {
-            let mut child = Command::new(&args.command)
-                .args(&args.command_args)
+            let mut cmd = Command::new(&program);
+            cmd.args(&program_args)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            if let Some(ref prof) = profile {
+                for (key, value) in &prof.env_3d {
+                    cmd.env(key, value);
+                }
+            }
+            let mut child = cmd
                 .spawn()
-                .with_context(|| format!("falha ao iniciar comando '{}'", args.command))?;
+                .with_context(|| format!("falha ao iniciar comando '{program}'"))?;
 
             let status = child.wait().await.with_context(|| {
-                format!(
-                    "falha ao aguardar encerramento do comando '{}'",
-                    args.command
-                )
+                format!("falha ao aguardar encerramento do comando '{program}'")
             })?;
 
             let exit_code = status
@@ -151,7 +207,65 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
             }
         },
     )
-    .await
+    .await;
+
+    if !saved_vibrance.is_empty() {
+        restore_vibrance_override(&saved_vibrance).await;
+    }
+
+    result
+}
+
+async fn apply_vibrance_override(target_vibrance: i32) -> Vec<(String, i32)> {
+    let mut previous = Vec::new();
+    let (_conn, kde) = match connect_kde().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: org.nvpanel.Kde indisponivel; ignorando vibrance_override: {err:#}"
+            );
+            return previous;
+        }
+    };
+    let outputs = match kde.list_outputs().await {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: falha ao listar saidas para aplicar vibrance_override: {err}"
+            );
+            return previous;
+        }
+    };
+    for out in outputs.into_iter().filter(|o| o.connected && o.enabled) {
+        let old = out.vibrance;
+        match kde.set_vibrance(&out.name, target_vibrance).await {
+            Ok(()) => previous.push((out.name, old)),
+            Err(err) => {
+                eprintln!(
+                    "nvpanel-run: aviso ao aplicar vibrance_override em {}: {err}",
+                    out.name
+                );
+            }
+        }
+    }
+    previous
+}
+
+async fn restore_vibrance_override(previous: &[(String, i32)]) {
+    let (_conn, kde) = match connect_kde().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!(
+                "nvpanel-run: aviso: org.nvpanel.Kde indisponivel ao restaurar Digital Vibrance: {err:#}"
+            );
+            return;
+        }
+    };
+    for (name, old_value) in previous {
+        if let Err(err) = kde.set_vibrance(name, *old_value).await {
+            eprintln!("nvpanel-run: aviso ao restaurar Digital Vibrance em {name}: {err}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -278,5 +392,42 @@ mod tests {
         .await
         .is_err());
         assert_eq!(*events_denied.lock().unwrap(), vec!["acquire_err"]);
+    }
+
+    #[test]
+    fn build_command_invocation_wraps_gamescope_only_when_enabled() {
+        let args = RunArgs {
+            profile_name: String::from("fps"),
+            command: String::from("vkcube"),
+            command_args: s(&["--width", "800"]),
+        };
+
+        let (prog, pargs) = build_command_invocation(&args, None).unwrap();
+        assert_eq!(prog, "vkcube");
+        assert_eq!(pargs, s(&["--width", "800"]));
+
+        let mut profile = GpuProfile::stock_default();
+        let (prog, pargs) = build_command_invocation(&args, Some(&profile)).unwrap();
+        assert_eq!(prog, "vkcube");
+        assert_eq!(pargs, s(&["--width", "800"]));
+
+        profile.gamescope = nvpanel_core::GamescopeConfig {
+            enabled: true,
+            width: 1280,
+            height: 1024,
+            output_width: 1920,
+            output_height: 1080,
+            refresh_hz: 180,
+            stretch: true,
+        };
+        let (prog, pargs) = build_command_invocation(&args, Some(&profile)).unwrap();
+        assert_eq!(prog, "gamescope");
+        assert_eq!(
+            pargs,
+            s(&[
+                "-w", "1280", "-h", "1024", "-W", "1920", "-H", "1080", "-S", "stretch", "-r",
+                "180", "--", "vkcube", "--width", "800"
+            ])
+        );
     }
 }

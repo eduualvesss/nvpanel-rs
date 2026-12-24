@@ -1,8 +1,10 @@
 //! Abstracao de backend de cor / Digital Vibrance e integracao real com
 //! `nvpanel-nvkms` (`/dev/nvidia-modeset`, sem root) com fallback seguro de ABI.
 
-use nvpanel_core::{validate_output_name, validate_vibrance, CoreError};
-use nvpanel_nvkms::{NvkmsClient, NvkmsError, NvkmsProbeResult};
+use nvpanel_core::{
+    validate_output_name, validate_vibrance, ColorRangeKind, ColorSpaceKind, CoreError,
+};
+use nvpanel_nvkms::{ColorRange, ColorSpace, NvkmsClient, NvkmsError, NvkmsProbeResult};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -22,13 +24,44 @@ pub enum ColorError {
     BackendFailed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DisplayColorReading {
+    pub vibrance: i32,
+    pub color_space: ColorSpaceKind,
+    pub color_range: ColorRangeKind,
+}
+
 pub trait VibranceBackend: Send + Sync {
     fn is_available(&self) -> bool;
     fn abi_status(&self) -> &str;
     fn driver_version(&self) -> &str;
     fn get_vibrance(&self, output_name: &str) -> Result<i32, ColorError>;
     fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError>;
+    fn get_all_display_colors(&self) -> Result<BTreeMap<String, DisplayColorReading>, ColorError> {
+        Ok(self
+            .get_all_vibrances()?
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    DisplayColorReading {
+                        vibrance: v,
+                        color_space: ColorSpaceKind::Unknown,
+                        color_range: ColorRangeKind::Unknown,
+                    },
+                )
+            })
+            .collect())
+    }
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError>;
+    fn set_color_output(
+        &self,
+        _output_name: &str,
+        _color_space: ColorSpaceKind,
+        _color_range: ColorRangeKind,
+    ) -> Result<(), ColorError> {
+        Err(ColorError::BackendUnavailable)
+    }
 }
 
 /// Backend nativo de Digital Vibrance baseado em `nvpanel-nvkms` sobre
@@ -130,6 +163,86 @@ impl VibranceBackend for RealNvkmsBackend {
         Ok(map)
     }
 
+    fn get_all_display_colors(&self) -> Result<BTreeMap<String, DisplayColorReading>, ColorError> {
+        let Some(client) = &self.client else {
+            return Ok(BTreeMap::new());
+        };
+        let displays = client.list_displays().map_err(|err| match err {
+            NvkmsError::AbiMismatch { .. } => ColorError::BackendUnavailable,
+            other => ColorError::BackendFailed(other.to_string()),
+        })?;
+        let mut map = BTreeMap::new();
+        for disp in displays {
+            let color_space = match disp.color_space {
+                Some(ColorSpace::Rgb) => ColorSpaceKind::Rgb,
+                Some(ColorSpace::YCbCr422) => ColorSpaceKind::YCbCr422,
+                Some(ColorSpace::YCbCr444) => ColorSpaceKind::YCbCr444,
+                Some(ColorSpace::YCbCr420) => ColorSpaceKind::YCbCr420,
+                None => ColorSpaceKind::Unknown,
+            };
+            let color_range = match disp.color_range {
+                Some(ColorRange::Full) => ColorRangeKind::Full,
+                Some(ColorRange::Limited) => ColorRangeKind::Limited,
+                None => ColorRangeKind::Unknown,
+            };
+            map.insert(
+                disp.output_name,
+                DisplayColorReading {
+                    vibrance: disp.vibrance.unwrap_or(0),
+                    color_space,
+                    color_range,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    fn set_color_output(
+        &self,
+        output_name: &str,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> Result<(), ColorError> {
+        validate_output_name(output_name)?;
+        let Some(client) = &self.client else {
+            return Err(ColorError::BackendUnavailable);
+        };
+
+        let mapped_space = match color_space {
+            ColorSpaceKind::Rgb => Some(ColorSpace::Rgb),
+            ColorSpaceKind::YCbCr422 => Some(ColorSpace::YCbCr422),
+            ColorSpaceKind::YCbCr444 => Some(ColorSpace::YCbCr444),
+            ColorSpaceKind::YCbCr420 => Some(ColorSpace::YCbCr420),
+            ColorSpaceKind::Unknown => None,
+        };
+        if let Some(cs) = mapped_space {
+            client
+                .set_color_space(output_name, cs)
+                .map_err(|err| match err {
+                    NvkmsError::OutputNotFound(out) => ColorError::UnknownOutput(out),
+                    NvkmsError::AbiMismatch { .. } => ColorError::BackendUnavailable,
+                    other => ColorError::BackendFailed(other.to_string()),
+                })?;
+        }
+
+        let mapped_range = match color_range {
+            ColorRangeKind::Full => Some(ColorRange::Full),
+            ColorRangeKind::Limited => Some(ColorRange::Limited),
+            ColorRangeKind::Unknown => None,
+        };
+        if let Some(cr) = mapped_range {
+            client
+                .set_color_range(output_name, cr)
+                .map_err(|err| match err {
+                    NvkmsError::OutputNotFound(out) => ColorError::UnknownOutput(out),
+                    NvkmsError::AbiMismatch { .. } => ColorError::BackendUnavailable,
+                    other => ColorError::BackendFailed(other.to_string()),
+                })?;
+        }
+
+        Ok(())
+    }
+
     fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
         validate_output_name(output_name)?;
         validate_vibrance(value)?;
@@ -219,6 +332,23 @@ impl ColorController {
 
     pub fn get_all_vibrances(&self) -> Result<BTreeMap<String, i32>, ColorError> {
         self.backend.get_all_vibrances()
+    }
+
+    pub fn get_all_display_colors(
+        &self,
+    ) -> Result<BTreeMap<String, DisplayColorReading>, ColorError> {
+        self.backend.get_all_display_colors()
+    }
+
+    pub fn set_color_output(
+        &self,
+        output_name: &str,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> Result<(), ColorError> {
+        validate_output_name(output_name)?;
+        self.backend
+            .set_color_output(output_name, color_space, color_range)
     }
 
     pub fn set_vibrance(&self, output_name: &str, value: i32) -> Result<(), ColorError> {
@@ -442,7 +572,8 @@ pub(crate) mod tests {
 
     #[test]
     fn real_nvkms_backend_with_mock_client_reads_writes_and_falls_back_on_unknown_output() {
-        let client = NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(64)), vec![0]);
+        let client =
+            NvkmsClient::with_transport(Box::new(SingleOutputMockTransport::new(64)), vec![0]);
         let backend = RealNvkmsBackend::from_client(client, NVKMS_HEADER_VERSION);
 
         assert!(backend.is_available());
@@ -565,10 +696,8 @@ pub(crate) mod tests {
             Err(ColorError::BackendFailed(_))
         ));
 
-        let abi_client = NvkmsClient::with_transport(
-            Box::new(ErrorTransport { abi_mismatch: true }),
-            vec![0],
-        );
+        let abi_client =
+            NvkmsClient::with_transport(Box::new(ErrorTransport { abi_mismatch: true }), vec![0]);
         let abi_backend = RealNvkmsBackend::from_client(abi_client, NVKMS_HEADER_VERSION);
         assert!(matches!(
             abi_backend.get_vibrance("DP-1"),

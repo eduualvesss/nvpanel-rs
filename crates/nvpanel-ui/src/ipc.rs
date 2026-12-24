@@ -3,9 +3,11 @@
 //! `org.nvpanel.Kde` (Session D-Bus) sem acesso direto a NVML, NvAPI ou NVKMS.
 
 use nvpanel_core::{
-    ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayOutputInfo, GpuProfile,
-    GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
+    ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
+    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
+    SystemDiagnostics, VfPoint,
 };
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -27,7 +29,9 @@ fn default_client() -> &'static IpcClient {
     DEFAULT_IPC_CLIENT.get_or_init(IpcClient::new)
 }
 
-fn lock_conn_cache(cache: &StdMutex<Option<Connection>>) -> std::sync::MutexGuard<'_, Option<Connection>> {
+fn lock_conn_cache(
+    cache: &StdMutex<Option<Connection>>,
+) -> std::sync::MutexGuard<'_, Option<Connection>> {
     match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -57,10 +61,7 @@ impl IpcClient {
         Self::with_addresses(None, None)
     }
 
-    pub fn with_addresses(
-        system_address: Option<String>,
-        session_address: Option<String>,
-    ) -> Self {
+    pub fn with_addresses(system_address: Option<String>, session_address: Option<String>) -> Self {
         Self {
             system_cache: StdMutex::new(None),
             session_cache: StdMutex::new(None),
@@ -345,6 +346,28 @@ impl IpcClient {
         .await
     }
 
+    pub async fn fetch_daemon_logs(&self) -> Result<Vec<(u64, String, String)>, String> {
+        self.run_daemon_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .get_recent_logs()
+                .await
+                .map_err(|err| daemon_err("falha ao consultar logs do daemon", err))
+        })
+        .await
+    }
+
+    pub async fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
+        self.run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .apply_vf_curve(point_offsets_khz)
+                .await
+                .map_err(|err| daemon_err("falha ao aplicar curva V/F no daemon", err))
+        })
+        .await
+    }
+
     // --- Agente KDE (`org.nvpanel.Kde`) ---
 
     pub async fn fetch_kde_snapshot(&self) -> Result<KdeSnapshot, String> {
@@ -390,12 +413,15 @@ impl IpcClient {
     ) -> Result<PendingDisplayChange, String> {
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
-            proxy.apply_mode(&output_name, &mode_id).await.map_err(|err| {
-                kde_err(
-                    &format!("falha ao aplicar modo {mode_id} em {output_name}"),
-                    err,
-                )
-            })
+            proxy
+                .apply_mode(&output_name, &mode_id)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao aplicar modo {mode_id} em {output_name}"),
+                        err,
+                    )
+                })
         })
         .await
     }
@@ -456,12 +482,15 @@ impl IpcClient {
     pub async fn set_vibrance(&self, output_name: String, value: i32) -> Result<i32, String> {
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
-            proxy.set_vibrance(&output_name, value).await.map_err(|err| {
-                kde_err(
-                    &format!("falha ao aplicar Digital Vibrance em {output_name}"),
-                    err,
-                )
-            })?;
+            proxy
+                .set_vibrance(&output_name, value)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao aplicar Digital Vibrance em {output_name}"),
+                        err,
+                    )
+                })?;
             Ok(value)
         })
         .await
@@ -498,6 +527,38 @@ impl IpcClient {
         })
         .await
     }
+
+    pub async fn set_color_output(
+        &self,
+        output_name: String,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> Result<(), String> {
+        self.run_kde_call(WRITE_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_kde().await?;
+            proxy
+                .set_color_output(&output_name, color_space, color_range)
+                .await
+                .map_err(|err| {
+                    kde_err(
+                        &format!("falha ao configurar saida de cor em {output_name}"),
+                        err,
+                    )
+                })
+        })
+        .await
+    }
+
+    pub async fn fetch_kde_logs(&self) -> Result<Vec<(u64, String, String)>, String> {
+        self.run_kde_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_kde().await?;
+            proxy
+                .get_recent_logs()
+                .await
+                .map_err(|err| kde_err("falha ao consultar logs do agente KDE", err))
+        })
+        .await
+    }
 }
 
 async fn open_bus_connection(
@@ -509,18 +570,14 @@ async fn open_bus_connection(
         Some(addr) => zbus::connection::Builder::address(addr)
             .build()
             .await
-            .map_err(|err| {
-                IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))
-            }),
+            .map_err(|err| IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))),
         None => {
             let res = if is_system {
                 Connection::system().await
             } else {
                 Connection::session().await
             };
-            res.map_err(|err| {
-                IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}"))
-            })
+            res.map_err(|err| IpcCallError::transport(format!("{label} D-Bus indisponivel: {err}")))
         }
     }
 }
@@ -582,7 +639,9 @@ pub(crate) fn classify_zbus_error(
         || raw.contains("NameHasNoOwner")
     {
         return (
-            format!("{action}: servico {service_label} indisponivel (verifique '{unit_hint}'): {raw}"),
+            format!(
+                "{action}: servico {service_label} indisponivel (verifique '{unit_hint}'): {raw}"
+            ),
             true,
         );
     }
@@ -593,9 +652,7 @@ pub(crate) fn classify_zbus_error(
     )) {
         if service_label == DAEMON_SERVICE {
             return (
-                format!(
-                    "{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"
-                ),
+                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
                 false,
             );
         }
@@ -619,10 +676,14 @@ trait Daemon {
     fn get_profile(&self, name: &str) -> zbus::Result<GpuProfile>;
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
+    fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
     fn apply_profile(&self, profile: &GpuProfile) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> zbus::Result<()>;
 
     #[zbus(allow_interactive_auth)]
     fn apply_saved_profile(&self, name: &str) -> zbus::Result<()>;
@@ -668,6 +729,13 @@ trait Kde {
         calibration: &ColorCalibration,
     ) -> zbus::Result<String>;
     fn reapply_saved_color(&self) -> zbus::Result<u32>;
+    fn set_color_output(
+        &self,
+        output_name: &str,
+        color_space: ColorSpaceKind,
+        color_range: ColorRangeKind,
+    ) -> zbus::Result<()>;
+    fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +829,14 @@ pub async fn release_lease(lease_id: String) -> Result<(), String> {
     default_client().release_lease(lease_id).await
 }
 
+pub async fn fetch_daemon_logs() -> Result<Vec<(u64, String, String)>, String> {
+    default_client().fetch_daemon_logs().await
+}
+
+pub async fn apply_vf_curve(point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
+    default_client().apply_vf_curve(point_offsets_khz).await
+}
+
 // --- Agente KDE (`org.nvpanel.Kde`) ---
 
 pub async fn fetch_kde_snapshot() -> Result<KdeSnapshot, String> {
@@ -812,6 +888,20 @@ pub async fn apply_color_calibration(
 
 pub async fn reapply_saved_color() -> Result<u32, String> {
     default_client().reapply_saved_color().await
+}
+
+pub async fn set_color_output(
+    output_name: String,
+    color_space: ColorSpaceKind,
+    color_range: ColorRangeKind,
+) -> Result<(), String> {
+    default_client()
+        .set_color_output(output_name, color_space, color_range)
+        .await
+}
+
+pub async fn fetch_kde_logs() -> Result<Vec<(u64, String, String)>, String> {
+    default_client().fetch_kde_logs().await
 }
 
 #[cfg(test)]
@@ -873,9 +963,9 @@ mod tests {
         assert!(!invalidate);
         assert!(msg.contains("Autorizacao Polkit negada"));
 
-        let invalid_args = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
-            String::from("power out of range"),
-        )));
+        let invalid_args = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(String::from(
+            "power out of range",
+        ))));
         let (msg, invalidate) = classify_zbus_error(
             KDE_SERVICE,
             KDE_UNIT_HINT,

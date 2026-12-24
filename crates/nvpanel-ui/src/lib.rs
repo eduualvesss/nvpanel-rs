@@ -3,8 +3,12 @@
 
 pub mod app;
 pub mod ipc;
+pub mod shell;
+pub mod staged;
+pub mod state;
 pub mod theme;
 pub mod views;
+pub mod widgets;
 
 use std::fs;
 
@@ -45,7 +49,8 @@ mod root_guard_tests {
 
     #[test]
     fn detects_real_and_effective_root_uids() {
-        let full_root = "Name:\tnvpanel-ui\nState:\tR (running)\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        let full_root =
+            "Name:\tnvpanel-ui\nState:\tR (running)\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
         assert!(is_effective_root_status(full_root));
 
         let setuid_root = "Name:\tnvpanel-ui\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
@@ -61,18 +66,19 @@ mod root_guard_tests {
 
     #[test]
     fn handles_empty_malformed_and_saved_only_uid_status() {
-        // Fail-closed quando ausente, vazio ou malformado
         assert!(is_effective_root_status(""));
-        assert!(is_effective_root_status("Name:\tnvpanel-ui\nState:\tS (sleeping)\n"));
+        assert!(is_effective_root_status(
+            "Name:\tnvpanel-ui\nState:\tS (sleeping)\n"
+        ));
         assert!(is_effective_root_status("Uid:\n"));
         assert!(is_effective_root_status("Uid:\t   \t\n"));
         assert!(is_effective_root_status("Uid:\tnot_a_number\talso_bad\n"));
         assert!(is_effective_root_status("Uid:\t00\t1000\t1000\t1000\n"));
         assert!(is_effective_root_status("Uid:\t1000\n"));
         assert!(is_effective_root_status("X-Uid:\t0\t0\t0\t0\n"));
-        // Saved UID ou FS UID igual a 0 nao dispara falso positivo quando real e efetivo sao 1000
         assert!(!is_effective_root_status("Uid:\t1000\t1000\t0\t0\n"));
-        // Prefixo diferente nao deve ser confundido com linha Uid: quando ha linha Uid: valida
-        assert!(!is_effective_root_status("X-Uid:\t0\t0\t0\t0\nUid:\t1000\t1000\t1000\t1000\n"));
+        assert!(!is_effective_root_status(
+            "X-Uid:\t0\t0\t0\t0\nUid:\t1000\t1000\t1000\t1000\n"
+        ));
     }
 }

@@ -54,9 +54,7 @@ pub fn parse_cvt_args(args: &[String]) -> Result<CvtCliAction> {
     let timing = match &args[3..] {
         [] => TimingStandard::Reduced,
         [flag, val] if flag == "--timing" => parse_timing(val)?,
-        [single] if single.starts_with("--timing=") => {
-            parse_timing(&single["--timing=".len()..])?
-        }
+        [single] if single.starts_with("--timing=") => parse_timing(&single["--timing=".len()..])?,
         _ => bail!("{CVT_USAGE}"),
     };
 

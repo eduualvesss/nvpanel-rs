@@ -92,9 +92,7 @@ fn daemon_bin_reset_clears_lock_on_success_and_preserves_on_crash_service_result
 
     // 3. Resultados anormais devem preservar applying.lock para acionar modo seguro
     for crash_result in ["signal", "oom-kill", "exit-code"] {
-        let lock_path = workdir
-            .path()
-            .join(format!("applying-{crash_result}.lock"));
+        let lock_path = workdir.path().join(format!("applying-{crash_result}.lock"));
         watchdog::acquire_apply_lock(&lock_path).expect("falha ao criar lock de teste");
         assert!(lock_path.is_file());
         let original = fs::read_to_string(&lock_path).expect("falha ao ler lock original");

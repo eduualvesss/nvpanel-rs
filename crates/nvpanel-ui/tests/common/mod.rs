@@ -3,6 +3,10 @@
 //! Usa apenas `std` (sem `tempfile`) e sobe `dbus-daemon` privado efemero
 //! com configuracao isolada dentro de `TempWorkDir`.
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration test harness; production code denies these lints"
+)]
 #![allow(dead_code)]
 
 use std::fs;

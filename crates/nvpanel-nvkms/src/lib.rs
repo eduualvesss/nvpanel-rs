@@ -6,6 +6,11 @@ pub mod client;
 pub mod error;
 pub mod ioctl;
 
+// Lints necessarios exclusivamente para codigo FFI gerado pelo `bindgen` a partir dos
+// headers C vendorizados da NVIDIA (`nvkms_bindings.rs`): preserva nomes C originais,
+// constantes/campos nao usados diretamente e evita ruido em structs/unions geradas.
+// Os lints `deny` do workspace (`unwrap_used`, `expect_used`, `panic`, `todo`,
+// `unimplemented`) pertencem a grupos fora de `clippy::all` e seguem ativos.
 #[allow(
     non_camel_case_types,
     non_snake_case,

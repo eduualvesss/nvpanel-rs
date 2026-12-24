@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 # Gate local de CI do nvpanel-rs:
+# 0) Formatacao (cargo fmt --all -- --check)
 # 1) Lint zruntime em dbus_service.rs e modulos auxiliares de producao
-# 2) Isolamento de dependencias em nvpanel-ui e nvpanel-cli
-# 3) Validacao estatica de scripts, empacotamento Arch, .desktop e icone SVG flat
-# 4) cargo clippy --workspace --all-targets -- -D warnings
-# 5) cargo build --bins && cargo test --workspace --no-fail-fast
+# 2) Varredura estatica de higiene em crates/*/src/ (fora de #[cfg(test)])
+# 3) Isolamento de dependencias em nvpanel-ui e nvpanel-cli
+# 4) Validacao estatica de scripts, empacotamento Arch, .desktop e icone SVG flat
+# 5) cargo clippy --workspace --all-targets -- -D warnings
+# 6) cargo build --bins, checagem de ausencia de test-backend, build do daemon E2E e cargo test --workspace
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[1/5] Verificando invariante zruntime em dbus_service.rs e helpers alcancaveis..."
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+
+echo "[0/6] Verificando formatacao com cargo fmt --all -- --check..."
+if ! cargo fmt --all -- --check; then
+    echo "ERRO: formatacao divergente. Execute 'cargo fmt --all' e tente novamente." >&2
+    exit 1
+fi
+echo "OK: formatacao em conformidade."
+
+echo "[1/6] Verificando invariante zruntime em dbus_service.rs e helpers alcancaveis..."
 if rg -n 'tokio::(spawn|time|process)|AsyncFd' crates/*/src/dbus_service.rs; then
     echo "ERRO: encontradas chamadas Tokio diretas em dbus_service.rs (risco de panico na thread zruntime)." >&2
     exit 1
@@ -104,7 +115,117 @@ if [ "$HELPER_VIOLATIONS" -ne 0 ]; then
 fi
 echo "OK: 0 ocorrencias proibidas em dbus_service.rs e modulos auxiliares."
 
-echo "[2/5] Verificando isolamento de linkagem em nvpanel-ui e nvpanel-cli..."
+echo "[2/6] Varrendo higiene estatica em crates/*/src/ fora de #[cfg(test)]..."
+python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(".")
+forbidden_re = re.compile(
+    r"\.unwrap\(|\.expect\(|panic!\(|todo!\(|unimplemented!\(|unreachable!\("
+)
+allow_re = re.compile(r"#\[allow\(")
+str_re = re.compile(r'"(?:\\.|[^"\\])*"')
+
+def strip_comments_and_strings(line, in_block_comment):
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block_comment:
+            end = line.find("*/", i)
+            if end == -1:
+                return "".join(out), True
+            i = end + 2
+            in_block_comment = False
+            continue
+        if line.startswith("//", i):
+            break
+        if line.startswith("/*", i):
+            in_block_comment = True
+            i += 2
+            continue
+        if line[i] == '"':
+            m = str_re.match(line, i)
+            if m:
+                out.append('""')
+                i = m.end()
+                continue
+        out.append(line[i])
+        i += 1
+    return "".join(out), in_block_comment
+
+violations = []
+nvkms_lib = pathlib.Path("crates/nvpanel-nvkms/src/lib.rs")
+
+for path in sorted(root.glob("crates/*/src/**/*.rs")):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    brace_depth = 0
+    in_cfg_test = False
+    cfg_test_pending = False
+    cfg_test_depth = 0
+    in_block_comment = False
+    in_allow_attr = False
+    allow_start_line = 0
+    allow_awaiting_ffi = False
+
+    for lineno, raw in enumerate(lines, 1):
+        cleaned, in_block_comment = strip_comments_and_strings(raw, in_block_comment)
+        trimmed = cleaned.strip()
+
+        if not in_cfg_test:
+            if re.match(r"^#\[cfg\(test\)\]", trimmed):
+                cfg_test_pending = True
+            elif cfg_test_pending:
+                if "{" in cleaned:
+                    in_cfg_test = True
+                    cfg_test_pending = False
+                    cfg_test_depth = brace_depth
+                elif trimmed.endswith(";"):
+                    cfg_test_pending = False
+
+        if not in_cfg_test:
+            if allow_awaiting_ffi and trimmed:
+                if re.match(r"^pub\s+mod\s+ffi\b", trimmed):
+                    allow_awaiting_ffi = False
+                elif not trimmed.startswith("#["):
+                    violations.append(
+                        f"{path}:{allow_start_line}: #[allow(...)] fora do modulo ffi em {nvkms_lib}"
+                    )
+                    allow_awaiting_ffi = False
+
+            if in_allow_attr:
+                if "]" in cleaned:
+                    in_allow_attr = False
+                    allow_awaiting_ffi = (path == nvkms_lib)
+            elif allow_re.search(cleaned):
+                if path != nvkms_lib:
+                    violations.append(f"{path}:{lineno}: #[allow( proibido fora de {nvkms_lib}::ffi: {raw.strip()}")
+                else:
+                    if "]" in cleaned:
+                        allow_awaiting_ffi = True
+                    else:
+                        in_allow_attr = True
+                        allow_start_line = lineno
+
+            m_forb = forbidden_re.search(cleaned)
+            if m_forb:
+                violations.append(f"{path}:{lineno}: '{m_forb.group(0)}' proibido fora de #[cfg(test)]: {raw.strip()}")
+
+        brace_depth += cleaned.count("{") - cleaned.count("}")
+        if in_cfg_test and brace_depth <= cfg_test_depth:
+            in_cfg_test = False
+
+if violations:
+    for v in violations:
+        print(v, file=sys.stderr)
+    sys.exit(f"ERRO: {len(violations)} violacao(oes) de higiene estatica encontrada(s) em crates/*/src/.")
+
+print("OK: 0 violacoes de higiene estatica fora de #[cfg(test)] (apenas #[allow(...)] em nvpanel-nvkms::ffi).")
+PY
+
+echo "[3/6] Verificando isolamento de linkagem em nvpanel-ui e nvpanel-cli..."
 FORBIDDEN_DEPS='^\s*(nvpanel-daemon|nvpanel-kde|nvpanel-nvkms|nvml-wrapper|libloading|libc)\b'
 for manifest in crates/nvpanel-ui/Cargo.toml crates/nvpanel-cli/Cargo.toml; do
     if rg -n "$FORBIDDEN_DEPS" "$manifest"; then
@@ -114,8 +235,8 @@ for manifest in crates/nvpanel-ui/Cargo.toml crates/nvpanel-cli/Cargo.toml; do
 done
 echo "OK: nvpanel-ui e nvpanel-cli preservam isolamento estrito via D-Bus."
 
-echo "[3/5] Validando scripts, empacotamento Arch, .desktop e icone SVG flat..."
-bash -n packaging/arch/PKGBUILD packaging/arch/nvpanel-rs.install scripts/*.sh
+echo "[4/6] Validando scripts, empacotamento Arch, .desktop e icone SVG flat..."
+bash -n install.sh packaging/arch/PKGBUILD packaging/arch/PKGBUILD.local packaging/arch/nvpanel-rs.install scripts/*.sh
 
 python3 - <<'PY'
 import pathlib
@@ -145,6 +266,26 @@ if not m_lic:
 pkg_licenses = re.findall(r"['\"]([^'\"]+)['\"]", m_lic.group(1))
 if ws_license not in pkg_licenses:
     sys.exit(f"ERRO: license do PKGBUILD ({pkg_licenses}) nao inclui workspace.package.license ({ws_license})")
+
+# 1b. Sincronizacao basica entre PKGBUILD e PKGBUILD.local + ausencia de test-backend
+pkgbuild_local = (root / "packaging/arch/PKGBUILD.local").read_text(encoding="utf-8")
+for field_name, pattern in (
+    ("pkgver", r'^pkgver=(.+)$'),
+    ("license", r'^license=\(([^)]+)\)$'),
+    ("optdepends", r'^optdepends=\(([^)]+)\)$'),
+):
+    m_main = re.search(pattern, pkgbuild, re.MULTILINE)
+    m_local = re.search(pattern, pkgbuild_local, re.MULTILINE)
+    if not m_main or not m_local or m_main.group(1).strip() != m_local.group(1).strip():
+        sys.exit(f"ERRO: campo {field_name} divergente entre PKGBUILD e PKGBUILD.local")
+
+for pkg_name, pkg_text in (("PKGBUILD", pkgbuild), ("PKGBUILD.local", pkgbuild_local)):
+    for lineno, raw in enumerate(pkg_text.splitlines(), 1):
+        s = raw.strip()
+        if s.startswith("#"):
+            continue
+        if re.search(r"cargo\s+build\b.*test-backend", s):
+            sys.exit(f"ERRO: packaging/arch/{pkg_name}:{lineno} compila com feature test-backend")
 
 # 2. Existencia dos binarios declarados no workspace e dos arquivos instalados pelo PKGBUILD
 declared_bins = set()
@@ -228,8 +369,8 @@ for elem in tree.iter():
     if local in forbidden_tags:
         sys.exit(f"ERRO: tag proibida <{local}> encontrada em {svg_path}")
     for attr in ("rx", "ry"):
-        if attr in elem.attrib and elem.attrib[attr] not in ("0", "0.0"):
-            sys.exit(f"ERRO: canto arredondado ({attr}={elem.attrib[attr]}) proibido em {svg_path}")
+        if attr in elem.attrib and elem.attrib[attr] not in ("0", "0.0", "4", "4.0"):
+            sys.exit(f"ERRO: canto arredondado ({attr}={elem.attrib[attr]}) fora do padrao oficial (0 ou 4) em {svg_path}")
     for attr_name, attr_val in elem.attrib.items():
         if re.search(r"#(?:fff|ffffff)\b", attr_val, re.IGNORECASE):
             sys.exit(f"ERRO: branco puro encontrado em {svg_path} ({attr_name}={attr_val})")
@@ -263,13 +404,14 @@ if hdr_ver not in install_script:
 # 7. Higiene: zero emojis e zero travessoes longos em packaging, desktop, svg e scripts
 emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 hygiene_targets = (
-    sorted(root.glob("packaging/arch/*"))
+    [root / "install.sh"]
+    + sorted(root.glob("packaging/arch/*"))
     + sorted(root.glob("system/applications/*"))
     + sorted(root.glob("system/icons/*"))
     + sorted(root.glob("scripts/*.sh"))
 )
 for target in hygiene_targets:
-    if not target.is_file():
+    if not target.is_file() or target.name.endswith((".pkg.tar.zst", ".pkg.tar.xz", ".tar.gz", ".tar.zst")):
         continue
     for lineno, line in enumerate(target.read_text(encoding="utf-8").splitlines(), 1):
         if "\u2013" in line or "\u2014" in line:
@@ -287,11 +429,53 @@ else
     echo "AVISO: desktop-file-validate indisponivel no ambiente; validacao Python aplicada."
 fi
 
-echo "[4/5] Executando cargo clippy --workspace --all-targets -- -D warnings..."
+echo "[5/6] Executando cargo clippy --workspace --all-targets -- -D warnings..."
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "[5/5] Executando cargo build --bins && cargo test --workspace --no-fail-fast..."
+echo "[6/6] Compilando binarios, validando ausencia de test-backend e executando testes..."
 cargo build --bins
+
+check_no_test_backend() {
+    local bin_path="$1"
+    local pattern='NVPANEL_TEST_BACKEND_ACTIVE|FaultInjectingBackend'
+    local checked=0
+
+    if command -v nm >/dev/null 2>&1; then
+        checked=1
+        if nm --defined-only "$bin_path" 2>/dev/null | grep -Eq "$pattern"; then
+            echo "ERRO: simbolo proibido de test-backend encontrado (via nm) em $bin_path." >&2
+            exit 1
+        fi
+    fi
+
+    if command -v strings >/dev/null 2>&1; then
+        checked=1
+        if strings "$bin_path" | grep -Eq "$pattern"; then
+            echo "ERRO: string proibida de test-backend encontrada (via strings) em $bin_path." >&2
+            exit 1
+        fi
+    fi
+
+    if [ "$checked" -eq 0 ]; then
+        echo "ERRO: nem 'nm' nem 'strings' estao disponiveis para auditar $bin_path." >&2
+        exit 1
+    fi
+    echo "OK: $bin_path sem test-backend."
+}
+
+check_no_test_backend "$REPO_ROOT/target/debug/nvpanel-daemon"
+if [ -f "$REPO_ROOT/target/release/nvpanel-daemon" ]; then
+    check_no_test_backend "$REPO_ROOT/target/release/nvpanel-daemon"
+fi
+
+echo "==> Compilando daemon E2E isolado com --features test-backend (jobs=$CARGO_BUILD_JOBS)..."
+cargo build -p nvpanel-daemon --features test-backend --target-dir target/e2e-test-daemon
+export NVPANEL_TEST_DAEMON_BIN="$REPO_ROOT/target/e2e-test-daemon/debug/nvpanel-daemon"
+if [ ! -x "$NVPANEL_TEST_DAEMON_BIN" ]; then
+    echo "ERRO: daemon E2E esperado nao encontrado em $NVPANEL_TEST_DAEMON_BIN." >&2
+    exit 1
+fi
+
 cargo test --workspace --no-fail-fast
 
 echo "CI check concluido com sucesso."

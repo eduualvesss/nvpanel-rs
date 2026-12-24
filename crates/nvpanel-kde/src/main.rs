@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use nvpanel_core::dbus::{KDE_BUS_NAME, KDE_OBJECT_PATH};
 use nvpanel_kde::color::{ColorController, RealNvkmsBackend, VibranceBackend};
 use nvpanel_kde::color_state::{
-    reapply_saved_vibrance, ColorStateStore, DebouncedReapplier, DEFAULT_REAPPLY_DEBOUNCE,
+    reapply_saved_color_on, ColorStateStore, DebouncedReapplier, DEFAULT_REAPPLY_DEBOUNCE,
 };
 use nvpanel_kde::dbus_service::{KdeService, KdeState};
 use nvpanel_kde::icc::IccStore;
@@ -51,20 +51,28 @@ async fn main() -> Result<()> {
     let color_store = Arc::new(ColorStateStore::new(color_store_path));
     let icc_store = Arc::new(IccStore::new(icc_store_dir));
 
-    if color_store.exists() && color.is_available() {
-        match reapply_saved_vibrance(&color_store, &bridge, &color).await {
+    if color_store.exists() {
+        match reapply_saved_color_on(
+            &runtime,
+            Arc::clone(&color_store),
+            Arc::clone(&icc_store),
+            &bridge,
+            Arc::clone(&color),
+        )
+        .await
+        {
             Ok(count) if count > 0 => {
                 info!(
                     count,
                     path = %color_store.path().display(),
-                    "Digital Vibrance salvo reaplicado no startup"
+                    "configuracoes de cor salvas reaplicadas no startup"
                 );
             }
             Ok(_) => {}
             Err(err) => {
                 warn!(
                     path = %color_store.path().display(),
-                    "falha ao reaplicar Digital Vibrance salvo no startup: {err}"
+                    "falha ao reaplicar configuracoes de cor salvas no startup: {err}"
                 );
             }
         }
@@ -88,11 +96,14 @@ async fn main() -> Result<()> {
             async move {
                 match st.reapply_saved_color().await {
                     Ok(count) if count > 0 => {
-                        info!(count, "Digital Vibrance salvo reaplicado apos evento do sistema");
+                        info!(
+                            count,
+                            "configuracoes de cor salvas reaplicadas apos evento do sistema"
+                        );
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        warn!("falha na reaplicacao automatica de Digital Vibrance: {err}");
+                        warn!("falha na reaplicacao automatica de configuracoes de cor: {err}");
                     }
                 }
             }

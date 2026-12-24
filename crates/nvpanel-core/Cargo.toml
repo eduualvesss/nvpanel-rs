@@ -11,3 +11,6 @@ toml.workspace = true
 thiserror.workspace = true
 zbus.workspace = true
 
+[lints]
+workspace = true
+

@@ -180,8 +180,8 @@ pub fn compute_cvt_timing(
                 )));
             }
 
-            let vbi_lines = checked_floor_u32(RB_MIN_V_BLANK_US / h_period_est, "vbi_lines")?
-                .saturating_add(1);
+            let vbi_lines =
+                checked_floor_u32(RB_MIN_V_BLANK_US / h_period_est, "vbi_lines")?.saturating_add(1);
             let min_rb_vbi = RB_V_FPORCH
                 .saturating_add(v_sync_rnd)
                 .saturating_add(RB_MIN_V_BPORCH);
@@ -196,8 +196,8 @@ pub fn compute_cvt_timing(
                 .ok_or_else(|| CoreError::InvalidCvtTiming(String::from("overflow em h_total")))?;
 
             let ideal_pclk_khz = refresh_hz * f64::from(v_total) * f64::from(h_total) / 1000.0;
-            let steps = checked_floor_u64(ideal_pclk_khz / CVT_CLOCK_STEP_KHZ as f64, "pclk_steps")?
-                .max(1);
+            let steps =
+                checked_floor_u64(ideal_pclk_khz / CVT_CLOCK_STEP_KHZ as f64, "pclk_steps")?.max(1);
             let pixel_clock_khz = steps.checked_mul(CVT_CLOCK_STEP_KHZ).ok_or_else(|| {
                 CoreError::InvalidCvtTiming(String::from("overflow em pixel_clock_khz"))
             })?;
@@ -241,8 +241,8 @@ pub fn compute_cvt_timing(
                 .ok_or_else(|| CoreError::InvalidCvtTiming(String::from("overflow em h_total")))?;
 
             let ideal_pclk_khz = (f64::from(h_total) / h_period_est) * 1000.0;
-            let steps = checked_floor_u64(ideal_pclk_khz / CVT_CLOCK_STEP_KHZ as f64, "pclk_steps")?
-                .max(1);
+            let steps =
+                checked_floor_u64(ideal_pclk_khz / CVT_CLOCK_STEP_KHZ as f64, "pclk_steps")?.max(1);
             let pixel_clock_khz = steps.checked_mul(CVT_CLOCK_STEP_KHZ).ok_or_else(|| {
                 CoreError::InvalidCvtTiming(String::from("overflow em pixel_clock_khz"))
             })?;
@@ -264,9 +264,8 @@ pub fn compute_cvt_timing(
         .ok_or_else(|| {
             CoreError::InvalidCvtTiming(String::from("overflow em horizontal_freq_hz"))
         })?;
-    let horizontal_freq_hz = u32::try_from(horizontal_freq_raw).map_err(|_| {
-        CoreError::InvalidCvtTiming(String::from("horizontal_freq_hz excede u32"))
-    })?;
+    let horizontal_freq_hz = u32::try_from(horizontal_freq_raw)
+        .map_err(|_| CoreError::InvalidCvtTiming(String::from("horizontal_freq_hz excede u32")))?;
 
     let actual_refresh_raw = pclk_u128
         .checked_mul(1_000_000)
@@ -274,9 +273,8 @@ pub fn compute_cvt_timing(
         .ok_or_else(|| {
             CoreError::InvalidCvtTiming(String::from("overflow em actual_refresh_mhz"))
         })?;
-    let actual_refresh_mhz = u32::try_from(actual_refresh_raw).map_err(|_| {
-        CoreError::InvalidCvtTiming(String::from("actual_refresh_mhz excede u32"))
-    })?;
+    let actual_refresh_mhz = u32::try_from(actual_refresh_raw)
+        .map_err(|_| CoreError::InvalidCvtTiming(String::from("actual_refresh_mhz excede u32")))?;
 
     let bandwidth_rgb8_raw = pclk_u128
         .checked_mul(24)
@@ -285,9 +283,8 @@ pub fn compute_cvt_timing(
         .ok_or_else(|| {
             CoreError::InvalidCvtTiming(String::from("overflow em bandwidth_rgb8_mbps"))
         })?;
-    let bandwidth_rgb8_mbps = u64::try_from(bandwidth_rgb8_raw).map_err(|_| {
-        CoreError::InvalidCvtTiming(String::from("bandwidth_rgb8_mbps excede u64"))
-    })?;
+    let bandwidth_rgb8_mbps = u64::try_from(bandwidth_rgb8_raw)
+        .map_err(|_| CoreError::InvalidCvtTiming(String::from("bandwidth_rgb8_mbps excede u64")))?;
 
     let bandwidth_rgb10_raw = pclk_u128
         .checked_mul(30)
@@ -315,6 +312,55 @@ pub fn compute_cvt_timing(
         bandwidth_rgb8_mbps,
         bandwidth_rgb10_mbps,
     })
+}
+
+/// Busca a maior taxa inteira em Hz (retornada em mHz) cujo timing CVT permanece
+/// dentro dos limites informados de frequencia horizontal, vertical e pixel clock.
+pub fn max_cvt_refresh_mhz_for_limits(
+    width: u32,
+    height: u32,
+    timing: TimingStandard,
+    max_hfreq_hz: u32,
+    max_vfreq_hz: u32,
+    max_pclk_khz: u64,
+) -> Option<u32> {
+    let mut lo = 24u32;
+    let mut hi = max_vfreq_hz.min(540);
+    if hi < lo {
+        return None;
+    }
+
+    let fits = |hz: u32| -> bool {
+        let Ok(preview) = compute_cvt_timing(width, height, hz * 1000, timing) else {
+            return false;
+        };
+        let h_ok = max_hfreq_hz == 0 || preview.horizontal_freq_hz <= max_hfreq_hz;
+        let p_ok = max_pclk_khz == 0 || preview.pixel_clock_khz <= max_pclk_khz;
+        h_ok && p_ok
+    };
+
+    if !fits(lo) {
+        return None;
+    }
+
+    let mut best = lo;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            best = mid;
+            if mid == u32::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    Some(best * 1000)
 }
 
 #[cfg(test)]
@@ -346,7 +392,10 @@ mod tests {
     fn checked_floor_helpers_reject_nan_inf_negative_and_overflow() {
         assert_eq!(checked_floor_u32(0.0, "ctx").unwrap(), 0);
         assert_eq!(checked_floor_u32(12.99, "ctx").unwrap(), 12);
-        assert_eq!(checked_floor_u32(f64::from(u32::MAX), "ctx").unwrap(), u32::MAX);
+        assert_eq!(
+            checked_floor_u32(f64::from(u32::MAX), "ctx").unwrap(),
+            u32::MAX
+        );
 
         for bad in [
             f64::NAN,
@@ -556,7 +605,14 @@ mod tests {
         assert_eq!(parse_hz_to_mhz("179.999").unwrap(), 179_999);
         assert_eq!(parse_hz_to_mhz("180.0005").unwrap(), 180_001);
 
-        for bad in ["-59.94", "+144", "0,0004", "144.000.1", " 144 Hz ", "4294967.2955"] {
+        for bad in [
+            "-59.94",
+            "+144",
+            "0,0004",
+            "144.000.1",
+            " 144 Hz ",
+            "4294967.2955",
+        ] {
             assert!(parse_hz_to_mhz(bad).is_err(), "esperava erro para {bad:?}");
         }
     }

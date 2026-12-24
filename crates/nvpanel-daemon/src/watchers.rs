@@ -66,10 +66,7 @@ async fn wait_for_shutdown_change(shutdown_rx: &mut Option<watch::Receiver<bool>
 
 /// Assina `NameOwnerChanged` de `org.freedesktop.DBus` em uma task dedicada,
 /// reiniciando automaticamente com backoff caso o stream termine inesperadamente.
-pub fn spawn_name_owner_watcher(
-    connection: Connection,
-    state: Arc<DaemonState>,
-) -> JoinHandle<()> {
+pub fn spawn_name_owner_watcher(connection: Connection, state: Arc<DaemonState>) -> JoinHandle<()> {
     spawn_name_owner_watcher_inner(connection, state, None)
 }
 
@@ -322,7 +319,13 @@ mod tests {
     #[test]
     fn backoff_doubles_and_caps_at_max() {
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
-        assert_eq!(next_backoff(Duration::from_secs(16)), Duration::from_secs(30));
-        assert_eq!(next_backoff(Duration::from_secs(30)), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff(Duration::from_secs(16)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
     }
 }

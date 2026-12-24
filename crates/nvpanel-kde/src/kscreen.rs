@@ -17,6 +17,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::runtime::Handle;
+use tracing::warn;
 
 pub const DEFAULT_KSCREEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,6 +44,10 @@ pub enum KScreenError {
     CommandFailed { exit_code: i32, stderr: String },
     #[error("falha ao interpretar JSON de kscreen-doctor: {0}")]
     JsonParse(String),
+    #[error("falha ao verificar aplicacao de perfil ICC no KWin: {0}")]
+    IccVerificationFailed(String),
+    #[error("KWin rejeitou ou nao aplicou o modo solicitado: {0}")]
+    ModeVerificationFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +274,96 @@ impl KScreenBridge {
     pub async fn list_outputs(&self) -> Result<Vec<DisplayOutputInfo>, KScreenError> {
         let args = vec![String::from("--json")];
         let output = self.exec_checked(&args).await?;
-        parse_kscreen_outputs(&output.stdout)
+        let mut outputs = parse_kscreen_outputs(&output.stdout)?;
+
+        let needs_text_enrichment = outputs.iter().any(|o| {
+            o.color_profile_source.is_empty()
+                || o.hdr_color_profile_source.is_empty()
+                || !o.modes.iter().any(|m| m.is_custom)
+        });
+        if needs_text_enrichment {
+            match self.query_text_outputs().await {
+                Ok(text_info) => {
+                    for out in &mut outputs {
+                        if let Some(extra) = text_info.iter().find(|t| t.name == out.name) {
+                            if out.color_profile_source.is_empty() {
+                                out.color_profile_source = extra.color_profile_source.clone();
+                            }
+                            if out.hdr_color_profile_source.is_empty() {
+                                out.hdr_color_profile_source =
+                                    extra.hdr_color_profile_source.clone();
+                            }
+                            if out.hdr_icc_path.is_empty() && !extra.hdr_icc_path.is_empty() {
+                                out.hdr_icc_path = extra.hdr_icc_path.clone();
+                            }
+                            if !extra.custom_modes.is_empty() {
+                                for mode in &mut out.modes {
+                                    if !mode.is_custom
+                                        && matches_text_custom_modes(
+                                            &extra.custom_modes,
+                                            mode.width,
+                                            mode.height,
+                                            mode.refresh_mhz,
+                                        )
+                                    {
+                                        mode.is_custom = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("falha ao enriquecer metadados de cor via kscreen-doctor -o: {err}");
+                }
+            }
+        }
+
+        Ok(outputs)
+    }
+
+    pub async fn query_text_outputs(&self) -> Result<Vec<TextOutputInfo>, KScreenError> {
+        let args = vec![String::from("-o")];
+        let output = self.exec_checked(&args).await?;
+        Ok(parse_kscreen_text_outputs(&output.stdout))
+    }
+
+    /// Rele o estado atual da saida no KWin para confirmar que o modo solicitado foi
+    /// realmente aplicado (o KWin pode rejeitar o framebuffer mantendo exit code 0).
+    pub async fn verify_current_mode(
+        &self,
+        output_name: &str,
+        expected_mode_id: &str,
+    ) -> Result<(), KScreenError> {
+        let outputs = self.list_outputs().await?;
+        let Some(output) = outputs.iter().find(|o| o.name == output_name) else {
+            return Err(KScreenError::ModeVerificationFailed(format!(
+                "saida '{output_name}' nao encontrada ao confirmar aplicacao do modo '{expected_mode_id}'"
+            )));
+        };
+        if output.current_mode_id != expected_mode_id {
+            let current_mode = output.modes.iter().find(|m| m.id == output.current_mode_id);
+            let requested_mode = output.modes.iter().find(|m| m.id == expected_mode_id);
+            let reference_mode = output
+                .modes
+                .iter()
+                .find(|m| m.is_preferred)
+                .or(current_mode);
+
+            let current_desc = format_mode_summary(&output.current_mode_id, current_mode);
+            let requested_desc = format_mode_summary(expected_mode_id, requested_mode);
+
+            let mut msg = format!(
+                "Modo rejeitado pelo compositor KWin / driver NVIDIA DRM ou fora da faixa EDID/scaler do monitor (nao e falha do aplicativo): saida '{output_name}' permaneceu no modo {current_desc} em vez de {requested_desc}"
+            );
+            if let Some(cmd) = gamescope_suggestion(requested_mode, reference_mode) {
+                msg.push_str(&format!(
+                    ". Para usar esta resolucao no Wayland, use Gamescope: {cmd}"
+                ));
+            }
+            return Err(KScreenError::ModeVerificationFailed(msg));
+        }
+        Ok(())
     }
 
     pub async fn add_custom_mode(&self, req: &CustomModeRequest) -> Result<(), KScreenError> {
@@ -301,7 +395,22 @@ impl KScreenBridge {
         validate_output_name(output_name)?;
         validate_mode_id(mode_id)?;
         let arg = format!("output.{output_name}.mode.{mode_id}");
-        self.exec_checked(&[arg]).await?;
+        let output = self.exec_checked(&[arg]).await?;
+        let stderr_clean = strip_ansi(&output.stderr);
+        let stdout_clean = strip_ansi(&output.stdout);
+        if stderr_clean.contains("applying config failed")
+            || stdout_clean.contains("applying config failed")
+            || stderr_clean.contains("driver rejected")
+            || stdout_clean.contains("driver rejected")
+        {
+            warn!(
+                output = output_name,
+                mode_id = mode_id,
+                stderr = stderr_clean.trim(),
+                stdout = stdout_clean.trim(),
+                "kscreen-doctor reportou rejeicao do driver mesmo com exit code 0"
+            );
+        }
         Ok(())
     }
 
@@ -330,6 +439,7 @@ impl KScreenBridge {
                 ],
             };
             self.exec_checked(&reset_args).await?;
+            self.verify_icc_state(output_name, target, "").await?;
             return Ok(());
         }
 
@@ -350,6 +460,83 @@ impl KScreenBridge {
         };
 
         self.exec_checked(&args).await?;
+
+        // Reverifica estado real no KWin; se `colorProfileSource` ainda nao virou ICC,
+        // envia uma segunda chamada explicita apenas para a fonte de cor antes de falhar.
+        if let Err(first_err) = self.verify_icc_state(output_name, target, icc_path).await {
+            let source_retry = match target {
+                ColorProfileTarget::Sdr => {
+                    vec![format!("output.{output_name}.colorProfileSource.ICC")]
+                }
+                ColorProfileTarget::Hdr => {
+                    vec![format!("output.{output_name}.hdrColorProfileSource.ICC")]
+                }
+            };
+            self.exec_checked(&source_retry).await?;
+            self.verify_icc_state(output_name, target, icc_path)
+                .await
+                .map_err(|_| first_err)?;
+        }
+        Ok(())
+    }
+
+    async fn verify_icc_state(
+        &self,
+        output_name: &str,
+        target: ColorProfileTarget,
+        expected_path: &str,
+    ) -> Result<(), KScreenError> {
+        let text_outputs = self.query_text_outputs().await?;
+        let Some(info) = text_outputs.iter().find(|o| o.name == output_name) else {
+            return Ok(());
+        };
+
+        match target {
+            ColorProfileTarget::Sdr => {
+                if expected_path.is_empty() {
+                    if info.color_profile_source.eq_ignore_ascii_case("ICC") {
+                        return Err(KScreenError::IccVerificationFailed(format!(
+                            "saida '{output_name}' permaneceu em Color profile source: ICC apos reset"
+                        )));
+                    }
+                } else if !info.color_profile_source.is_empty()
+                    && !info.color_profile_source.eq_ignore_ascii_case("ICC")
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' manteve Color profile source: '{}' em vez de 'ICC' (arquivo '{expected_path}')",
+                        info.color_profile_source
+                    )));
+                } else if !info.icc_profile_path.is_empty()
+                    && info.icc_profile_path != expected_path
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' reportou ICC '{}' em vez de '{expected_path}'",
+                        info.icc_profile_path
+                    )));
+                }
+            }
+            ColorProfileTarget::Hdr => {
+                if expected_path.is_empty() {
+                    if info.hdr_color_profile_source.eq_ignore_ascii_case("ICC") {
+                        return Err(KScreenError::IccVerificationFailed(format!(
+                            "saida '{output_name}' permaneceu em HDR Color profile source: ICC apos reset"
+                        )));
+                    }
+                } else if !info.hdr_color_profile_source.is_empty()
+                    && !info.hdr_color_profile_source.eq_ignore_ascii_case("ICC")
+                {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' manteve HDR Color profile source: '{}' em vez de 'ICC'",
+                        info.hdr_color_profile_source
+                    )));
+                } else if !info.hdr_icc_path.is_empty() && info.hdr_icc_path != expected_path {
+                    return Err(KScreenError::IccVerificationFailed(format!(
+                        "saida '{output_name}' reportou HDR ICC '{}' em vez de '{expected_path}'",
+                        info.hdr_icc_path
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -361,9 +548,7 @@ impl KScreenBridge {
             || icc_path.chars().any(char::is_control)
             || icc_path.contains('"')
             || icc_path.contains('\'')
-            || path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+            || path.components().any(|c| matches!(c, Component::ParentDir))
         {
             return Err(KScreenError::InvalidIccPath(icc_path.to_owned()));
         }
@@ -402,6 +587,165 @@ impl KScreenBridge {
     }
 }
 
+fn format_mode_summary(mode_id: &str, mode: Option<&DisplayModeInfo>) -> String {
+    match mode {
+        Some(m) => {
+            let tag = if m.is_custom { ", custom" } else { "" };
+            format!(
+                "'{mode_id}' ({}x{}@{:.3} Hz{tag})",
+                m.width,
+                m.height,
+                f64::from(m.refresh_mhz) / 1000.0
+            )
+        }
+        None => format!("'{mode_id}'"),
+    }
+}
+
+fn gamescope_suggestion(
+    requested: Option<&DisplayModeInfo>,
+    reference: Option<&DisplayModeInfo>,
+) -> Option<String> {
+    let req = requested?;
+    let is_smaller = reference
+        .map(|r| req.width < r.width || req.height < r.height)
+        .unwrap_or(false);
+    if !req.is_custom && !is_smaller {
+        return None;
+    }
+    let (nat_w, nat_h) = reference
+        .map(|r| (r.width, r.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .unwrap_or((req.width, req.height));
+    let hz_rounded = (f64::from(req.refresh_mhz) / 1000.0).round();
+    let hz = if hz_rounded.is_finite() && hz_rounded >= 1.0 {
+        hz_rounded.min(f64::from(u32::MAX)) as u32
+    } else {
+        60
+    };
+    Some(format!(
+        "gamescope -w {} -h {} -W {nat_w} -H {nat_h} -S stretch -r {hz} -- %command%",
+        req.width, req.height
+    ))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextCustomMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextOutputInfo {
+    pub name: String,
+    pub current_mode_id: String,
+    pub icc_profile_path: String,
+    pub color_profile_source: String,
+    pub hdr_icc_path: String,
+    pub hdr_color_profile_source: String,
+    pub custom_modes: Vec<TextCustomMode>,
+}
+
+fn parse_text_custom_mode_line(line: &str) -> Option<TextCustomMode> {
+    let (idx_str, spec) = line.split_once(':')?;
+    let _idx: u32 = idx_str.trim().parse().ok()?;
+    let (res, hz_str) = spec.trim().split_once('@')?;
+    let (w_str, h_str) = res.split_once('x')?;
+    let width: u32 = w_str.parse().ok()?;
+    let height: u32 = h_str.parse().ok()?;
+    let hz: f64 = hz_str.parse().ok()?;
+    if !hz.is_finite() || hz < 0.0 {
+        return None;
+    }
+    let refresh_mhz = (hz * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    Some(TextCustomMode {
+        width,
+        height,
+        refresh_mhz,
+    })
+}
+
+fn matches_text_custom_modes(
+    custom_modes: &[TextCustomMode],
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) -> bool {
+    custom_modes.iter().any(|entry| {
+        // `kscreen-doctor -o` arredonda Hz para 2 casas decimais (erro max <= 5 mHz).
+        entry.width == width
+            && entry.height == height
+            && entry.refresh_mhz.abs_diff(refresh_mhz) <= 6
+    })
+}
+
+/// Interpreta a saida textual de `kscreen-doctor -o` para capturar campos omitidos
+/// por `kscreen-doctor --json` (como `Color profile source`, `HDR Color profile source`
+/// e a lista `Custom modes`).
+pub fn parse_kscreen_text_outputs(raw_stdout: &str) -> Vec<TextOutputInfo> {
+    let cleaned = strip_ansi(raw_stdout);
+    let mut outputs: Vec<TextOutputInfo> = Vec::new();
+    let mut current: Option<TextOutputInfo> = None;
+    let mut in_custom_modes = false;
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Output:") {
+            if let Some(prev) = current.take() {
+                outputs.push(prev);
+            }
+            in_custom_modes = false;
+            let mut parts = rest.split_whitespace();
+            let _id = parts.next();
+            if let Some(name) = parts.next() {
+                current = Some(TextOutputInfo {
+                    name: name.to_owned(),
+                    ..TextOutputInfo::default()
+                });
+            }
+            continue;
+        }
+
+        let Some(info) = current.as_mut() else {
+            continue;
+        };
+
+        if in_custom_modes {
+            if let Some(custom) = parse_text_custom_mode_line(line) {
+                info.custom_modes.push(custom);
+                continue;
+            }
+            in_custom_modes = false;
+        }
+
+        if line == "Custom modes:" {
+            in_custom_modes = true;
+        } else if let Some(val) = line.strip_prefix("ICC profile:") {
+            info.icc_profile_path = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("Color profile source:") {
+            info.color_profile_source = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("HDR ICC profile:") {
+            info.hdr_icc_path = val.trim().to_owned();
+        } else if let Some(val) = line.strip_prefix("HDR color profile source:") {
+            info.hdr_color_profile_source = val.trim().to_owned();
+        } else if let Some(modes_rest) = line.strip_prefix("Modes:") {
+            for token in modes_rest.split_whitespace() {
+                if token.ends_with('*') {
+                    if let Some((mode_id, _)) = token.split_once(':') {
+                        info.current_mode_id = mode_id.to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(last) = current {
+        outputs.push(last);
+    }
+    outputs
+}
+
 #[derive(Debug, Deserialize)]
 struct RawKScreenDoc {
     #[serde(default)]
@@ -431,6 +775,10 @@ struct RawOutput {
     icc_profile_path: Option<String>,
     #[serde(default, alias = "hdrIccProfile")]
     hdr_icc_profile_path: Option<String>,
+    #[serde(default)]
+    color_profile_source: Option<String>,
+    #[serde(default)]
+    hdr_color_profile_source: Option<String>,
     #[serde(default)]
     modes: Vec<RawMode>,
     #[serde(default)]
@@ -518,6 +866,10 @@ fn parse_kscreen_outputs(raw_stdout: &str) -> Result<Vec<DisplayOutputInfo>, KSc
             hdr_enabled: raw.hdr,
             sdr_icc_path: raw.icc_profile_path.unwrap_or_default(),
             hdr_icc_path: raw.hdr_icc_profile_path.unwrap_or_default(),
+            color_profile_source: raw.color_profile_source.unwrap_or_default(),
+            hdr_color_profile_source: raw.hdr_color_profile_source.unwrap_or_default(),
+            color_space: nvpanel_core::ColorSpaceKind::Unknown,
+            color_range: nvpanel_core::ColorRangeKind::Unknown,
             vibrance: 0,
             modes,
         });
@@ -575,6 +927,7 @@ pub(crate) mod tests {
     pub(crate) struct MockKScreenRunner {
         pub(crate) available: bool,
         pub(crate) json_stdout: Mutex<String>,
+        pub(crate) text_stdout: Mutex<String>,
         pub(crate) recorded_calls: Mutex<Vec<Vec<String>>>,
         pub(crate) fail_next_write: Mutex<bool>,
     }
@@ -584,6 +937,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 available: true,
                 json_stdout: Mutex::new(json_stdout.into()),
+                text_stdout: Mutex::new(String::new()),
                 recorded_calls: Mutex::new(Vec::new()),
                 fail_next_write: Mutex::new(false),
             })
@@ -613,6 +967,16 @@ pub(crate) mod tests {
                     });
                 }
 
+                if args_owned.len() == 1 && args_owned[0] == "-o" {
+                    let stdout = self.text_stdout.lock().unwrap().clone();
+                    return Ok(CommandOutput {
+                        stdout,
+                        stderr: String::new(),
+                        success: true,
+                        exit_code: 0,
+                    });
+                }
+
                 let mut fail = self.fail_next_write.lock().unwrap();
                 if *fail {
                     *fail = false;
@@ -622,6 +986,21 @@ pub(crate) mod tests {
                         success: false,
                         exit_code: 1,
                     });
+                }
+
+                // Simula transicao real de currentModeId no KWin ao aplicar modo.
+                if args_owned.len() == 1 {
+                    if let Some(rest) = args_owned[0].strip_prefix("output.") {
+                        if let Some((_out, mode_id)) = rest.split_once(".mode.") {
+                            let mut json = self.json_stdout.lock().unwrap();
+                            if let Some(pos) = json.find("\"currentModeId\": \"") {
+                                let start = pos + "\"currentModeId\": \"".len();
+                                if let Some(end_rel) = json[start..].find('"') {
+                                    json.replace_range(start..start + end_rel, mode_id);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Ok(CommandOutput {
@@ -740,7 +1119,10 @@ pub(crate) mod tests {
         assert_eq!(hdmi.sdr_icc_path, "");
         assert_eq!(hdmi.hdr_icc_path, "");
 
-        assert_eq!(runner.calls(), vec![vec![String::from("--json")]]);
+        assert_eq!(
+            runner.calls(),
+            vec![vec![String::from("--json")], vec![String::from("-o")]]
+        );
     }
 
     #[tokio::test]
@@ -821,18 +1203,22 @@ pub(crate) mod tests {
                     "output.DP-1.iccprofile./home/user/colors/monitor.icc",
                     "output.DP-1.colorProfileSource.ICC",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.hdrIccProfile./home/user/colors/monitor_hdr.ICM",
                     "output.DP-1.hdrColorProfileSource.ICC",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.iccprofile.",
                     "output.DP-1.colorProfileSource.sRGB",
                 ],
+                vec!["-o"],
                 vec![
                     "output.DP-1.hdrIccProfile.",
                     "output.DP-1.hdrColorProfileSource.EDID",
                 ],
+                vec!["-o"],
             ]
         );
     }
@@ -871,7 +1257,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let calls = runner.calls();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 8);
         // Reset SDR limpa iccprofile e restaura colorProfileSource na mesma invocacao execve
         assert_eq!(
             calls[0],
@@ -880,29 +1266,33 @@ pub(crate) mod tests {
                 String::from("output.DP-1.colorProfileSource.sRGB"),
             ]
         );
+        assert_eq!(calls[1], vec![String::from("-o")]);
         // Reset HDR limpa hdrIccProfile e restaura hdrColorProfileSource.EDID na mesma invocacao
         assert_eq!(
-            calls[1],
+            calls[2],
             vec![
                 String::from("output.DP-1.hdrIccProfile."),
                 String::from("output.DP-1.hdrColorProfileSource.EDID"),
             ]
         );
+        assert_eq!(calls[3], vec![String::from("-o")]);
         // Fluxo de aplicacao de arquivo .icc/.icm segue intacto
         assert_eq!(
-            calls[2],
+            calls[4],
             vec![
                 String::from("output.DP-1.iccprofile./tmp/cal_sdr.icc"),
                 String::from("output.DP-1.colorProfileSource.ICC"),
             ]
         );
+        assert_eq!(calls[5], vec![String::from("-o")]);
         assert_eq!(
-            calls[3],
+            calls[6],
             vec![
                 String::from("output.DP-1.hdrIccProfile./tmp/cal_hdr.icm"),
                 String::from("output.DP-1.hdrColorProfileSource.ICC"),
             ]
         );
+        assert_eq!(calls[7], vec![String::from("-o")]);
     }
 
     #[tokio::test]
@@ -1092,9 +1482,165 @@ pub(crate) mod tests {
             .set_icc_profile("DP-1", ColorProfileTarget::Sdr, real_icc.to_str().unwrap())
             .await
             .unwrap();
-        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(runner.calls().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_kscreen_text_outputs_extracts_color_profile_sources_and_paths() {
+        let sample = "\x1b[01;32mOutput: \x1b[0;0m1 DP-1 555-uuid\n\
+            \tenabled\n\
+            \tconnected\n\
+            \tICC profile: /home/user/.local/share/nvpanel/icc/DP-1_sdr_abcd1234.icc\n\
+            \tColor profile source: ICC\n\
+            \tHDR color profile source: EDID\n\
+            \tHDR ICC profile: /home/user/hdr.icc\n";
+        let parsed = parse_kscreen_text_outputs(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "DP-1");
+        assert_eq!(parsed[0].color_profile_source, "ICC");
+        assert_eq!(parsed[0].hdr_color_profile_source, "EDID");
+        assert_eq!(
+            parsed[0].icc_profile_path,
+            "/home/user/.local/share/nvpanel/icc/DP-1_sdr_abcd1234.icc"
+        );
+        assert_eq!(parsed[0].hdr_icc_path, "/home/user/hdr.icc");
+    }
+
+    #[tokio::test]
+    async fn set_icc_profile_retries_source_and_fails_when_kwin_keeps_srgb() {
+        let dir =
+            std::env::temp_dir().join(format!("nvpanel-kscreen-verify-icc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let icc = dir.join("DP-1_sdr_11223344.icc");
+        std::fs::write(&icc, b"icc-dummy").unwrap();
+
+        let runner = MockKScreenRunner::new("{}");
+        *runner.text_stdout.lock().unwrap() =
+            String::from("Output: 1 DP-1\n\tICC profile: none\n\tColor profile source: sRGB\n");
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        let err = bridge
+            .set_icc_profile("DP-1", ColorProfileTarget::Sdr, icc.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KScreenError::IccVerificationFailed(_)));
+        // Verifica tentativa inicial + retry explicito de colorProfileSource.ICC
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|c| c == &vec![String::from("output.DP-1.colorProfileSource.ICC")]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_current_mode_returns_error_when_mode_did_not_change() {
+        let runner = MockKScreenRunner::new(sample_plasma6_json_with_ansi());
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+        let err = bridge.verify_current_mode("DP-1", "1").await.unwrap_err();
+        assert!(matches!(err, KScreenError::ModeVerificationFailed(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Modo rejeitado pelo compositor KWin / driver NVIDIA DRM ou fora da faixa EDID/scaler do monitor (nao e falha do aplicativo)"),
+            "mensagem inesperada: {msg}"
+        );
+        assert!(msg.contains("'2' (1920x1080@180.003 Hz)"), "msg: {msg}");
+        assert!(msg.contains("'1' (1920x1080@59.943 Hz)"), "msg: {msg}");
+        assert!(
+            !msg.contains("gamescope"),
+            "nao deve sugerir gamescope para mesma resolucao nativa nao-custom: {msg}"
+        );
+        assert!(bridge.verify_current_mode("DP-1", "2").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn verify_current_mode_suggests_gamescope_for_custom_scaled_mode() {
+        let json = r#"{
+            "outputs": [{
+                "id": 1,
+                "name": "DP-1",
+                "enabled": true,
+                "connected": true,
+                "currentModeId": "2",
+                "preferredModes": ["1"],
+                "scale": 1,
+                "hdr": false,
+                "modes": [
+                    { "id": "1", "size": { "width": 1920, "height": 1080 }, "refreshRate": 60.0 },
+                    { "id": "2", "size": { "width": 1920, "height": 1080 }, "refreshRate": 180.003 },
+                    { "id": "32", "size": { "width": 1280, "height": 1080 }, "refreshRate": 169.908 }
+                ]
+            }]
+        }"#;
+        let runner = MockKScreenRunner::new(json);
+        *runner.text_stdout.lock().unwrap() = String::from(
+            "Output: 1 DP-1\n\
+             \tModes: 1:1920x1080@60.00! 2:1920x1080@180.00* 32:1280x1080@169.91\n\
+             \tCustom modes:\n\
+             \t\t0: 1280x1024@179.91\n\
+             \t\t1: 1280x1080@169.91\n\
+             \tGeometry: 0,0 1920x1080\n\
+             \tColor profile source: ICC\n",
+        );
+        let bridge = KScreenBridge::new(Arc::clone(&runner) as Arc<dyn KScreenRunner>);
+
+        let outputs = bridge.list_outputs().await.unwrap();
+        let mode32 = outputs[0].modes.iter().find(|m| m.id == "32").unwrap();
+        assert!(
+            mode32.is_custom,
+            "modo 32 deve ser marcado como custom a partir de kscreen-doctor -o"
+        );
+
+        let err = bridge.verify_current_mode("DP-1", "32").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Modo rejeitado pelo compositor KWin / driver NVIDIA DRM ou fora da faixa EDID/scaler do monitor (nao e falha do aplicativo)"),
+            "msg: {msg}"
+        );
+        assert!(msg.contains("'2' (1920x1080@180.003 Hz)"), "msg: {msg}");
+        assert!(
+            msg.contains("'32' (1280x1080@169.908 Hz, custom)"),
+            "msg: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "gamescope -w 1280 -h 1080 -W 1920 -H 1080 -S stretch -r 170 -- %command%"
+            ),
+            "msg: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_kscreen_text_outputs_extracts_custom_modes_list() {
+        let sample = "Output: 1 DP-1 uuid\n\
+            \tModes: 1:1920x1080@60.00! 2:1920x1080@180.00* 31:1280x1024@179.91 32:1280x1080@169.91\n\
+            \tCustom modes:\n\
+            \t\t0: 1280x1024@179.91\n\
+            \t\t1: 1280x1080@169.91\n\
+            \tGeometry: 0,0 1920x1080\n\
+            \tColor profile source: ICC\n";
+        let parsed = parse_kscreen_text_outputs(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].current_mode_id, "2");
+        assert_eq!(parsed[0].color_profile_source, "ICC");
+        assert_eq!(
+            parsed[0].custom_modes,
+            vec![
+                TextCustomMode {
+                    width: 1280,
+                    height: 1024,
+                    refresh_mhz: 179_910,
+                },
+                TextCustomMode {
+                    width: 1280,
+                    height: 1080,
+                    refresh_mhz: 169_910,
+                },
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1113,7 +1659,13 @@ pub(crate) mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            matches!(err, KScreenError::Timeout { timeout_ms: 100, .. }),
+            matches!(
+                err,
+                KScreenError::Timeout {
+                    timeout_ms: 100,
+                    ..
+                }
+            ),
             "esperado Timeout(100ms), obtido: {err:?}"
         );
         assert!(
@@ -1124,8 +1676,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn strip_ansi_handles_osc_bel_and_st_and_command_failed_stderr() {
-        assert_eq!(strip_ansi("\x1b]0;title\x07hello\x1b[31m!\x1b[0m"), "hello!");
-        assert_eq!(strip_ansi("\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(
+            strip_ansi("\x1b]0;title\x07hello\x1b[31m!\x1b[0m"),
+            "hello!"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
 
         let runner = MockKScreenRunner::new("{}");
         *runner.fail_next_write.lock().unwrap() = true;
@@ -1144,10 +1702,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_kscreen_runner_timeout_prevents_post_sleep_side_effect() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvpanel-kscreen-kill-proof-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nvpanel-kscreen-kill-proof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
