@@ -922,6 +922,9 @@ fn next_base_for_vf_curve(prev: &GpuProfile, point_offsets_khz: &BTreeMap<u8, i3
         next_base.core.offset_mhz = 0;
         next_base.core.point_offsets_khz.clear();
     } else {
+        if prev.core.mode == CoreMode::NvmlOffset {
+            next_base.core.point_offsets_khz.clear();
+        }
         next_base.core.point_offsets_khz.extend(
             point_offsets_khz
                 .iter()
@@ -2769,6 +2772,133 @@ mod tests {
             assert_eq!(st.core_offset_mhz, 25);
             assert_eq!(st.mem_offset_mhz, 60);
             assert!(st.applied_vf_offsets.is_empty());
+        }
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_as_transitions_nvml_150mhz_to_generic_oc_uv_and_preserves_partial_merge(
+    ) {
+        // 1. Verifica next_base_for_vf_curve ao sair de NvmlOffset (+150 MHz com pontos stale)
+        let mut prev_nvml = make_profile("nvml-150", 130_000, 150, 200);
+        prev_nvml.core.point_offsets_khz.insert(9, -99_000);
+        let stock_points = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 700_000,
+                base_freq_khz: 1_200_000,
+                effective_freq_khz: 1_200_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 750_000,
+                base_freq_khz: 1_300_000,
+                effective_freq_khz: 1_300_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 2,
+                voltage_uv: 800_000,
+                base_freq_khz: 1_400_000,
+                effective_freq_khz: 1_400_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 3,
+                voltage_uv: 850_000,
+                base_freq_khz: 1_500_000,
+                effective_freq_khz: 1_500_000,
+                offset_khz: 0,
+            },
+        ];
+        let flat = nvpanel_core::flatten_from(
+            &stock_points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            800,
+            Some(1_550_000),
+        )
+        .unwrap();
+
+        let next_from_nvml = next_base_for_vf_curve(&prev_nvml, &flat.point_offsets_khz);
+        assert_eq!(next_from_nvml.core.mode, CoreMode::NvApiVfCurve);
+        assert_eq!(next_from_nvml.core.offset_mhz, 0);
+        assert_eq!(
+            next_from_nvml.core.point_offsets_khz,
+            flat.point_offsets_khz
+        );
+        assert!(!next_from_nvml.core.point_offsets_khz.contains_key(&9));
+
+        // 2. Fluxo completo via DaemonState: NvmlOffset (+150 MHz) -> ApplyVfCurve OC+UV -> resume -> merge parcial
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("vf_oc_uv_dbus", polkit);
+
+        // Captura baseline stock antes de subir para +150 MHz
+        let _ = fixture.state.get_vf_curve().await.unwrap();
+        let base_150 = make_profile("nvml-150", 130_000, 150, 200);
+        fixture
+            .state
+            .apply_profile_as(":1.10", base_150)
+            .await
+            .unwrap();
+        assert_eq!(fixture.hw_state.lock().unwrap().core_offset_mhz, 150);
+
+        fixture
+            .state
+            .apply_vf_curve_as(":1.10", flat.point_offsets_khz.clone())
+            .await
+            .unwrap();
+        {
+            let mgr = fixture.state.leases.lock().unwrap();
+            assert_eq!(mgr.base_profile().core.mode, CoreMode::NvApiVfCurve);
+            assert_eq!(mgr.base_profile().core.offset_mhz, 0);
+            assert_eq!(
+                mgr.base_profile().core.point_offsets_khz,
+                flat.point_offsets_khz
+            );
+        }
+        {
+            let st = fixture.hw_state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.applied_vf_offsets, flat.point_offsets_khz);
+        }
+
+        // Resume pos-suspensao reaplica integralmente prefixo +150 MHz e plato 1550 MHz
+        fixture.state.handle_system_resume().await.unwrap();
+        {
+            let st = fixture.hw_state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.applied_vf_offsets, flat.point_offsets_khz);
+        }
+
+        // Merge parcial sobre NvApiVfCurve preserva pontos omitidos (0, 2, 3) intactos
+        fixture
+            .state
+            .apply_vf_curve_as(":1.10", BTreeMap::from([(1u8, 125_000i32)]))
+            .await
+            .unwrap();
+        {
+            let mgr = fixture.state.leases.lock().unwrap();
+            assert_eq!(mgr.base_profile().core.mode, CoreMode::NvApiVfCurve);
+            assert_eq!(
+                mgr.base_profile().core.point_offsets_khz.get(&0),
+                Some(&150_000)
+            );
+            assert_eq!(
+                mgr.base_profile().core.point_offsets_khz.get(&1),
+                Some(&125_000)
+            );
+            assert_eq!(
+                mgr.base_profile().core.point_offsets_khz.get(&2),
+                Some(&150_000)
+            );
+            assert_eq!(
+                mgr.base_profile().core.point_offsets_khz.get(&3),
+                Some(&50_000)
+            );
         }
 
         fixture.worker.shutdown().await.unwrap();

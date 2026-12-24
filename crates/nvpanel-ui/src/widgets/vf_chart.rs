@@ -9,7 +9,10 @@ use iced::event;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke, Text};
 use iced::{Pixels, Point, Rectangle, Renderer, Size, Theme};
-use nvpanel_core::VfPoint;
+use nvpanel_core::{
+    effective_vf_freq_khz, VfPoint, VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ,
+    VF_POINT_OFFSET_MIN_KHZ,
+};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,11 +60,7 @@ pub fn vf_chart_bounds(
 
 pub fn effective_vf_khz(p: &VfPoint, staged_offsets: &BTreeMap<u8, i32>) -> u32 {
     if let Some(&off) = staged_offsets.get(&p.index) {
-        if off >= 0 {
-            p.base_freq_khz.saturating_add(off as u32)
-        } else {
-            p.base_freq_khz.saturating_sub(off.unsigned_abs())
-        }
+        effective_vf_freq_khz(p.base_freq_khz, off)
     } else {
         p.effective_freq_khz
     }
@@ -150,9 +149,10 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
                             );
                             let base_mhz = p.base_freq_khz as f32 / 1000.0;
                             let raw_delta_khz = (new_mhz - base_mhz) * 1000.0;
-                            let offset_khz =
-                                ((raw_delta_khz / 12_500.0).round() * 12_500.0).round() as i32;
-                            let clamped = offset_khz.clamp(-500_000, 300_000);
+                            let step = VF_PASCAL_CLOCK_STEP_KHZ as f32;
+                            let offset_khz = ((raw_delta_khz / step).round() * step).round() as i32;
+                            let clamped =
+                                offset_khz.clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ);
                             return (
                                 event::Status::Captured,
                                 Some(Message::VfPointDragged(p.index, clamped)),

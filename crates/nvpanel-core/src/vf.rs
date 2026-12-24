@@ -1,0 +1,1022 @@
+//! Logica pura e generica da curva Tensao/Frequencia (V/F) estilo MSI Afterburner:
+//! - quantizacao no passo Pascal (`12.5 MHz` = `12_500 kHz`),
+//! - incorporacao do `core_offset_mhz` global (positivo, negativo ou zero) na
+//!   transicao `NvmlOffset -> NvApiVfCurve` sem dupla contagem,
+//! - achatamento generico `flatten_from` para qualquer par `(v_cap_mv, f_cap_khz)`,
+//! - validacao, normalizacao de jitter sub-1 MHz e estabilizacao termica de plato
+//!   compartilhadas entre `nvpanel-core`, `nvpanel-daemon` e `nvpanel-ui`.
+
+use crate::{CoreMode, VfPoint};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Limite minimo seguro de offset por ponto na curva V/F (`GPCCLK` nominal em kHz).
+pub const VF_POINT_OFFSET_MIN_KHZ: i32 = -500_000;
+
+/// Limite maximo seguro de offset por ponto na curva V/F (`GPCCLK` nominal em kHz).
+pub const VF_POINT_OFFSET_MAX_KHZ: i32 = 300_000;
+
+/// Passo nominal de clock da arquitetura NVIDIA Pascal (`12.5 MHz` em kHz).
+pub const VF_PASCAL_CLOCK_STEP_KHZ: i32 = 12_500;
+
+/// Tolerancia maxima (`1.0 MHz`) para absorver jitter de arredondamento Pascal
+/// (passos alternados de `12.5 MHz` vs `13.0 MHz` apos divisao de `GPC2CLK / 2`).
+/// Quedas reais maiores que `1_000 kHz` continuam estritamente rejeitadas.
+pub const VF_ROUNDING_SNAP_MAX_KHZ: u32 = 1_000;
+
+/// Amplitude maxima (`50 MHz`, ~4 bins Pascal) aceita para nivelar oscilacoes de
+/// drift termico do GPU Boost 3.0 dentro de um plato V/F achatado salvo.
+pub const VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ: u32 = 50_000;
+
+/// Quantidade minima de pontos contiguos na cauda para caracteriza-la como plato V/F.
+pub const VF_THERMAL_FLATLINE_MIN_POINTS: usize = 5;
+
+/// Queda minima de offset entre a ancora inicial e o ultimo ponto do plato V/F
+/// (`12 MHz`, ~1 bin Pascal), distinguindo um flatline real de um segmento plano comum.
+pub const VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ: i64 = 12_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VfCurveError {
+    #[error("curva V/F vazia; nenhum ponto disponivel para a operacao")]
+    EmptyCurve,
+    #[error("frequencia alvo invalida para achatamento da curva V/F")]
+    InvalidTargetFreq,
+    #[error(
+        "offset global {global_offset_mhz:+} MHz (quantizado {quantized_khz:+} kHz) fora da faixa permitida ({min_khz}..={max_khz} kHz)"
+    )]
+    GlobalOffsetOutOfRange {
+        global_offset_mhz: i32,
+        quantized_khz: i64,
+        min_khz: i32,
+        max_khz: i32,
+    },
+    #[error(
+        "offset do ponto V/F #{index} ({offset_khz:+} kHz) fora da faixa permitida ({min_khz}..={max_khz} kHz)"
+    )]
+    PointOffsetOutOfRange {
+        index: u8,
+        offset_khz: i64,
+        min_khz: i32,
+        max_khz: i32,
+    },
+    #[error(
+        "tensao de corte ({v_cap_mv} mV) fora da faixa suportada pela curva ({min_mv}..={max_mv} mV)"
+    )]
+    VoltageCapOutOfRange {
+        v_cap_mv: u32,
+        min_mv: u32,
+        max_mv: u32,
+    },
+    #[error(
+        "frequencia alvo ({requested_khz} kHz) inalcancavel no ponto #{index} (base {base_freq_khz} kHz, faixa alcancavel {min_reachable_khz}..={max_reachable_khz} kHz)"
+    )]
+    TargetFreqUnreachable {
+        index: u8,
+        requested_khz: u32,
+        base_freq_khz: u32,
+        min_reachable_khz: u32,
+        max_reachable_khz: u32,
+    },
+    #[error(
+        "curva V/F nao-monotonica: ponto #{index} ({freq_khz} kHz) abaixo do ponto anterior #{prev_index} ({prev_freq_khz} kHz)"
+    )]
+    NonMonotonicCurve {
+        index: u8,
+        prev_index: u8,
+        prev_freq_khz: u32,
+        freq_khz: u32,
+    },
+}
+
+/// Resultado deterministico de `flatten_from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfFlattenResult {
+    /// Mapa de offsets por ponto (kHz) pronto para `CoreMode::NvApiVfCurve`.
+    pub point_offsets_khz: BTreeMap<u8, i32>,
+    /// Indice do ponto ancora apos snap deterministico de `v_cap_mv`.
+    pub anchor_index: u8,
+    /// Tensao real (em uV) do ponto ancora selecionado.
+    pub anchor_voltage_uv: u32,
+    /// Frequencia efetiva aplicada no plato (em kHz).
+    pub cap_freq_khz: u32,
+    /// Offset global incorporado na transicao `NvmlOffset -> NvApiVfCurve` (em kHz; 0 se ja em `NvApiVfCurve`).
+    pub incorporated_global_offset_khz: i32,
+    /// Quantidade de pontos nivelados no plato (`pos >= anchor`).
+    pub flattened_point_count: usize,
+}
+
+/// Metadados de estabilizacao de plato V/F contra drift termico Pascal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfFlatlineStabilization {
+    pub offsets: BTreeMap<u8, i32>,
+    pub start_index: u8,
+    pub end_index: u8,
+    pub cap_khz: u32,
+    pub adjusted_count: usize,
+    pub max_trim_khz: u32,
+}
+
+/// Quantiza um valor em kHz para o multiplo mais proximo do passo Pascal
+/// (`12_500 kHz` = `12.5 MHz`), com arredondamento simetrico half-away-from-zero.
+pub fn quantize_pascal_khz(khz: i64) -> i64 {
+    let step = i64::from(VF_PASCAL_CLOCK_STEP_KHZ);
+    if khz >= 0 {
+        ((khz.saturating_add(step / 2)) / step).saturating_mul(step)
+    } else {
+        -(((khz.saturating_neg().saturating_add(step / 2)) / step).saturating_mul(step))
+    }
+}
+
+/// Converte uma frequencia alvo em MHz (ex.: `1850.0` ou `1987.5`) para kHz
+/// quantizados no passo Pascal (`12.5 MHz`), rejeitando valores nao-finitos,
+/// nulos, negativos ou fora de faixa razoavel.
+pub fn mhz_to_pascal_khz(freq_mhz: f64) -> Result<u32, VfCurveError> {
+    if !freq_mhz.is_finite() || freq_mhz <= 0.0 || freq_mhz > 10_000.0 {
+        return Err(VfCurveError::InvalidTargetFreq);
+    }
+    let raw_khz = (freq_mhz * 1000.0).round() as i64;
+    let quantized = quantize_pascal_khz(raw_khz);
+    if quantized <= 0 {
+        return Err(VfCurveError::InvalidTargetFreq);
+    }
+    u32::try_from(quantized).map_err(|_| VfCurveError::InvalidTargetFreq)
+}
+
+/// Calcula a frequencia efetiva (em kHz) somando `base_freq_khz + offset_khz`
+/// sem underflow ou wrap.
+pub fn effective_vf_freq_khz(base_freq_khz: u32, offset_khz: i32) -> u32 {
+    if offset_khz >= 0 {
+        base_freq_khz.saturating_add(offset_khz as u32)
+    } else {
+        base_freq_khz.saturating_sub(offset_khz.unsigned_abs())
+    }
+}
+
+fn checked_effective_freq_khz(p: &VfPoint, offset_khz: i64) -> Result<u32, VfCurveError> {
+    if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+        .contains(&offset_khz)
+    {
+        return Err(VfCurveError::PointOffsetOutOfRange {
+            index: p.index,
+            offset_khz,
+            min_khz: VF_POINT_OFFSET_MIN_KHZ,
+            max_khz: VF_POINT_OFFSET_MAX_KHZ,
+        });
+    }
+    let sum = i64::from(p.base_freq_khz) + offset_khz;
+    if sum < 0 {
+        return Err(VfCurveError::PointOffsetOutOfRange {
+            index: p.index,
+            offset_khz,
+            min_khz: VF_POINT_OFFSET_MIN_KHZ,
+            max_khz: VF_POINT_OFFSET_MAX_KHZ,
+        });
+    }
+    u32::try_from(sum).map_err(|_| VfCurveError::PointOffsetOutOfRange {
+        index: p.index,
+        offset_khz,
+        min_khz: VF_POINT_OFFSET_MIN_KHZ,
+        max_khz: VF_POINT_OFFSET_MAX_KHZ,
+    })
+}
+
+/// Valida se todos os offsets do mapa estao dentro da faixa segura
+/// `[VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ]`.
+pub fn validate_vf_point_offsets(
+    point_offsets_khz: &BTreeMap<u8, i32>,
+) -> Result<(), VfCurveError> {
+    for (&index, &offset_khz) in point_offsets_khz {
+        if !(VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ).contains(&offset_khz) {
+            return Err(VfCurveError::PointOffsetOutOfRange {
+                index,
+                offset_khz: i64::from(offset_khz),
+                min_khz: VF_POINT_OFFSET_MIN_KHZ,
+                max_khz: VF_POINT_OFFSET_MAX_KHZ,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Normaliza jitter espurio de arredondamento (ate `VF_ROUNDING_SNAP_MAX_KHZ`)
+/// exclusivamente em pontos explicitamente presentes em `point_offsets_khz`,
+/// elevando o offset para igualar `prev_freq_khz` se permanecer dentro da faixa
+/// segura. Quedas reais acima do limiar ou em pontos omitidos sao rejeitadas.
+pub fn normalize_vf_rounding_jitter(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+    clear_unmentioned: bool,
+) -> Result<BTreeMap<u8, i32>, VfCurveError> {
+    validate_vf_point_offsets(point_offsets_khz)?;
+    let mut normalized = point_offsets_khz.clone();
+    if current_points.len() < 2 {
+        return Ok(normalized);
+    }
+
+    let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
+    sorted.sort_by_key(|p| p.index);
+
+    let mut prev: Option<(u8, u32)> = None;
+    for p in sorted {
+        let mut eff = if let Some(&off) = point_offsets_khz.get(&p.index) {
+            effective_vf_freq_khz(p.base_freq_khz, off)
+        } else if clear_unmentioned {
+            p.base_freq_khz
+        } else {
+            p.effective_freq_khz
+        };
+
+        if let Some((prev_index, prev_freq_khz)) = prev {
+            if eff < prev_freq_khz {
+                let deficit_khz = prev_freq_khz - eff;
+                if deficit_khz <= VF_ROUNDING_SNAP_MAX_KHZ
+                    && point_offsets_khz.contains_key(&p.index)
+                {
+                    let adjusted_off = i64::from(prev_freq_khz) - i64::from(p.base_freq_khz);
+                    if (i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+                        .contains(&adjusted_off)
+                    {
+                        normalized.insert(p.index, adjusted_off as i32);
+                        eff = prev_freq_khz;
+                    } else {
+                        return Err(VfCurveError::NonMonotonicCurve {
+                            index: p.index,
+                            prev_index,
+                            prev_freq_khz,
+                            freq_khz: eff,
+                        });
+                    }
+                } else {
+                    return Err(VfCurveError::NonMonotonicCurve {
+                        index: p.index,
+                        prev_index,
+                        prev_freq_khz,
+                        freq_khz: eff,
+                    });
+                }
+            }
+        }
+        prev = Some((p.index, eff));
+    }
+
+    Ok(normalized)
+}
+
+/// Estabiliza um plato V/F achatado na cauda da curva contra drift termico do
+/// GPU Boost 3.0 Pascal (reaplicando perfis salvos ou `boot.toml` em temperatura
+/// diferente). Apenas reduz pontos acima de `min_eff` da cauda (nunca eleva),
+/// preservando o prefixo anterior ao ponto ancora.
+pub fn stabilize_vf_flatline_for_temp_drift(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+) -> Option<VfFlatlineStabilization> {
+    if current_points.len() < VF_THERMAL_FLATLINE_MIN_POINTS {
+        return None;
+    }
+
+    let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
+    sorted.sort_by_key(|p| p.index);
+
+    let last_pos = sorted.len() - 1;
+    let last_pt = sorted[last_pos];
+    let last_off = *point_offsets_khz.get(&last_pt.index)?;
+    let last_eff = effective_vf_freq_khz(last_pt.base_freq_khz, last_off);
+
+    let mut prev_off = last_off;
+    let mut min_eff = last_eff;
+    let mut max_eff = last_eff;
+    let mut best_start: Option<usize> = None;
+
+    for pos in (0..last_pos).rev() {
+        let p = sorted[pos];
+        let Some(&off) = point_offsets_khz.get(&p.index) else {
+            break;
+        };
+        if off < prev_off {
+            break;
+        }
+        let eff = effective_vf_freq_khz(p.base_freq_khz, off);
+        let next_min = min_eff.min(eff);
+        let next_max = max_eff.max(eff);
+        if next_max.saturating_sub(next_min) > VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ {
+            break;
+        }
+        // Somente promove `best_start` quando ha reducao real de offset logo apos,
+        // impedindo que um prefixo constante (ex.: 0..=45 em +150 MHz) engula 44..=0.
+        if off > prev_off {
+            best_start = Some(pos);
+        }
+        min_eff = next_min;
+        max_eff = next_max;
+        prev_off = off;
+    }
+
+    let start_pos = best_start?;
+    let tail = &sorted[start_pos..=last_pos];
+    if tail.len() < VF_THERMAL_FLATLINE_MIN_POINTS {
+        return None;
+    }
+    let start_off = *point_offsets_khz.get(&tail[0].index)?;
+    if i64::from(start_off) - i64::from(last_off) < VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ {
+        return None;
+    }
+
+    let mut cap_khz = u32::MAX;
+    for p in tail {
+        let off = *point_offsets_khz.get(&p.index)?;
+        cap_khz = cap_khz.min(effective_vf_freq_khz(p.base_freq_khz, off));
+    }
+
+    let mut stabilized = point_offsets_khz.clone();
+    let mut adjusted_count = 0usize;
+    let mut max_trim_khz = 0u32;
+
+    for p in tail {
+        let off = *point_offsets_khz.get(&p.index)?;
+        let eff = effective_vf_freq_khz(p.base_freq_khz, off);
+        if eff > cap_khz {
+            let adjusted_off = i64::from(cap_khz) - i64::from(p.base_freq_khz);
+            if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+                .contains(&adjusted_off)
+            {
+                return None;
+            }
+            stabilized.insert(p.index, adjusted_off as i32);
+            adjusted_count += 1;
+            max_trim_khz = max_trim_khz.max(eff - cap_khz);
+        }
+    }
+
+    if adjusted_count == 0 {
+        return None;
+    }
+
+    Some(VfFlatlineStabilization {
+        offsets: stabilized,
+        start_index: tail[0].index,
+        end_index: last_pt.index,
+        cap_khz,
+        adjusted_count,
+        max_trim_khz,
+    })
+}
+
+/// Normaliza jitter de arredondamento sub-1 MHz e, em caso de curva nao
+/// monotonica causada por drift termico em plato V/F achatado, tenta estabilizar
+/// a cauda antes de rejeitar com `NonMonotonicCurve`.
+pub fn normalize_and_stabilize_vf_offsets(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+) -> Result<BTreeMap<u8, i32>, VfCurveError> {
+    match normalize_vf_rounding_jitter(current_points, point_offsets_khz, true) {
+        Ok(offsets) => Ok(offsets),
+        Err(err @ VfCurveError::NonMonotonicCurve { .. }) => {
+            if let Some(stabilized) =
+                stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)
+            {
+                normalize_vf_rounding_jitter(current_points, &stabilized.offsets, true)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn sorted_points_by_index(points: &[VfPoint]) -> Result<Vec<&VfPoint>, VfCurveError> {
+    if points.is_empty() {
+        return Err(VfCurveError::EmptyCurve);
+    }
+    let mut sorted: Vec<&VfPoint> = points.iter().collect();
+    sorted.sort_by_key(|p| p.index);
+    Ok(sorted)
+}
+
+/// Resolve deterministicamente o indice (na curva ordenada por `index`) do ponto ancora
+/// para `v_cap_mv`: primeiro ponto com `voltage_uv >= v_cap_mv * 1000` (com fallback ao
+/// ultimo ponto quando `v_cap_mv == ceil(max_voltage_uv / 1000)` em tensao fracionaria).
+/// Rejeita `v_cap_mv` fora da faixa `[floor(min_mv), ceil(max_mv)]` da curva.
+fn resolve_anchor_position(sorted: &[&VfPoint], v_cap_mv: u32) -> Result<usize, VfCurveError> {
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
+        return Err(VfCurveError::EmptyCurve);
+    };
+    let mut min_uv = first.voltage_uv;
+    let mut max_uv = last.voltage_uv;
+    for p in sorted {
+        min_uv = min_uv.min(p.voltage_uv);
+        max_uv = max_uv.max(p.voltage_uv);
+    }
+    let min_mv = min_uv / 1_000;
+    let max_mv = max_uv.div_ceil(1_000);
+    if v_cap_mv < min_mv || v_cap_mv > max_mv {
+        return Err(VfCurveError::VoltageCapOutOfRange {
+            v_cap_mv,
+            min_mv,
+            max_mv,
+        });
+    }
+
+    let v_cap_uv = v_cap_mv.saturating_mul(1_000);
+    if let Some(pos) = sorted.iter().position(|p| p.voltage_uv >= v_cap_uv) {
+        Ok(pos)
+    } else {
+        Ok(sorted.len() - 1)
+    }
+}
+
+/// Retorna o ponto ancora selecionado pelo snap deterministico de `v_cap_mv`.
+pub fn find_vf_anchor_point(points: &[VfPoint], v_cap_mv: u32) -> Result<VfPoint, VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    Ok(*sorted[pos])
+}
+
+/// Calcula a faixa `(min_cap_khz, max_cap_khz)` de frequencias de plato alcancaveis
+/// para todos os pontos a partir da ancora de `v_cap_mv` respeitando
+/// `[VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ]`.
+pub fn reachable_vf_cap_range_khz(
+    points: &[VfPoint],
+    v_cap_mv: u32,
+) -> Result<(u32, u32), VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    let mut min_cap = 0u32;
+    let mut max_cap = u32::MAX;
+    for p in &sorted[anchor_pos..] {
+        let p_min = p
+            .base_freq_khz
+            .saturating_sub(VF_POINT_OFFSET_MIN_KHZ.unsigned_abs());
+        let p_max = p
+            .base_freq_khz
+            .saturating_add(VF_POINT_OFFSET_MAX_KHZ as u32);
+        min_cap = min_cap.max(p_min);
+        max_cap = max_cap.min(p_max);
+    }
+    Ok((min_cap, max_cap))
+}
+
+/// Incorpora `global_core_offset_mhz` nos `point_offsets_khz` ao sair de
+/// `CoreMode::NvmlOffset` para `CoreMode::NvApiVfCurve` (respeitando quantizacao
+/// Pascal `12.5 MHz` e limites `VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ`).
+///
+/// - Em `CoreMode::NvApiVfCurve` (ou quando `global_core_offset_mhz == 0`), NAO
+///   duplica nem soma o offset global; preserva apenas os offsets existentes.
+/// - Suporta offset global positivo, negativo ou zero.
+///
+/// Retorna `(point_offsets_khz, incorporated_global_offset_khz)`.
+pub fn incorporate_global_core_offset(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+) -> Result<(BTreeMap<u8, i32>, i32), VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    validate_vf_point_offsets(existing_offsets_khz)?;
+
+    if current_mode == CoreMode::NvApiVfCurve || global_core_offset_mhz == 0 {
+        let mut out = BTreeMap::new();
+        for p in &sorted {
+            let off = if current_mode == CoreMode::NvApiVfCurve {
+                existing_offsets_khz
+                    .get(&p.index)
+                    .copied()
+                    .unwrap_or(p.offset_khz)
+            } else {
+                existing_offsets_khz.get(&p.index).copied().unwrap_or(0)
+            };
+            let _ = checked_effective_freq_khz(p, i64::from(off))?;
+            if off != 0 || existing_offsets_khz.contains_key(&p.index) {
+                out.insert(p.index, off);
+            }
+        }
+        return Ok((out, 0));
+    }
+
+    let raw_global_khz = i64::from(global_core_offset_mhz).saturating_mul(1_000);
+    let quantized_global_khz = quantize_pascal_khz(raw_global_khz);
+    if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+        .contains(&quantized_global_khz)
+    {
+        return Err(VfCurveError::GlobalOffsetOutOfRange {
+            global_offset_mhz: global_core_offset_mhz,
+            quantized_khz: quantized_global_khz,
+            min_khz: VF_POINT_OFFSET_MIN_KHZ,
+            max_khz: VF_POINT_OFFSET_MAX_KHZ,
+        });
+    }
+
+    let mut out = BTreeMap::new();
+    for p in &sorted {
+        let existing_off = existing_offsets_khz.get(&p.index).copied().unwrap_or(0);
+        let merged_off = i64::from(existing_off) + quantized_global_khz;
+        let _ = checked_effective_freq_khz(p, merged_off)?;
+        out.insert(p.index, merged_off as i32);
+    }
+
+    Ok((out, quantized_global_khz as i32))
+}
+
+/// Achatamento generico da curva V/F (fluxo MSI Afterburner OC + Undervolt) para
+/// qualquer par `(v_cap_mv, f_cap_khz)` valido e qualquer `global_core_offset_mhz`.
+///
+/// Regras:
+/// - `v_cap_mv`: resolve deterministicamente para o primeiro ponto com
+///   `voltage_uv >= v_cap_mv * 1000` (rejeitando valores fora da faixa da curva).
+/// - `global_core_offset_mhz`: quando `current_mode == CoreMode::NvmlOffset`, e
+///   incorporado (quantizado em `12.5 MHz`) em todos os pontos antes do achatamento;
+///   quando `current_mode == CoreMode::NvApiVfCurve`, nunca e duplicado.
+/// - Pontos com `voltage_uv < anchor.voltage_uv`: preservam o offset efetivo base
+///   + edicoes existentes (validando monotonicidade com tolerancia de jitter sub-1 MHz).
+/// - Ponto ancora e todos os pontos com `voltage_uv >= anchor.voltage_uv`: nivelados
+///   em `f_cap_khz` (quantizado em `12.5 MHz` quando explicitado; ou frequencia efetiva
+///   do ponto ancora quando `f_cap_khz == None`), retornando erro explicito se algum
+///   ponto violar `[VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ]` ou monotonicidade.
+pub fn flatten_from(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    v_cap_mv: u32,
+    f_cap_khz: Option<u32>,
+) -> Result<VfFlattenResult, VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    let anchor = sorted[anchor_pos];
+
+    let (mut working_offsets, incorporated_global_offset_khz) = incorporate_global_core_offset(
+        points,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+    )?;
+
+    // 1. Valida prefixo estritamente abaixo da ancora preservando offsets efetivos
+    //    e aplicando apenas snap de jitter sub-1 MHz consistente com o daemon.
+    let mut prev_prefix: Option<(u8, u32)> = None;
+    for p in &sorted[..anchor_pos] {
+        let mut off = working_offsets.get(&p.index).copied().unwrap_or(0);
+        let mut eff = checked_effective_freq_khz(p, i64::from(off))?;
+
+        if let Some((prev_index, prev_freq_khz)) = prev_prefix {
+            if eff < prev_freq_khz {
+                let deficit = prev_freq_khz - eff;
+                if deficit <= VF_ROUNDING_SNAP_MAX_KHZ && working_offsets.contains_key(&p.index) {
+                    let adjusted = i64::from(prev_freq_khz) - i64::from(p.base_freq_khz);
+                    let _ = checked_effective_freq_khz(p, adjusted)?;
+                    off = adjusted as i32;
+                    eff = prev_freq_khz;
+                    working_offsets.insert(p.index, off);
+                } else {
+                    return Err(VfCurveError::NonMonotonicCurve {
+                        index: p.index,
+                        prev_index,
+                        prev_freq_khz,
+                        freq_khz: eff,
+                    });
+                }
+            }
+        }
+        prev_prefix = Some((p.index, eff));
+    }
+
+    // 2. Determina a frequencia alvo do plato (`cap_khz`).
+    let mut cap_khz = match f_cap_khz {
+        Some(0) => return Err(VfCurveError::InvalidTargetFreq),
+        Some(raw_khz) => {
+            let quantized = quantize_pascal_khz(i64::from(raw_khz));
+            if quantized <= 0 {
+                return Err(VfCurveError::InvalidTargetFreq);
+            }
+            u32::try_from(quantized).map_err(|_| VfCurveError::InvalidTargetFreq)?
+        }
+        None => {
+            let anchor_off = working_offsets.get(&anchor.index).copied().unwrap_or(0);
+            let anchor_eff = checked_effective_freq_khz(anchor, i64::from(anchor_off))?;
+            if let Some((_, prev_freq_khz)) = prev_prefix {
+                anchor_eff.max(prev_freq_khz)
+            } else {
+                anchor_eff
+            }
+        }
+    };
+
+    if let Some((prev_index, prev_freq_khz)) = prev_prefix {
+        if cap_khz < prev_freq_khz {
+            if prev_freq_khz - cap_khz <= VF_ROUNDING_SNAP_MAX_KHZ {
+                cap_khz = prev_freq_khz;
+            } else {
+                return Err(VfCurveError::NonMonotonicCurve {
+                    index: anchor.index,
+                    prev_index,
+                    prev_freq_khz,
+                    freq_khz: cap_khz,
+                });
+            }
+        }
+    }
+
+    // 3. Monta o mapa final: preserva prefixo e nivela ancora + cauda em `cap_khz`.
+    let mut result_offsets = BTreeMap::new();
+    for p in &sorted[..anchor_pos] {
+        let off = working_offsets.get(&p.index).copied().unwrap_or(0);
+        if off != 0 || existing_offsets_khz.contains_key(&p.index) || p.offset_khz != 0 {
+            result_offsets.insert(p.index, off);
+        }
+    }
+
+    let tail = &sorted[anchor_pos..];
+    for p in tail {
+        let needed_off = i64::from(cap_khz) - i64::from(p.base_freq_khz);
+        if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+            .contains(&needed_off)
+        {
+            return Err(VfCurveError::TargetFreqUnreachable {
+                index: p.index,
+                requested_khz: cap_khz,
+                base_freq_khz: p.base_freq_khz,
+                min_reachable_khz: p
+                    .base_freq_khz
+                    .saturating_sub(VF_POINT_OFFSET_MIN_KHZ.unsigned_abs()),
+                max_reachable_khz: p
+                    .base_freq_khz
+                    .saturating_add(VF_POINT_OFFSET_MAX_KHZ as u32),
+            });
+        }
+        result_offsets.insert(p.index, needed_off as i32);
+    }
+
+    // 4. Autoverificacao usando a mesma regra canonica de normalizacao do daemon.
+    let validated_offsets = normalize_and_stabilize_vf_offsets(points, &result_offsets)?;
+
+    Ok(VfFlattenResult {
+        point_offsets_khz: validated_offsets,
+        anchor_index: anchor.index,
+        anchor_voltage_uv: anchor.voltage_uv,
+        cap_freq_khz: cap_khz,
+        incorporated_global_offset_khz,
+        flattened_point_count: tail.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pascal_curve() -> Vec<VfPoint> {
+        // Curva sintetica fiel ao dominio GP106 Pascal (800..=1050 mV, passo 25 mV)
+        let rows = [
+            (0u8, 800_000u32, 1_550_000u32),
+            (1, 825_000, 1_600_000),
+            (2, 850_000, 1_650_000),
+            (3, 875_000, 1_700_000),
+            (4, 900_000, 1_750_000),
+            (5, 925_000, 1_800_000),
+            (6, 950_000, 1_850_000),
+            (7, 975_000, 1_900_000),
+            (8, 1_000_000, 1_950_000),
+            (9, 1_025_000, 2_000_000),
+            (10, 1_050_000, 2_050_000),
+        ];
+        rows.into_iter()
+            .map(|(index, voltage_uv, base_freq_khz)| VfPoint {
+                index,
+                voltage_uv,
+                base_freq_khz,
+                effective_freq_khz: base_freq_khz,
+                offset_khz: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quantize_pascal_and_mhz_conversion_handle_steps_and_edges() {
+        assert_eq!(quantize_pascal_khz(0), 0);
+        assert_eq!(quantize_pascal_khz(150_000), 150_000);
+        assert_eq!(quantize_pascal_khz(-100_000), -100_000);
+        assert_eq!(quantize_pascal_khz(140_000), 137_500);
+        assert_eq!(quantize_pascal_khz(-140_000), -137_500);
+        assert_eq!(quantize_pascal_khz(6_250), 12_500);
+        assert_eq!(quantize_pascal_khz(-6_250), -12_500);
+
+        assert_eq!(mhz_to_pascal_khz(1850.0).unwrap(), 1_850_000);
+        assert_eq!(mhz_to_pascal_khz(1987.5).unwrap(), 1_987_500);
+        assert_eq!(mhz_to_pascal_khz(1905.0).unwrap(), 1_900_000);
+        assert!(matches!(
+            mhz_to_pascal_khz(0.0),
+            Err(VfCurveError::InvalidTargetFreq)
+        ));
+        assert!(matches!(
+            mhz_to_pascal_khz(-50.0),
+            Err(VfCurveError::InvalidTargetFreq)
+        ));
+        assert!(matches!(
+            mhz_to_pascal_khz(f64::NAN),
+            Err(VfCurveError::InvalidTargetFreq)
+        ));
+    }
+
+    #[test]
+    fn flatten_from_900mv_as_common_case_with_zero_offset() {
+        let curve = sample_pascal_curve();
+        let res = flatten_from(&curve, &BTreeMap::new(), CoreMode::NvmlOffset, 0, 900, None)
+            .expect("flatten em 900 mV deve funcionar como caso comum");
+
+        assert_eq!(res.anchor_index, 4);
+        assert_eq!(res.anchor_voltage_uv, 900_000);
+        assert_eq!(res.cap_freq_khz, 1_750_000);
+        assert_eq!(res.incorporated_global_offset_khz, 0);
+        assert_eq!(res.flattened_point_count, 7);
+
+        // Pontos < 900 mV permanecem stock (omitidos por serem 0)
+        for idx in 0..4u8 {
+            assert!(!res.point_offsets_khz.contains_key(&idx));
+        }
+        // Ancora e cauda nivelados exatamente em 1750 MHz
+        for p in &curve[4..] {
+            let off = res.point_offsets_khz[&p.index];
+            assert_eq!(effective_vf_freq_khz(p.base_freq_khz, off), 1_750_000);
+        }
+    }
+
+    #[test]
+    fn flatten_from_arbitrary_pairs_875mv_1850mhz_and_950mv_1987_5mhz() {
+        let curve = sample_pascal_curve();
+
+        // Caso (875 mV, 1850 MHz) com OC global +150 MHz incorporado
+        let res_a = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            875,
+            Some(mhz_to_pascal_khz(1850.0).unwrap()),
+        )
+        .expect("flatten em (875 mV, 1850 MHz) com +150 MHz");
+        assert_eq!(res_a.anchor_index, 3);
+        assert_eq!(res_a.cap_freq_khz, 1_850_000);
+        assert_eq!(res_a.incorporated_global_offset_khz, 150_000);
+        for p in &curve[..3] {
+            assert_eq!(res_a.point_offsets_khz[&p.index], 150_000);
+            assert_eq!(
+                effective_vf_freq_khz(p.base_freq_khz, res_a.point_offsets_khz[&p.index]),
+                p.base_freq_khz + 150_000
+            );
+        }
+        for p in &curve[3..] {
+            assert_eq!(
+                effective_vf_freq_khz(p.base_freq_khz, res_a.point_offsets_khz[&p.index]),
+                1_850_000
+            );
+        }
+
+        // Caso (950 mV, 1987.5 MHz) com OC global +100 MHz incorporado
+        let res_b = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            100,
+            950,
+            Some(mhz_to_pascal_khz(1987.5).unwrap()),
+        )
+        .expect("flatten em (950 mV, 1987.5 MHz) com +100 MHz");
+        assert_eq!(res_b.anchor_index, 6);
+        assert_eq!(res_b.cap_freq_khz, 1_987_500);
+        assert_eq!(res_b.incorporated_global_offset_khz, 100_000);
+        for p in &curve[..6] {
+            assert_eq!(res_b.point_offsets_khz[&p.index], 100_000);
+        }
+        for p in &curve[6..] {
+            assert_eq!(
+                effective_vf_freq_khz(p.base_freq_khz, res_b.point_offsets_khz[&p.index]),
+                1_987_500
+            );
+        }
+        assert_eq!(res_b.point_offsets_khz[&6], 137_500);
+        assert_eq!(res_b.point_offsets_khz[&10], -62_500);
+    }
+
+    #[test]
+    fn flatten_from_incorporates_positive_negative_and_zero_global_offsets() {
+        let curve = sample_pascal_curve();
+
+        // Positivo +150 MHz sem f_cap explicito -> preserva +150 MHz abaixo da ancora e ancora +150 MHz
+        let pos = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            900,
+            None,
+        )
+        .expect("+150 MHz");
+        assert_eq!(pos.incorporated_global_offset_khz, 150_000);
+        assert_eq!(pos.cap_freq_khz, 1_900_000);
+        assert_eq!(pos.point_offsets_khz[&0], 150_000);
+        assert_eq!(pos.point_offsets_khz[&4], 150_000);
+        assert_eq!(pos.point_offsets_khz[&10], -150_000);
+
+        // Negativo -100 MHz sem f_cap explicito -> preserva -100 MHz abaixo da ancora e plato em base-100
+        let neg = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            -100,
+            900,
+            None,
+        )
+        .expect("-100 MHz");
+        assert_eq!(neg.incorporated_global_offset_khz, -100_000);
+        assert_eq!(neg.cap_freq_khz, 1_650_000);
+        assert_eq!(neg.point_offsets_khz[&0], -100_000);
+        assert_eq!(neg.point_offsets_khz[&4], -100_000);
+        assert_eq!(neg.point_offsets_khz[&10], -400_000);
+
+        // Zero MHz
+        let zero = flatten_from(&curve, &BTreeMap::new(), CoreMode::NvmlOffset, 0, 900, None)
+            .expect("0 MHz");
+        assert_eq!(zero.incorporated_global_offset_khz, 0);
+        assert_eq!(zero.cap_freq_khz, 1_750_000);
+    }
+
+    #[test]
+    fn reflatten_in_nvapi_vf_curve_mode_never_double_counts_offset() {
+        let mut curve = sample_pascal_curve();
+        // Primeiro achatamento vindo de NvmlOffset (+150 MHz) em 925 mV
+        let first = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            925,
+            None,
+        )
+        .expect("primeiro flatten");
+        assert_eq!(first.point_offsets_khz[&0], 150_000);
+        assert_eq!(first.cap_freq_khz, 1_950_000);
+
+        // Simula curva ja ativa no hardware em modo NvApiVfCurve
+        for p in &mut curve {
+            let off = first.point_offsets_khz.get(&p.index).copied().unwrap_or(0);
+            p.offset_khz = off;
+            p.effective_freq_khz = effective_vf_freq_khz(p.base_freq_khz, off);
+        }
+
+        // Re-achatamento em 875 mV ja em NvApiVfCurve (mesmo se chamador passasse global != 0, nao duplica)
+        let second = flatten_from(
+            &curve,
+            &first.point_offsets_khz,
+            CoreMode::NvApiVfCurve,
+            150,
+            875,
+            None,
+        )
+        .expect("re-flatten em NvApiVfCurve");
+
+        assert_eq!(second.incorporated_global_offset_khz, 0);
+        assert_eq!(
+            second.point_offsets_khz[&0], 150_000,
+            "nao pode duplicar para +300 MHz"
+        );
+        assert_eq!(second.point_offsets_khz[&2], 150_000);
+        assert_eq!(second.cap_freq_khz, 1_850_000);
+        assert_eq!(second.point_offsets_khz[&3], 150_000);
+        assert_eq!(second.point_offsets_khz[&10], -200_000);
+    }
+
+    #[test]
+    fn flatten_from_handles_v_cap_between_points_and_out_of_range() {
+        let curve = sample_pascal_curve();
+
+        // 885 mV fica entre 875 mV (#3) e 900 mV (#4) -> snap deterministico para #4 (900 mV)
+        let snapped = flatten_from(&curve, &BTreeMap::new(), CoreMode::NvmlOffset, 0, 885, None)
+            .expect("v_cap entre dois pontos deve fazer snap deterministico");
+        assert_eq!(snapped.anchor_index, 4);
+        assert_eq!(snapped.anchor_voltage_uv, 900_000);
+
+        // Abaixo do minimo (800 mV) -> erro explicito
+        let low = flatten_from(&curve, &BTreeMap::new(), CoreMode::NvmlOffset, 0, 750, None);
+        assert!(matches!(
+            low,
+            Err(VfCurveError::VoltageCapOutOfRange {
+                v_cap_mv: 750,
+                min_mv: 800,
+                max_mv: 1050,
+            })
+        ));
+
+        // Acima do maximo (1050 mV) -> erro explicito
+        let high = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            1100,
+            None,
+        );
+        assert!(matches!(
+            high,
+            Err(VfCurveError::VoltageCapOutOfRange {
+                v_cap_mv: 1100,
+                min_mv: 800,
+                max_mv: 1050,
+            })
+        ));
+    }
+
+    #[test]
+    fn flatten_from_rejects_empty_curve_unreachable_f_cap_and_non_monotonic_cap() {
+        // Curva vazia
+        assert!(matches!(
+            flatten_from(&[], &BTreeMap::new(), CoreMode::NvmlOffset, 0, 900, None),
+            Err(VfCurveError::EmptyCurve)
+        ));
+
+        let curve = sample_pascal_curve();
+
+        // f_cap muito alto (2200 MHz no ponto #4 base 1750 MHz exigiria +450 MHz > +300 MHz max)
+        let too_high = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            900,
+            Some(2_200_000),
+        );
+        assert!(matches!(
+            too_high,
+            Err(VfCurveError::TargetFreqUnreachable { index: 4, .. })
+        ));
+
+        // f_cap muito baixo (1500 MHz no ponto #10 base 2050 MHz exigiria -550 MHz < -500 MHz min)
+        let too_low = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            800,
+            Some(1_500_000),
+        );
+        assert!(matches!(
+            too_low,
+            Err(VfCurveError::TargetFreqUnreachable { index: 10, .. })
+        ));
+
+        // Offset global fora da faixa permitida por ponto (+350 MHz > +300 MHz)
+        let bad_global = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            350,
+            900,
+            None,
+        );
+        assert!(matches!(
+            bad_global,
+            Err(VfCurveError::GlobalOffsetOutOfRange {
+                global_offset_mhz: 350,
+                ..
+            })
+        ));
+
+        // f_cap abaixo da frequencia do ponto imediatamente anterior a ancora -> erro de monotonia
+        let below_prefix = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            900,
+            Some(1_800_000), // #3 (875 mV) esta em 1700 + 150 = 1850 MHz > 1800 MHz
+        );
+        assert!(matches!(
+            below_prefix,
+            Err(VfCurveError::NonMonotonicCurve {
+                index: 4,
+                prev_index: 3,
+                prev_freq_khz: 1_850_000,
+                freq_khz: 1_800_000,
+            })
+        ));
+    }
+
+    #[test]
+    fn reachable_cap_range_and_daemon_normalization_stay_consistent() {
+        let curve = sample_pascal_curve();
+        let (min_cap, max_cap) = reachable_vf_cap_range_khz(&curve, 875).unwrap();
+        // #10 base 2050 - 500 = 1550 MHz; #3 base 1700 + 300 = 2000 MHz
+        assert_eq!(min_cap, 1_550_000);
+        assert_eq!(max_cap, 2_000_000);
+
+        let flattened = flatten_from(
+            &curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            875,
+            Some(1_850_000),
+        )
+        .unwrap();
+        let normalized =
+            normalize_and_stabilize_vf_offsets(&curve, &flattened.point_offsets_khz).unwrap();
+        assert_eq!(normalized, flattened.point_offsets_khz);
+    }
+}

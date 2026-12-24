@@ -79,6 +79,14 @@ pub enum Message {
     VfPointDragged(u8, i32),
     VfPointStepDeltaKhz(i32),
     VfShiftAllKhz(i32),
+    VfCapMvInputChanged(String),
+    VfCapMhzInputChanged(String),
+    VfFillCapFromSelected,
+    VfFlattenFrom {
+        v_cap_mv: u32,
+        f_cap_khz: Option<u32>,
+    },
+    VfFlattenConfigured,
     VfFlattenFrom900Mv,
     VfResetCurve,
 

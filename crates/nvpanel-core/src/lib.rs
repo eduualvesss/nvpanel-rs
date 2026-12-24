@@ -7,6 +7,7 @@ pub mod cvt;
 pub mod dbus_contract;
 pub mod logs;
 pub mod recovery;
+pub mod vf;
 
 pub use cvt::{
     compute_cvt_timing, max_cvt_refresh_mhz_for_limits, parse_decimal_to_milli, parse_hz_to_mhz,
@@ -16,6 +17,15 @@ pub use logs::{LogRingBuffer, DEFAULT_LOG_CAPACITY};
 pub use recovery::{
     bootloader_recovery_guide, bootloader_recovery_sections, bootloader_recovery_summary,
     RecoveryGuideSection,
+};
+pub use vf::{
+    effective_vf_freq_khz, find_vf_anchor_point, flatten_from, incorporate_global_core_offset,
+    mhz_to_pascal_khz, normalize_and_stabilize_vf_offsets, normalize_vf_rounding_jitter,
+    quantize_pascal_khz, reachable_vf_cap_range_khz, stabilize_vf_flatline_for_temp_drift,
+    validate_vf_point_offsets, VfCurveError, VfFlatlineStabilization, VfFlattenResult,
+    VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
+    VF_ROUNDING_SNAP_MAX_KHZ, VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ,
+    VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ, VF_THERMAL_FLATLINE_MIN_POINTS,
 };
 
 pub mod dbus {

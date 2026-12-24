@@ -2,11 +2,10 @@
 //! atomico e controlador deterministico de curva de ventoinha.
 
 use crate::hw::backend::{GpuBackend, GpuLimits, HwError};
-use crate::hw::nvapi::{
-    NvApiError, VfCurveReading, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
-    VF_WRITE_VALIDATED,
+use crate::hw::nvapi::{NvApiError, VfCurveReading, VF_WRITE_VALIDATED};
+use nvpanel_core::{
+    CoreMode, FanCurveConfig, FanMode, GpuProfile, GpuTelemetry, VfCurveError, VfPoint,
 };
-use nvpanel_core::{CoreMode, FanCurveConfig, FanMode, GpuProfile, GpuTelemetry, VfPoint};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -24,22 +23,6 @@ pub const WORKER_QUEUE_CAPACITY: usize = 64;
 /// Numero consecutivo de erros na leitura de temperatura antes de acionar
 /// fail-safe de ventoinha (100% ou devolucao ao automatico do driver).
 pub const FAN_LOOP_TEMP_ERROR_THRESHOLD: u8 = 3;
-
-/// Tolerancia maxima (1.0 MHz) para absorver jitter de arredondamento Pascal
-/// (passos alternados de 12.5 MHz vs 13.0 MHz apos divisao de `GPC2CLK / 2`).
-/// Quedas reais maiores que 1_000 kHz continuam estritamente rejeitadas.
-pub(crate) const VF_ROUNDING_SNAP_MAX_KHZ: u32 = 1_000;
-
-/// Amplitude maxima (50 MHz, ~4 bins Pascal) aceita para nivelar oscilacoes de
-/// drift termico do GPU Boost 3.0 dentro de um plato V/F achatado salvo.
-pub(crate) const VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ: u32 = 50_000;
-
-/// Quantidade minima de pontos contiguos na cauda para caracteriza-la como plato V/F.
-pub(crate) const VF_THERMAL_FLATLINE_MIN_POINTS: usize = 5;
-
-/// Queda minima de offset entre a ancora inicial e o ultimo ponto do plato V/F
-/// (12 MHz, ~1 bin Pascal), distinguindo um flatline real de um segmento plano comum.
-pub(crate) const VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ: i64 = 12_000;
 
 enum WorkerCommand {
     ReadTelemetry {
@@ -457,6 +440,7 @@ fn apply_vf_curve_atomic<B: GpuBackend>(
     backend: &mut B,
     point_offsets_khz: &BTreeMap<u8, i32>,
 ) -> Result<(), HwError> {
+    validate_vf_point_offsets(point_offsets_khz)?;
     let snap = backend.snapshot()?;
     let cleared_nvml = snap.core_offset_mhz != 0;
     if cleared_nvml {
@@ -521,20 +505,38 @@ fn map_nvapi_rollback_err(err: HwError) -> HwError {
     }
 }
 
+fn map_vf_curve_err(err: VfCurveError) -> HwError {
+    match err {
+        VfCurveError::PointOffsetOutOfRange {
+            index,
+            offset_khz,
+            min_khz,
+            max_khz,
+        } => HwError::NvApi(NvApiError::OffsetOutOfRange {
+            index,
+            offset_khz: offset_khz.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            min_khz,
+            max_khz,
+        }),
+        VfCurveError::NonMonotonicCurve {
+            index,
+            prev_index,
+            prev_freq_khz,
+            freq_khz,
+        } => HwError::NonMonotonicVfCurve {
+            index,
+            prev_index,
+            prev_freq_khz,
+            freq_khz,
+        },
+        other => HwError::Nvml(other.to_string()),
+    }
+}
+
 pub(crate) fn validate_vf_point_offsets(
     point_offsets_khz: &BTreeMap<u8, i32>,
 ) -> Result<(), HwError> {
-    for (&index, &offset_khz) in point_offsets_khz {
-        if !(VF_POINT_OFFSET_MIN_KHZ..=VF_POINT_OFFSET_MAX_KHZ).contains(&offset_khz) {
-            return Err(HwError::NvApi(NvApiError::OffsetOutOfRange {
-                index,
-                offset_khz,
-                min_khz: VF_POINT_OFFSET_MIN_KHZ,
-                max_khz: VF_POINT_OFFSET_MAX_KHZ,
-            }));
-        }
-    }
-    Ok(())
+    nvpanel_core::validate_vf_point_offsets(point_offsets_khz).map_err(map_vf_curve_err)
 }
 
 /// Normaliza jitter espurio de arredondamento (ate `VF_ROUNDING_SNAP_MAX_KHZ`)
@@ -546,80 +548,27 @@ pub(crate) fn normalize_vf_rounding_jitter(
     point_offsets_khz: &BTreeMap<u8, i32>,
     clear_unmentioned: bool,
 ) -> Result<BTreeMap<u8, i32>, HwError> {
-    validate_vf_point_offsets(point_offsets_khz)?;
-    let mut normalized = point_offsets_khz.clone();
-    if current_points.len() < 2 {
-        return Ok(normalized);
-    }
+    let normalized = nvpanel_core::normalize_vf_rounding_jitter(
+        current_points,
+        point_offsets_khz,
+        clear_unmentioned,
+    )
+    .map_err(map_vf_curve_err)?;
 
-    let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
-    sorted.sort_by_key(|p| p.index);
-
-    let mut prev: Option<(u8, u32)> = None;
-    for p in sorted {
-        let mut eff = if let Some(&off) = point_offsets_khz.get(&p.index) {
-            if off >= 0 {
-                p.base_freq_khz.saturating_add(off as u32)
-            } else {
-                p.base_freq_khz.saturating_sub(off.unsigned_abs())
-            }
-        } else if clear_unmentioned {
-            p.base_freq_khz
-        } else {
-            p.effective_freq_khz
-        };
-
-        if let Some((prev_index, prev_freq_khz)) = prev {
-            if eff < prev_freq_khz {
-                let deficit_khz = prev_freq_khz - eff;
-                if deficit_khz <= VF_ROUNDING_SNAP_MAX_KHZ
-                    && point_offsets_khz.contains_key(&p.index)
-                {
-                    let adjusted_off = i64::from(prev_freq_khz) - i64::from(p.base_freq_khz);
-                    if (i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
-                        .contains(&adjusted_off)
-                    {
-                        debug!(
-                            index = p.index,
-                            prev_index,
-                            prev_freq_khz,
-                            raw_freq_khz = eff,
-                            deficit_khz,
-                            adjusted_offset_khz = adjusted_off,
-                            "ajustando jitter de arredondamento V/F sub-1 MHz para manter monotonia"
-                        );
-                        normalized.insert(p.index, adjusted_off as i32);
-                        eff = prev_freq_khz;
-                    } else {
-                        return Err(HwError::NonMonotonicVfCurve {
-                            index: p.index,
-                            prev_index,
-                            prev_freq_khz,
-                            freq_khz: eff,
-                        });
-                    }
-                } else {
-                    return Err(HwError::NonMonotonicVfCurve {
-                        index: p.index,
-                        prev_index,
-                        prev_freq_khz,
-                        freq_khz: eff,
-                    });
-                }
-            }
+    for (&index, &adjusted_offset_khz) in &normalized {
+        if point_offsets_khz.get(&index).copied() != Some(adjusted_offset_khz) {
+            let raw_offset_khz = point_offsets_khz.get(&index).copied().unwrap_or(0);
+            debug!(
+                index,
+                raw_offset_khz,
+                adjusted_offset_khz,
+                delta_khz = i64::from(adjusted_offset_khz) - i64::from(raw_offset_khz),
+                "ajustando jitter de arredondamento V/F sub-1 MHz para manter monotonia"
+            );
         }
-        prev = Some((p.index, eff));
     }
 
     Ok(normalized)
-}
-
-fn effective_freq_khz(base_freq_khz: u32, offset_khz: i32) -> u32 {
-    if offset_khz >= 0 {
-        base_freq_khz.saturating_add(offset_khz as u32)
-    } else {
-        base_freq_khz.saturating_sub(offset_khz.unsigned_abs())
-    }
 }
 
 /// Estabiliza um plato V/F achatado na cauda da curva contra drift termico do
@@ -630,97 +579,19 @@ fn stabilize_vf_flatline_for_temp_drift(
     current_points: &[VfPoint],
     point_offsets_khz: &BTreeMap<u8, i32>,
 ) -> Option<BTreeMap<u8, i32>> {
-    if current_points.len() < VF_THERMAL_FLATLINE_MIN_POINTS {
-        return None;
-    }
-
-    let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
-    sorted.sort_by_key(|p| p.index);
-
-    let last_pos = sorted.len() - 1;
-    let last_pt = sorted[last_pos];
-    let last_off = *point_offsets_khz.get(&last_pt.index)?;
-    let last_eff = effective_freq_khz(last_pt.base_freq_khz, last_off);
-
-    let mut prev_off = last_off;
-    let mut min_eff = last_eff;
-    let mut max_eff = last_eff;
-    let mut best_start: Option<usize> = None;
-
-    for pos in (0..last_pos).rev() {
-        let p = sorted[pos];
-        let Some(&off) = point_offsets_khz.get(&p.index) else {
-            break;
-        };
-        if off < prev_off {
-            break;
-        }
-        let eff = effective_freq_khz(p.base_freq_khz, off);
-        let next_min = min_eff.min(eff);
-        let next_max = max_eff.max(eff);
-        if next_max.saturating_sub(next_min) > VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ {
-            break;
-        }
-        // Somente promove `best_start` quando ha reducao real de offset logo apos,
-        // impedindo que um prefixo constante (ex.: 0..=45 em +12_500) engula 44..=0.
-        if off > prev_off {
-            best_start = Some(pos);
-        }
-        min_eff = next_min;
-        max_eff = next_max;
-        prev_off = off;
-    }
-
-    let start_pos = best_start?;
-    let tail = &sorted[start_pos..=last_pos];
-    if tail.len() < VF_THERMAL_FLATLINE_MIN_POINTS {
-        return None;
-    }
-    let start_off = *point_offsets_khz.get(&tail[0].index)?;
-    if i64::from(start_off) - i64::from(last_off) < VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ {
-        return None;
-    }
-
-    let mut cap_khz = u32::MAX;
-    for p in tail {
-        let off = *point_offsets_khz.get(&p.index)?;
-        cap_khz = cap_khz.min(effective_freq_khz(p.base_freq_khz, off));
-    }
-
-    let mut stabilized = point_offsets_khz.clone();
-    let mut adjusted_count = 0usize;
-    let mut max_trim_khz = 0u32;
-
-    for p in tail {
-        let off = *point_offsets_khz.get(&p.index)?;
-        let eff = effective_freq_khz(p.base_freq_khz, off);
-        if eff > cap_khz {
-            let adjusted_off = i64::from(cap_khz) - i64::from(p.base_freq_khz);
-            if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
-                .contains(&adjusted_off)
-            {
-                return None;
-            }
-            stabilized.insert(p.index, adjusted_off as i32);
-            adjusted_count += 1;
-            max_trim_khz = max_trim_khz.max(eff - cap_khz);
-        }
-    }
-
-    if adjusted_count == 0 {
-        return None;
-    }
+    let stabilized =
+        nvpanel_core::stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)?;
 
     info!(
-        start = tail[0].index,
-        end = last_pt.index,
-        cap_khz,
-        adjusted_count,
-        max_trim_khz,
+        start = stabilized.start_index,
+        end = stabilized.end_index,
+        cap_khz = stabilized.cap_khz,
+        adjusted_count = stabilized.adjusted_count,
+        max_trim_khz = stabilized.max_trim_khz,
         "plato V/F estabilizado contra drift termico Pascal"
     );
 
-    Some(stabilized)
+    Some(stabilized.offsets)
 }
 
 /// Normaliza jitter de arredondamento sub-1 MHz e, em caso de curva nao
@@ -763,11 +634,7 @@ pub fn validate_vf_curve_application(
     let mut prev: Option<(u8, u32)> = None;
     for p in sorted {
         let eff = if let Some(&off) = point_offsets_khz.get(&p.index) {
-            if off >= 0 {
-                p.base_freq_khz.saturating_add(off as u32)
-            } else {
-                p.base_freq_khz.saturating_sub(off.unsigned_abs())
-            }
+            nvpanel_core::effective_vf_freq_khz(p.base_freq_khz, off)
         } else if clear_unmentioned {
             p.base_freq_khz
         } else {
@@ -1218,6 +1085,7 @@ fn step_fan_curve<B: GpuBackend>(
 mod tests {
     use super::*;
     use crate::hw::backend::{FanSnapshot, HardwareSnapshot};
+    use crate::hw::nvapi::{VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ};
     use nvpanel_core::{CoreTuning, FanCurvePoint, FanTarget, VfPoint};
     use std::collections::{BTreeMap, VecDeque};
 
@@ -3283,6 +3151,454 @@ mod tests {
                 .rposition(|&c| c == "apply_vf_point_offsets")
                 .expect("apply_vf_point_offsets deve ser chamado no rollback");
             assert!(apply_pos > restore_pos);
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    fn sample_pascal_oc_uv_base_points() -> Vec<(u8, u32, u32)> {
+        vec![
+            (0u8, 800_000u32, 1_550_000u32),
+            (1, 825_000, 1_600_000),
+            (2, 850_000, 1_650_000),
+            (3, 875_000, 1_700_000),
+            (4, 900_000, 1_750_000),
+            (5, 925_000, 1_800_000),
+            (6, 950_000, 1_850_000),
+            (7, 975_000, 1_900_000),
+            (8, 1_000_000, 1_950_000),
+            (9, 1_025_000, 2_000_000),
+            (10, 1_050_000, 2_050_000),
+        ]
+    }
+
+    #[tokio::test]
+    async fn apply_profile_and_vf_curve_accept_generic_oc_uv_flatten_and_write_after_mem() {
+        let base_points = sample_pascal_oc_uv_base_points();
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.custom_vf_base_points = Some(base_points.clone());
+            st.mem_offset_wipes_vf = true;
+            st.core_offset_mhz = 150;
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        // 1. Offset global +150 MHz achatado em (875 mV, 1850 MHz) via ApplyProfile
+        let reading_pos = worker.read_vf_curve().await.unwrap();
+        let cap_a = nvpanel_core::mhz_to_pascal_khz(1850.0).unwrap();
+        let flat_pos = nvpanel_core::flatten_from(
+            &reading_pos.points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            875,
+            Some(cap_a),
+        )
+        .unwrap();
+        assert_eq!(flat_pos.anchor_index, 3);
+        assert_eq!(flat_pos.cap_freq_khz, 1_850_000);
+        assert_eq!(flat_pos.incorporated_global_offset_khz, 150_000);
+
+        let mut profile_pos = GpuProfile::stock_default();
+        profile_pos.name = String::from("oc-uv-pos-150");
+        profile_pos.mem_offset_mhz = 250;
+        profile_pos.core.mode = CoreMode::NvApiVfCurve;
+        profile_pos.core.offset_mhz = 0;
+        profile_pos.core.point_offsets_khz = flat_pos.point_offsets_khz.clone();
+
+        worker.apply_profile(profile_pos).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.mem_offset_mhz, 250);
+            for &(idx, _, _) in &base_points[..3] {
+                assert_eq!(
+                    st.applied_vf_offsets.get(&idx),
+                    Some(&150_000),
+                    "prefixo idx={idx} deve preservar +150 MHz sem cair para stock"
+                );
+            }
+            for &(idx, _, base_khz) in &base_points[3..] {
+                let off = st.applied_vf_offsets.get(&idx).copied().unwrap();
+                assert_eq!(
+                    nvpanel_core::effective_vf_freq_khz(base_khz, off),
+                    1_850_000,
+                    "plato idx={idx} deve ficar nivelado em 1850 MHz"
+                );
+            }
+            let mem_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "set_mem_offset_mhz")
+                .expect("set_mem_offset_mhz deve ser chamado");
+            let vf_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "apply_vf_point_offsets")
+                .expect("apply_vf_point_offsets deve ser chamado");
+            assert!(
+                vf_pos > mem_pos,
+                "reaplicacao V/F ({vf_pos}) deve ocorrer apos set_mem_offset_mhz ({mem_pos}): {:?}",
+                st.call_order
+            );
+        }
+
+        // 2. Offset global -100 MHz achatado em (950 mV, 1987.5 MHz) via ApplyProfile
+        let mut nvml_neg = GpuProfile::stock_default();
+        nvml_neg.name = String::from("nvml-neg-100");
+        nvml_neg.core.mode = CoreMode::NvmlOffset;
+        nvml_neg.core.offset_mhz = -100;
+        worker.apply_profile(nvml_neg).await.unwrap();
+        state.lock().unwrap().call_order.clear();
+
+        let reading_neg = worker.read_vf_curve().await.unwrap();
+        let cap_b = nvpanel_core::mhz_to_pascal_khz(1987.5).unwrap();
+        let flat_neg = nvpanel_core::flatten_from(
+            &reading_neg.points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            -100,
+            950,
+            Some(cap_b),
+        )
+        .unwrap();
+        assert_eq!(flat_neg.anchor_index, 6);
+        assert_eq!(flat_neg.cap_freq_khz, 1_987_500);
+        assert_eq!(flat_neg.incorporated_global_offset_khz, -100_000);
+
+        let mut profile_neg = GpuProfile::stock_default();
+        profile_neg.name = String::from("oc-uv-neg-100");
+        profile_neg.mem_offset_mhz = 150;
+        profile_neg.core.mode = CoreMode::NvApiVfCurve;
+        profile_neg.core.offset_mhz = 0;
+        profile_neg.core.point_offsets_khz = flat_neg.point_offsets_khz.clone();
+
+        worker.apply_profile(profile_neg).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.mem_offset_mhz, 150);
+            for &(idx, _, _) in &base_points[..6] {
+                assert_eq!(
+                    st.applied_vf_offsets.get(&idx),
+                    Some(&-100_000),
+                    "prefixo idx={idx} deve preservar -100 MHz sem cair para stock"
+                );
+            }
+            for &(idx, _, base_khz) in &base_points[6..] {
+                let off = st.applied_vf_offsets.get(&idx).copied().unwrap();
+                assert_eq!(
+                    nvpanel_core::effective_vf_freq_khz(base_khz, off),
+                    1_987_500,
+                    "plato idx={idx} deve ficar nivelado em 1987.5 MHz"
+                );
+            }
+            let mem_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "set_mem_offset_mhz")
+                .expect("set_mem_offset_mhz deve ser chamado");
+            let vf_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "apply_vf_point_offsets")
+                .expect("apply_vf_point_offsets deve ser chamado");
+            assert!(vf_pos > mem_pos);
+        }
+
+        // 3. Offset global 0 MHz achatado em (875 mV, 1850 MHz) via ApplyVfCurve
+        worker.reset_to_stock().await.unwrap();
+        state.lock().unwrap().applied_vf_offsets.clear();
+        let reading_zero = worker.read_vf_curve().await.unwrap();
+        let flat_zero = nvpanel_core::flatten_from(
+            &reading_zero.points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            875,
+            Some(cap_a),
+        )
+        .unwrap();
+        assert_eq!(flat_zero.incorporated_global_offset_khz, 0);
+        worker
+            .apply_vf_curve(flat_zero.point_offsets_khz.clone())
+            .await
+            .unwrap();
+        let readback_zero = worker.read_vf_curve().await.unwrap();
+        for p in &readback_zero.points[..3] {
+            assert_eq!(p.offset_khz, 0);
+            assert_eq!(p.effective_freq_khz, p.base_freq_khz);
+        }
+        for p in &readback_zero.points[3..] {
+            assert_eq!(p.effective_freq_khz, 1_850_000);
+        }
+
+        // 4. Transicao ao vivo NvmlOffset (+150 MHz) -> ApplyVfCurve em (950 mV, 1987.5 MHz)
+        let mut nvml_pos = GpuProfile::stock_default();
+        nvml_pos.name = String::from("nvml-pos-150");
+        nvml_pos.core.mode = CoreMode::NvmlOffset;
+        nvml_pos.core.offset_mhz = 150;
+        worker.apply_profile(nvml_pos).await.unwrap();
+
+        let reading_live = worker.read_vf_curve().await.unwrap();
+        let flat_live = nvpanel_core::flatten_from(
+            &reading_live.points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            950,
+            Some(cap_b),
+        )
+        .unwrap();
+        worker
+            .apply_vf_curve(flat_live.point_offsets_khz.clone())
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().core_offset_mhz, 0);
+        let readback_live = worker.read_vf_curve().await.unwrap();
+        for p in &readback_live.points[..6] {
+            assert_eq!(p.offset_khz, 150_000);
+        }
+        for p in &readback_live.points[6..] {
+            assert_eq!(p.effective_freq_khz, 1_987_500);
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vf_offset_bounds_from_core_are_strictly_enforced() {
+        let bounds = BTreeMap::from([
+            (0u8, VF_POINT_OFFSET_MIN_KHZ),
+            (1u8, VF_POINT_OFFSET_MAX_KHZ),
+        ]);
+        assert!(validate_vf_point_offsets(&bounds).is_ok());
+
+        let (mock, state) = MockGpuBackend::new();
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        for bad_offset in [VF_POINT_OFFSET_MIN_KHZ - 1, VF_POINT_OFFSET_MAX_KHZ + 1] {
+            let err = worker
+                .apply_vf_curve(BTreeMap::from([(2u8, bad_offset)]))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    HwError::NvApi(NvApiError::OffsetOutOfRange {
+                        index: 2,
+                        offset_khz,
+                        min_khz: VF_POINT_OFFSET_MIN_KHZ,
+                        max_khz: VF_POINT_OFFSET_MAX_KHZ,
+                    }) if offset_khz == bad_offset
+                ),
+                "esperado OffsetOutOfRange para {bad_offset}, obtido: {err:?}"
+            );
+
+            let mut prof = GpuProfile::stock_default();
+            prof.core.mode = CoreMode::NvApiVfCurve;
+            prof.core.point_offsets_khz.insert(2, bad_offset);
+            let prof_err = worker.apply_profile(prof).await.unwrap_err();
+            assert!(
+                matches!(
+                    prof_err,
+                    HwError::NvApi(NvApiError::OffsetOutOfRange {
+                        index: 2,
+                        offset_khz,
+                        min_khz: VF_POINT_OFFSET_MIN_KHZ,
+                        max_khz: VF_POINT_OFFSET_MAX_KHZ,
+                    }) if offset_khz == bad_offset
+                ),
+                "esperado OffsetOutOfRange em apply_profile para {bad_offset}, obtido: {prof_err:?}"
+            );
+        }
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.write_calls, 0);
+            assert_eq!(st.core_offset_mhz, 10);
+            assert!(st.applied_vf_offsets.is_empty());
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transition_nvml_150mhz_to_oc_uv_flatten_rolls_back_completely_on_failure() {
+        let base_points = sample_pascal_oc_uv_base_points();
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.custom_vf_base_points = Some(base_points);
+            st.power_limit_mw = 125_000;
+            st.temp_limit_c = 83;
+            st.core_offset_mhz = 150;
+            st.mem_offset_mhz = 100;
+            st.fail_vf_apply_on_call = Some(1);
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let reading = worker.read_vf_curve().await.unwrap();
+        let flat = nvpanel_core::flatten_from(
+            &reading.points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            875,
+            Some(1_850_000),
+        )
+        .unwrap();
+
+        // 1. Falha em apply_vf_curve: restaura +150 MHz e mantem rollback_snap.temp_limit_c == 0 (D5)
+        let err = worker
+            .apply_vf_curve(flat.point_offsets_khz.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HwError::Nvml(_)), "erro inesperado: {err:?}");
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 150);
+            assert_eq!(st.mem_offset_mhz, 100);
+            assert_eq!(st.power_limit_mw, 125_000);
+            assert_eq!(st.temp_limit_c, 83);
+            assert!(st.applied_vf_offsets.is_empty());
+            assert_eq!(st.last_restored_temp_limit_c, Some(0));
+            assert!(!st.call_order.contains(&"set_temp_limit_c"));
+        }
+
+        // 2. Falha em apply_profile (mem_offset falha com temp nao suportado/mutado):
+        //    restaura +150 MHz, limpa offsets V/F e preserva rollback_snap.temp_limit_c == 0
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_vf_apply_on_call = None;
+            st.fail_mem_offset = true;
+            st.temp_limit_unsupported = true;
+            st.call_order.clear();
+            st.last_restored_temp_limit_c = None;
+        }
+        let mut candidate = GpuProfile::stock_default();
+        candidate.name = String::from("oc-uv-rb-150");
+        candidate.power_limit_mw = 135_000;
+        candidate.temp_limit_c = 0;
+        candidate.mem_offset_mhz = 300;
+        candidate.core.mode = CoreMode::NvApiVfCurve;
+        candidate.core.offset_mhz = 0;
+        candidate.core.point_offsets_khz = flat.point_offsets_khz;
+
+        let err = worker.apply_profile(candidate).await.unwrap_err();
+        assert!(matches!(err, HwError::Nvml(_)), "erro inesperado: {err:?}");
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 150);
+            assert_eq!(st.mem_offset_mhz, 100);
+            assert_eq!(st.power_limit_mw, 125_000);
+            assert_eq!(st.temp_limit_c, 83);
+            assert!(st.applied_vf_offsets.is_empty());
+            assert_eq!(st.last_restored_temp_limit_c, Some(0));
+            let reset_pos = st
+                .call_order
+                .iter()
+                .position(|&c| c == "reset_vf_point_offsets")
+                .expect("reset_vf_point_offsets deve rodar antes de restore_snapshot");
+            let restore_pos = st
+                .call_order
+                .iter()
+                .position(|&c| c == "restore_snapshot")
+                .expect("restore_snapshot deve ser chamado");
+            assert!(reset_pos < restore_pos);
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_stabilizes_thermal_drift_on_oc_uv_plateau_preserving_150mhz_prefix() {
+        let base_points: Vec<(u8, u32, u32)> = vec![
+            (0, 750_000, 1_587_500),
+            (1, 775_000, 1_612_500),
+            (2, 800_000, 1_637_500),
+            (3, 825_000, 1_662_500),
+            (4, 850_000, 1_687_500),
+            (5, 875_000, 1_700_000),
+            (6, 900_000, 1_725_000),
+            (7, 925_000, 1_750_000),
+            (8, 950_000, 1_775_000),
+            (9, 975_000, 1_800_000),
+            (10, 1_000_000, 1_825_000),
+            (11, 1_025_000, 1_850_000),
+            (12, 1_050_000, 1_875_000),
+            (13, 1_075_000, 1_900_000),
+            (14, 1_100_000, 1_925_000),
+            (15, 1_125_000, 1_950_000),
+        ];
+
+        let stock_points: Vec<VfPoint> = base_points
+            .iter()
+            .map(|&(index, voltage_uv, base_freq_khz)| VfPoint {
+                index,
+                voltage_uv,
+                base_freq_khz,
+                effective_freq_khz: base_freq_khz,
+                offset_khz: 0,
+            })
+            .collect();
+
+        // Gera curva OC+UV canonica: prefixo 0..=4 em +150 MHz, plato 5..=15 em 1850 MHz
+        let flat = nvpanel_core::flatten_from(
+            &stock_points,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            150,
+            875,
+            Some(1_850_000),
+        )
+        .unwrap();
+        assert_eq!(flat.anchor_index, 5);
+        for idx in 0u8..=4u8 {
+            assert_eq!(flat.point_offsets_khz.get(&idx), Some(&150_000));
+        }
+
+        // Simula drift termico Pascal ao reaplicar perfil salvo: pontos 7..=8 sobem +1 bin
+        // (+12.5 MHz), criando queda de 12.5 MHz entre 8 e 9 dentro do plato.
+        let mut drifted_base = base_points;
+        drifted_base[7].2 += 12_500;
+        drifted_base[8].2 += 12_500;
+
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.core_offset_mhz = 0;
+            st.custom_vf_base_points = Some(drifted_base.clone());
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut profile = GpuProfile::stock_default();
+        profile.name = String::from("oc-uv-150-drift");
+        profile.core.mode = CoreMode::NvApiVfCurve;
+        profile.core.offset_mhz = 0;
+        profile.core.point_offsets_khz = flat.point_offsets_khz;
+
+        worker.apply_profile(profile).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            for idx in 0u8..=4u8 {
+                assert_eq!(
+                    st.applied_vf_offsets.get(&idx),
+                    Some(&150_000),
+                    "prefixo +150 MHz (idx={idx}) nao pode ser engolido pelo plato estabilizado"
+                );
+            }
+            assert_eq!(st.applied_vf_offsets.get(&7), Some(&87_500));
+            assert_eq!(st.applied_vf_offsets.get(&8), Some(&62_500));
+            for &(idx, _, base_khz) in &drifted_base[5..] {
+                let off = st.applied_vf_offsets.get(&idx).copied().unwrap();
+                assert_eq!(
+                    nvpanel_core::effective_vf_freq_khz(base_khz, off),
+                    1_850_000,
+                    "plato OC+UV (idx={idx}) deve estabilizar exatamente em 1850 MHz"
+                );
+            }
         }
 
         worker.shutdown().await.unwrap();

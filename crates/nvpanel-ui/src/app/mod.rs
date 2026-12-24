@@ -12,6 +12,7 @@ pub(crate) use apply::{
     boot_profile_persistence_actions, combine_log_results, merge_disk_profile_for_save,
     merge_three_d_only, validate_batch_apply_plan,
 };
+pub(crate) use update::parse_vf_cap_mv;
 
 use crate::shell;
 use crate::staged::{AppSettingsSnapshot, ChangeDomain};
@@ -31,6 +32,15 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOAST_AUTO_DISMISS_TICKS: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfActiveCapSummary {
+    pub anchor_index: u8,
+    pub anchor_voltage_uv: u32,
+    pub cap_freq_khz: u32,
+    pub incorporated_global_offset_khz: i32,
+    pub flattened_point_count: usize,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingProfileApply {
@@ -83,6 +93,10 @@ pub struct NvPanelApp {
     pub power_limit_input: String,
     pub temp_limit_input: String,
     pub selected_vf_point_idx: Option<usize>,
+    pub vf_cap_mv_input: String,
+    pub vf_cap_mhz_input: String,
+    pub vf_curve_error: Option<String>,
+    pub vf_active_cap: Option<VfActiveCapSummary>,
     pub selected_output: Option<String>,
     pub selected_edid_limits: Option<EdidLimitsUi>,
     pub custom_mode_form: CustomModeForm,
@@ -170,6 +184,10 @@ impl NvPanelApp {
             power_limit_input: String::from("120.0"),
             temp_limit_input: String::from("83"),
             selected_vf_point_idx: None,
+            vf_cap_mv_input: String::new(),
+            vf_cap_mhz_input: String::new(),
+            vf_curve_error: None,
+            vf_active_cap: None,
             selected_output: None,
             selected_edid_limits: None,
             custom_mode_form: CustomModeForm::default(),
@@ -1364,14 +1382,19 @@ mod tests {
         let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz.clone())));
         assert_eq!(app.vf_curve[0].offset_khz, 50_000);
 
-        // Usuario clica "Achatar a partir de 900 mV" com +50 MHz NVML ativo
+        // Usuario clica "Achatar a partir de 900 mV" com +50 MHz NVML ativo:
+        // o +50 MHz global e incorporado nos pontos da curva e o offset NVML e zerado.
         let _ = app.update(Message::VfFlattenFrom900Mv);
         assert_eq!(app.staged.tuning.core_offset_mhz, 0);
         assert_eq!(app.vf_curve[0].offset_khz, 0);
         assert_eq!(app.vf_curve[0].effective_freq_khz, 1_658_500);
-        assert!(!app.staged.tuning.vf_offsets_khz.contains_key(&44));
-        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&0));
-        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&46), Some(&-25_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&44), Some(&50_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&50_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&46), Some(&25_000));
+        assert_eq!(
+            crate::widgets::effective_vf_khz(&app.vf_curve[0], &app.staged.tuning.vf_offsets_khz),
+            1_708_500
+        );
 
         // Aplicar falha e dispara recarga da curva real do hardware (+50 MHz ainda ativo no daemon)
         let _ = app.update(Message::ApplyStagedChanges);
@@ -1393,14 +1416,17 @@ mod tests {
         assert_eq!(app.vf_curve[0].effective_freq_khz, 1_658_500);
         assert_eq!(
             crate::widgets::effective_vf_khz(&app.vf_curve[0], &app.staged.tuning.vf_offsets_khz),
-            1_658_500
+            1_708_500
         );
-        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&0));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&44), Some(&50_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&50_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&46), Some(&25_000));
 
         // DiscardFailedDomains reverte para +50 MHz e solicita recarga da curva V/F real
         let _ = app.update(Message::DiscardFailedDomains);
         assert_eq!(app.staged.tuning.core_offset_mhz, 50);
         assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(app.vf_active_cap.is_none());
         assert!(
             app.vf_curve_in_flight,
             "DiscardFailedDomains deve solicitar recarga da curva V/F quando applied.core_offset_mhz != 0"
@@ -1417,6 +1443,7 @@ mod tests {
         let _ = app.update(Message::DiscardStagedChanges);
         assert_eq!(app.staged.tuning.core_offset_mhz, 50);
         assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(app.vf_active_cap.is_none());
         assert!(
             app.vf_curve_in_flight,
             "DiscardStagedChanges deve solicitar recarga da curva V/F quando applied.core_offset_mhz != 0"
@@ -2306,5 +2333,433 @@ mod tests {
         ));
         assert_eq!(app.applied.tuning.core_offset_mhz, 100);
         assert_eq!(app.telemetry.as_ref().unwrap().core_offset_mhz, 100);
+    }
+
+    fn sample_pascal_vf_curve() -> Vec<VfPoint> {
+        let rows = [
+            (0u8, 800_000u32, 1_550_000u32),
+            (1, 825_000, 1_600_000),
+            (2, 850_000, 1_650_000),
+            (3, 875_000, 1_700_000),
+            (4, 900_000, 1_750_000),
+            (5, 925_000, 1_800_000),
+            (6, 950_000, 1_850_000),
+            (7, 975_000, 1_900_000),
+            (8, 1_000_000, 1_950_000),
+            (9, 1_025_000, 2_000_000),
+            (10, 1_050_000, 2_050_000),
+        ];
+        rows.into_iter()
+            .map(|(index, voltage_uv, base_freq_khz)| VfPoint {
+                index,
+                voltage_uv,
+                base_freq_khz,
+                effective_freq_khz: base_freq_khz,
+                offset_khz: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vf_generic_flatten_supports_arbitrary_pairs_text_inputs_and_fill_from_selected() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.vf_curve = sample_pascal_vf_curve();
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+
+        // 1. Preenchimento a partir do ponto selecionado (#4 = 900 mV, 1750.0 MHz)
+        let _ = app.update(Message::VfPointSelected(4));
+        let _ = app.update(Message::VfFillCapFromSelected);
+        assert_eq!(app.vf_cap_mv_input, "900");
+        assert_eq!(app.vf_cap_mhz_input, "1750.0");
+
+        // 2. Par arbitrario (875 mV, 1850 MHz) via inputs de texto + VfFlattenConfigured
+        let _ = app.update(Message::VfCapMvInputChanged(String::from("875")));
+        let _ = app.update(Message::VfCapMhzInputChanged(String::from("1850")));
+        let _ = app.update(Message::VfFlattenConfigured);
+        assert!(app.vf_curve_error.is_none());
+        assert_eq!(app.current_staged_core_mode(), CoreMode::NvApiVfCurve);
+        let cap_a = app.vf_active_cap.expect("teto ativo deve estar preenchido");
+        assert_eq!(cap_a.anchor_index, 3);
+        assert_eq!(cap_a.anchor_voltage_uv, 875_000);
+        assert_eq!(cap_a.cap_freq_khz, 1_850_000);
+        assert_eq!(cap_a.flattened_point_count, 8);
+        for p in &app.vf_curve[..3] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app.staged.tuning.vf_offsets_khz),
+                p.base_freq_khz
+            );
+        }
+        for p in &app.vf_curve[3..] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app.staged.tuning.vf_offsets_khz),
+                1_850_000
+            );
+        }
+        let _ = app.view();
+
+        // 3. Par arbitrario (950 mV, 1987.5 MHz com virgula decimal) com OC global +100 MHz
+        let mut app_b = sample_app_with_data();
+        if let Some(diag) = app_b.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app_b.vf_curve = sample_pascal_vf_curve();
+        let _ = app_b.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app_b.update(Message::CoreOffsetChanged(100));
+        let _ = app_b.update(Message::VfCapMvInputChanged(String::from("950")));
+        let _ = app_b.update(Message::VfCapMhzInputChanged(String::from("1987,5")));
+        let _ = app_b.update(Message::VfFlattenConfigured);
+
+        assert!(app_b.vf_curve_error.is_none());
+        assert_eq!(app_b.staged.tuning.core_offset_mhz, 0);
+        let cap_b = app_b
+            .vf_active_cap
+            .expect("teto ativo deve estar preenchido");
+        assert_eq!(cap_b.anchor_index, 6);
+        assert_eq!(cap_b.cap_freq_khz, 1_987_500);
+        assert_eq!(cap_b.incorporated_global_offset_khz, 100_000);
+        assert_eq!(cap_b.flattened_point_count, 5);
+        for p in &app_b.vf_curve[..6] {
+            assert_eq!(
+                app_b.staged.tuning.vf_offsets_khz.get(&p.index),
+                Some(&100_000)
+            );
+        }
+        assert_eq!(app_b.staged.tuning.vf_offsets_khz.get(&6), Some(&137_500));
+        assert_eq!(app_b.staged.tuning.vf_offsets_khz.get(&10), Some(&-62_500));
+        for p in &app_b.vf_curve[6..] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app_b.staged.tuning.vf_offsets_khz),
+                1_987_500
+            );
+        }
+        let _ = app_b.view();
+    }
+
+    #[test]
+    fn vf_global_offset_positive_and_negative_incorporated_without_falling_back_to_stock() {
+        // 1. Offset global positivo (+150 MHz) incorporado em flatten (875 mV, 1850 MHz)
+        let mut app_pos = sample_app_with_data();
+        if let Some(diag) = app_pos.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app_pos.vf_curve = sample_pascal_vf_curve();
+        let _ = app_pos.update(Message::CoreOffsetChanged(150));
+        assert_eq!(app_pos.current_staged_core_mode(), CoreMode::NvmlOffset);
+
+        let _ = app_pos.update(Message::VfFlattenFrom {
+            v_cap_mv: 875,
+            f_cap_khz: Some(1_850_000),
+        });
+        assert!(app_pos.vf_curve_error.is_none());
+        assert_eq!(app_pos.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(app_pos.core_offset_input, "0");
+        assert_eq!(
+            app_pos
+                .vf_active_cap
+                .map(|c| c.incorporated_global_offset_khz),
+            Some(150_000)
+        );
+        for p in &app_pos.vf_curve[..3] {
+            assert_eq!(
+                app_pos.staged.tuning.vf_offsets_khz.get(&p.index),
+                Some(&150_000)
+            );
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app_pos.staged.tuning.vf_offsets_khz),
+                p.base_freq_khz + 150_000
+            );
+        }
+        for p in &app_pos.vf_curve[3..] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app_pos.staged.tuning.vf_offsets_khz),
+                1_850_000
+            );
+        }
+
+        // 2. Offset global negativo (-100 MHz) incorporado em flatten (900 mV, None)
+        let mut app_neg = sample_app_with_data();
+        if let Some(diag) = app_neg.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app_neg.vf_curve = sample_pascal_vf_curve();
+        let _ = app_neg.update(Message::CoreOffsetChanged(-100));
+
+        let _ = app_neg.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert!(app_neg.vf_curve_error.is_none());
+        assert_eq!(app_neg.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(
+            app_neg
+                .vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_650_000, -100_000))
+        );
+        for p in &app_neg.vf_curve[..4] {
+            assert_eq!(
+                app_neg.staged.tuning.vf_offsets_khz.get(&p.index),
+                Some(&-100_000)
+            );
+        }
+        assert_eq!(
+            app_neg.staged.tuning.vf_offsets_khz.get(&4),
+            Some(&-100_000)
+        );
+        assert_eq!(
+            app_neg.staged.tuning.vf_offsets_khz.get(&10),
+            Some(&-400_000)
+        );
+        for p in &app_neg.vf_curve[4..] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app_neg.staged.tuning.vf_offsets_khz),
+                1_650_000
+            );
+        }
+
+        // 3. Step e Shift a partir de +150 MHz global incorporam +150 MHz em vez de cair para stock
+        let mut app_edit = sample_app_with_data();
+        if let Some(diag) = app_edit.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app_edit.vf_curve = sample_pascal_vf_curve();
+        let _ = app_edit.update(Message::CoreOffsetChanged(150));
+        let _ = app_edit.update(Message::VfPointSelected(3));
+        let _ = app_edit.update(Message::VfPointStepDeltaKhz(12_500));
+        assert_eq!(app_edit.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(
+            app_edit.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&150_000)
+        );
+        assert_eq!(
+            app_edit.staged.tuning.vf_offsets_khz.get(&3),
+            Some(&162_500)
+        );
+    }
+
+    #[test]
+    fn vf_reflatten_in_vf_curve_mode_never_double_counts_offset() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.vf_curve = sample_pascal_vf_curve();
+        let _ = app.update(Message::CoreOffsetChanged(150));
+
+        // Primeiro flatten incorpora +150 MHz e nivela em 900 mV (1900 MHz)
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(app.current_staged_core_mode(), CoreMode::NvApiVfCurve);
+        assert_eq!(
+            app.vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_900_000, 150_000))
+        );
+
+        // Re-flatten em 950 mV nao pode somar +150 MHz novamente
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 950,
+            f_cap_khz: None,
+        });
+        assert_eq!(
+            app.vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_900_000, 0))
+        );
+        for p in &app.vf_curve[..4] {
+            assert_eq!(
+                app.staged.tuning.vf_offsets_khz.get(&p.index),
+                Some(&150_000)
+            );
+        }
+
+        // Re-flatten em (875 mV, 1850 MHz) preserva prefixo em +150 MHz sem dupla contagem
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 875,
+            f_cap_khz: Some(1_850_000),
+        });
+        assert_eq!(
+            app.vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_850_000, 0))
+        );
+        for p in &app.vf_curve[..3] {
+            assert_eq!(
+                app.staged.tuning.vf_offsets_khz.get(&p.index),
+                Some(&150_000)
+            );
+        }
+        for p in &app.vf_curve[3..] {
+            assert_eq!(
+                crate::widgets::effective_vf_khz(p, &app.staged.tuning.vf_offsets_khz),
+                1_850_000
+            );
+        }
+    }
+
+    #[test]
+    fn vf_invalid_cap_sets_visible_error_without_corrupting_staged_and_clears_on_recovery() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.vf_curve = sample_pascal_vf_curve();
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::CoreOffsetChanged(150));
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 875,
+            f_cap_khz: Some(1_850_000),
+        });
+        let staged_before = app.staged.clone();
+
+        // 1. F_cap estoura limite de offset (+800 MHz no ponto #3)
+        let _ = app.update(Message::VfCapMvInputChanged(String::from("875")));
+        let _ = app.update(Message::VfCapMhzInputChanged(String::from("2500")));
+        let _ = app.update(Message::VfFlattenConfigured);
+        assert!(app.vf_curve_error.is_some());
+        assert_eq!(app.staged, staged_before);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.level == ToastLevel::Error));
+        let _ = app.view();
+
+        // 2. V_cap fora da faixa da curva (600 mV < 800 mV)
+        let _ = app.update(Message::VfCapMvInputChanged(String::from("600")));
+        let _ = app.update(Message::VfCapMhzInputChanged(String::new()));
+        let _ = app.update(Message::VfFlattenConfigured);
+        assert!(app.vf_curve_error.is_some());
+        assert_eq!(app.staged, staged_before);
+
+        // 3. F_cap viola monotonicidade (1600 MHz em 900 mV abaixo de 1850 MHz em 875 mV)
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: Some(1_600_000),
+        });
+        assert!(app.vf_curve_error.is_some());
+        assert_eq!(app.staged, staged_before);
+
+        // 4. Editar input limpa erro; reset e discard tambem limpam erro
+        let _ = app.update(Message::VfCapMvInputChanged(String::from("875")));
+        assert!(app.vf_curve_error.is_none());
+
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 600,
+            f_cap_khz: None,
+        });
+        assert!(app.vf_curve_error.is_some());
+        let _ = app.update(Message::VfResetCurve);
+        assert!(app.vf_curve_error.is_none());
+        assert!(app.vf_active_cap.is_none());
+
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 600,
+            f_cap_khz: None,
+        });
+        assert!(app.vf_curve_error.is_some());
+        let _ = app.update(Message::DiscardStagedChanges);
+        assert!(app.vf_curve_error.is_none());
+    }
+
+    #[test]
+    fn vf_oc_uv_flatten_apply_failure_and_persistence_failure_preserve_generations_and_rollback() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 150;
+            tel.active_profile = String::from("overclock");
+        }
+        app.saved_profiles = vec![String::from("overclock")];
+        app.applied.tuning.profile_name = String::from("overclock");
+        app.applied.tuning.core_offset_mhz = 150;
+        app.applied.tuning.persist_boot = true;
+        app.staged = app.applied.clone();
+        app.core_offset_input = String::from("150");
+
+        let hw_curve_150: Vec<VfPoint> = sample_pascal_vf_curve()
+            .into_iter()
+            .map(|mut p| {
+                p.offset_khz = 150_000;
+                p.effective_freq_khz = p.base_freq_khz + 150_000;
+                p
+            })
+            .collect();
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_150.clone())));
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+
+        // Flatten OC + UV: (875 mV, 1850 MHz) incorporando +150 MHz
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 875,
+            f_cap_khz: Some(1_850_000),
+        });
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(plan.need_tuning);
+        assert!(plan.need_vf);
+        assert!(!plan.has_separate_vf_apply());
+        assert!(plan.attempted_domains.contains(&ChangeDomain::Tuning));
+        assert!(plan.attempted_domains.contains(&ChangeDomain::VfCurve));
+        let prof = plan.profile_opt.as_ref().unwrap();
+        assert_eq!(prof.core.mode, CoreMode::NvApiVfCurve);
+        assert_eq!(prof.core.offset_mhz, 0);
+
+        // 1. Falha de hardware no apply registra Tuning + VfCurve e reverte no discard
+        let gen_before = app.apply_generation;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_generation > gen_before);
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err((String::from("falha simulada no ApplyProfile V/F"), false)),
+        ));
+        assert!(!app.awaiting_post_apply_snapshot);
+        assert!(app.failed_domains.contains(&ChangeDomain::Tuning));
+        assert!(app.failed_domains.contains(&ChangeDomain::VfCurve));
+
+        let _ = app.update(Message::DiscardFailedDomains);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 150);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(app.failed_domains.is_empty());
+        assert!(app.vf_active_cap.is_none());
+        assert!(app.vf_curve_in_flight);
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_150)));
+        assert_eq!(app.vf_curve_generation, app.apply_generation);
+
+        // 2. Falha apenas de persistencia apos hardware concluir mantem awaiting_post_apply_snapshot
+        //    e agenda retry somente de persistencia em pending_profile_persistence.
+        let _ = app.update(Message::VfFlattenFrom {
+            v_cap_mv: 875,
+            f_cap_khz: Some(1_850_000),
+        });
+        let gen_persist = app.apply_generation;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_generation > gen_persist);
+        if let Some(ref progress) = app.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            guard.tuning_done = true;
+            guard.vf_done = true;
+        }
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err((String::from("erro ao salvar boot.toml"), true)),
+        ));
+        assert!(app.awaiting_post_apply_snapshot);
+        assert_eq!(app.applied.tuning.core_offset_mhz, 0);
+        assert_eq!(app.telemetry.as_ref().unwrap().core_offset_mhz, 0);
+        assert!(app.pending_profile_persistence.is_some());
+
+        let retry_plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(!retry_plan.need_tuning);
+        assert!(!retry_plan.need_vf);
+        assert!(retry_plan.save_profile_to_disk);
+        assert!(retry_plan.update_boot_profile);
     }
 }

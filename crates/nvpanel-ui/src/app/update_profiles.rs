@@ -104,6 +104,8 @@ impl NvPanelApp {
                             .unwrap_or(83);
                         let is_boot = self.boot_profile.as_ref().is_some_and(|b| b.name == name);
                         self.pending_profile_persistence = None;
+                        self.vf_curve_error = None;
+                        self.vf_active_cap = None;
                         self.staged.tuning =
                             TuningState::from_profile(&p, def_pw, def_temp, is_boot);
                         self.sync_input_buffers_from_staged();
@@ -492,6 +494,8 @@ impl NvPanelApp {
                         if staging_unchanged {
                             self.clear_tuning_dirty_on_snapshot = true;
                             self.staged.tuning.vf_offsets_khz.clear();
+                            self.vf_curve_error = None;
+                            self.vf_active_cap = None;
                         }
                         self.applied.tuning.vf_offsets_khz.clear();
                         if let Some(p) = pending.as_ref() {

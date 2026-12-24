@@ -39,9 +39,9 @@ const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_STATUS: u32 = 0x2153_7ad4;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_CONTROL: u32 = 0x23f1_b133;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_SET_CONTROL: u32 = 0x0733_e009;
 
-/// Limites conservadores de offset por ponto na curva V/F (GPCCLK nominal em kHz).
-pub const VF_POINT_OFFSET_MIN_KHZ: i32 = -500_000;
-pub const VF_POINT_OFFSET_MAX_KHZ: i32 = 300_000;
+/// Limites conservadores de offset por ponto na curva V/F (GPCCLK nominal em kHz),
+/// reexportados da fonte unica de verdade em `nvpanel_core`.
+pub use nvpanel_core::{VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ};
 
 /// Limiar de fallback (3500 MHz em kHz) usado apenas quando nao ha clock maximo
 /// nominal de referencia (ex.: NVML `max_clock_info(Clock::Graphics)`).

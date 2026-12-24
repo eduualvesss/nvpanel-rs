@@ -1,12 +1,15 @@
 //! Tela 4: Curva Tensao / Frequencia (V/F) com Canvas interativo e Inspetor do Ponto.
 
-use crate::app::NvPanelApp;
+use crate::app::{parse_vf_cap_mv, NvPanelApp};
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
 use crate::widgets::{effective_vf_khz, InteractiveVfCurveChart};
-use iced::widget::{button, canvas::Canvas, column, container, row, text, Space};
+use iced::widget::{button, canvas::Canvas, column, container, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
+use nvpanel_core::{
+    find_vf_anchor_point, reachable_vf_cap_range_khz, CoreMode, VF_PASCAL_CLOCK_STEP_KHZ,
+};
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     if let ServiceStatus::Offline(err) = &app.daemon_status {
@@ -51,7 +54,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 row![
                     status_badge("Offset Global Ativo", BadgeTone::Warning),
                     text(format!(
-                        "Clocks & Energia aplica {:+} MHz global (NvmlOffset). Editar a curva V/F zera esse offset global para evitar conflito.",
+                        "Clocks & Energia aplica {:+} MHz global (NvmlOffset). Ao editar ou achatar a curva V/F, esse offset sera incorporado nos pontos da curva (preservando o boost/underclock) enquanto o offset global NVML e zerado para evitar conflito.",
                         app.staged.tuning.core_offset_mhz
                     ))
                     .font(theme::font_ui())
@@ -68,37 +71,165 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         );
     }
 
+    if let Some(ref err) = app.vf_curve_error {
+        content = content.push(
+            container(
+                row![
+                    status_badge("Erro V/F", BadgeTone::Danger),
+                    text(err)
+                        .font(theme::font_mono())
+                        .size(theme::TEXT_LABEL)
+                        .color(theme::TEXT_PRIMARY)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::error_banner_style),
+        );
+    }
+
+    let staged_mode = app.current_staged_core_mode();
+    let mode_badge = match staged_mode {
+        CoreMode::NvApiVfCurve => status_badge("Modo Staging: V/F", BadgeTone::Accent),
+        CoreMode::NvmlOffset => status_badge("Modo Staging: NVML", BadgeTone::Neutral),
+    };
+    let adjusted_count = app
+        .vf_curve
+        .iter()
+        .filter(|p| effective_vf_khz(p, &app.staged.tuning.vf_offsets_khz) != p.base_freq_khz)
+        .count();
+
+    let mut status_row = row![
+        mode_badge,
+        status_badge(
+            format!("{adjusted_count} pts ajustados"),
+            BadgeTone::Neutral
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    if let Some(cap) = app.vf_active_cap {
+        status_row = status_row.push(status_badge(
+            format!(
+                "Teto: {:.1} MHz @ {:.1} mV ({} pts)",
+                f64::from(cap.cap_freq_khz) / 1000.0,
+                f64::from(cap.anchor_voltage_uv) / 1000.0,
+                cap.flattened_point_count
+            ),
+            BadgeTone::Success,
+        ));
+        if cap.incorporated_global_offset_khz != 0 {
+            status_row = status_row.push(status_badge(
+                format!(
+                    "OC {:+.1} MHz incorporado",
+                    f64::from(cap.incorporated_global_offset_khz) / 1000.0
+                ),
+                BadgeTone::Accent,
+            ));
+        }
+    }
+
+    status_row = status_row.push(Space::with_width(Length::Fill)).push(
+        button(text("Resetar Curva Stock").size(theme::TEXT_LABEL))
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press_maybe(editable.then_some(Message::VfResetCurve)),
+    );
+
+    let mut v_cap_input = text_input("875", &app.vf_cap_mv_input)
+        .font(theme::font_mono())
+        .size(theme::TEXT_BODY)
+        .padding([5.0, 8.0])
+        .width(Length::Fixed(86.0))
+        .style(theme::text_input_style);
+    if editable {
+        v_cap_input = v_cap_input.on_input(Message::VfCapMvInputChanged);
+    }
+
+    let mut f_cap_input = text_input("Opcional", &app.vf_cap_mhz_input)
+        .font(theme::font_mono())
+        .size(theme::TEXT_BODY)
+        .padding([5.0, 8.0])
+        .width(Length::Fixed(106.0))
+        .style(theme::text_input_style);
+    if editable {
+        f_cap_input = f_cap_input.on_input(Message::VfCapMhzInputChanged);
+    }
+
+    let flatten_row = row![
+        text("V_cap (mV)")
+            .font(theme::font_ui_medium())
+            .size(theme::TEXT_LABEL)
+            .color(theme::TEXT_SECONDARY),
+        v_cap_input,
+        text("F_cap (MHz)")
+            .font(theme::font_ui_medium())
+            .size(theme::TEXT_LABEL)
+            .color(theme::TEXT_SECONDARY),
+        f_cap_input,
+        button(text("Usar Ponto Selecionado").size(theme::TEXT_LABEL))
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press_maybe(
+                (editable && app.selected_vf_point_idx.is_some())
+                    .then_some(Message::VfFillCapFromSelected),
+            ),
+        Space::with_width(Length::Fill),
+        button(
+            text("Achatar Curva (V_cap / F_cap)")
+                .font(theme::font_ui_semibold())
+                .size(theme::TEXT_LABEL),
+        )
+        .padding([5.0, 12.0])
+        .style(theme::primary_button_style)
+        .on_press_maybe(editable.then_some(Message::VfFlattenConfigured)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let range_hint = build_reachable_range_hint(app);
+
+    let quick_row = row![
+        button(text("Achatar 900 mV").size(theme::TEXT_LABEL))
+            .padding([5.0, 10.0])
+            .style(theme::secondary_button_style)
+            .on_press_maybe(editable.then_some(Message::VfFlattenFrom900Mv)),
+        button(
+            text("Deslocar Tudo +12.5 MHz")
+                .font(theme::font_mono())
+                .size(theme::TEXT_LABEL)
+        )
+        .padding([5.0, 10.0])
+        .style(theme::secondary_button_style)
+        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(VF_PASCAL_CLOCK_STEP_KHZ))),
+        button(
+            text("Deslocar Tudo -12.5 MHz")
+                .font(theme::font_mono())
+                .size(theme::TEXT_LABEL)
+        )
+        .padding([5.0, 10.0])
+        .style(theme::secondary_button_style)
+        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(-VF_PASCAL_CLOCK_STEP_KHZ))),
+        Space::with_width(Length::Fill),
+        text(range_hint)
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
     let toolbar = container(
-        row![
-            button(text("Achatar a partir de 900 mV").size(theme::TEXT_LABEL))
-                .padding([5.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press_maybe(editable.then_some(Message::VfFlattenFrom900Mv)),
-            button(
-                text("Deslocar Tudo +12.5 MHz")
-                    .font(theme::font_mono())
-                    .size(theme::TEXT_LABEL)
-            )
-            .padding([5.0, 10.0])
-            .style(theme::secondary_button_style)
-            .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(12_500))),
-            button(
-                text("Deslocar Tudo -12.5 MHz")
-                    .font(theme::font_mono())
-                    .size(theme::TEXT_LABEL)
-            )
-            .padding([5.0, 10.0])
-            .style(theme::secondary_button_style)
-            .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(-12_500))),
-            Space::with_width(Length::Fill),
-            button(text("Resetar Curva Stock").size(theme::TEXT_LABEL))
-                .padding([5.0, 10.0])
-                .style(theme::secondary_button_style)
-                .on_press_maybe(editable.then_some(Message::VfResetCurve)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
+        column![status_row, flatten_row, quick_row]
+            .spacing(8)
+            .width(Length::Fill),
     )
     .padding(10)
     .width(Length::Fill)
@@ -130,11 +261,11 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         .size(theme::TEXT_MICRO)
         .color(theme::TEXT_MUTED),
         Space::with_width(Length::Fill),
-        text("--- Stock")
+        text("Stock (tracejada)")
             .font(theme::font_mono())
             .size(theme::TEXT_MICRO)
             .color(theme::CHART_REF_LINE),
-        text("--- Ativa")
+        text("Ativa (solida)")
             .font(theme::font_mono())
             .size(theme::TEXT_MICRO)
             .color(theme::ACCENT_NV),
@@ -156,7 +287,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         if let Some(p) = app.vf_curve.get(idx) {
             let eff_khz = effective_vf_khz(p, &app.staged.tuning.vf_offsets_khz);
             let delta_khz = i64::from(eff_khz) - i64::from(p.base_freq_khz);
-            column![
+            let mut col = column![
                 kv_row("Indice", format!("#{}", p.index), true),
                 kv_row(
                     "Tensao",
@@ -178,33 +309,58 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     format!("{:+.1} MHz", delta_khz as f64 / 1000.0),
                     true
                 ),
-                Space::with_height(Length::Fixed(8.0)),
-                row![
-                    button(
-                        text("-12.5 MHz")
-                            .font(theme::font_mono())
-                            .size(theme::TEXT_LABEL)
-                    )
-                    .padding([5.0, 10.0])
-                    .width(Length::Fill)
-                    .style(theme::secondary_button_style)
-                    .on_press_maybe(editable.then_some(Message::VfPointStepDeltaKhz(-12_500))),
-                    button(
-                        text("+12.5 MHz")
-                            .font(theme::font_mono())
-                            .size(theme::TEXT_LABEL)
-                    )
-                    .padding([5.0, 10.0])
-                    .width(Length::Fill)
-                    .style(theme::secondary_button_style)
-                    .on_press_maybe(editable.then_some(Message::VfPointStepDeltaKhz(12_500))),
-                ]
-                .spacing(8)
-                .width(Length::Fill),
             ]
             .spacing(4)
-            .width(Length::Fill)
-            .into()
+            .width(Length::Fill);
+
+            if app.staged.tuning.core_offset_mhz != 0 {
+                col = col.push(kv_row(
+                    "Global NVML",
+                    format!("{:+} MHz", app.staged.tuning.core_offset_mhz),
+                    true,
+                ));
+            }
+
+            col = col
+                .push(Space::with_height(Length::Fixed(8.0)))
+                .push(
+                    row![
+                        button(
+                            text("-12.5 MHz")
+                                .font(theme::font_mono())
+                                .size(theme::TEXT_LABEL)
+                        )
+                        .padding([5.0, 10.0])
+                        .width(Length::Fill)
+                        .style(theme::secondary_button_style)
+                        .on_press_maybe(
+                            editable
+                                .then_some(Message::VfPointStepDeltaKhz(-VF_PASCAL_CLOCK_STEP_KHZ))
+                        ),
+                        button(
+                            text("+12.5 MHz")
+                                .font(theme::font_mono())
+                                .size(theme::TEXT_LABEL)
+                        )
+                        .padding([5.0, 10.0])
+                        .width(Length::Fill)
+                        .style(theme::secondary_button_style)
+                        .on_press_maybe(
+                            editable
+                                .then_some(Message::VfPointStepDeltaKhz(VF_PASCAL_CLOCK_STEP_KHZ))
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                )
+                .push(
+                    button(text("Definir como V_cap / F_cap").size(theme::TEXT_LABEL))
+                        .padding([5.0, 10.0])
+                        .width(Length::Fill)
+                        .style(theme::secondary_button_style)
+                        .on_press_maybe(editable.then_some(Message::VfFillCapFromSelected)),
+                );
+            col.into()
         } else {
             text("Ponto selecionado invalido.")
                 .size(theme::TEXT_LABEL)
@@ -228,4 +384,35 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
 
     content = content.push(main_grid);
     content.into()
+}
+
+fn build_reachable_range_hint(app: &NvPanelApp) -> String {
+    if app.vf_curve.is_empty() {
+        return String::from("Curva V/F indisponivel");
+    }
+    if let Ok(v_cap_mv) = parse_vf_cap_mv(&app.vf_cap_mv_input) {
+        if let (Ok(anchor), Ok((min_khz, max_khz))) = (
+            find_vf_anchor_point(&app.vf_curve, v_cap_mv),
+            reachable_vf_cap_range_khz(&app.vf_curve, v_cap_mv),
+        ) {
+            return format!(
+                "Ancora #{} ({:.1} mV) | Alcance: {:.1} a {:.1} MHz",
+                anchor.index,
+                f64::from(anchor.voltage_uv) / 1000.0,
+                f64::from(min_khz) / 1000.0,
+                f64::from(max_khz) / 1000.0
+            );
+        }
+    }
+    let mut min_uv = u32::MAX;
+    let mut max_uv = 0u32;
+    for p in &app.vf_curve {
+        min_uv = min_uv.min(p.voltage_uv);
+        max_uv = max_uv.max(p.voltage_uv);
+    }
+    format!(
+        "Faixa curva: {} a {} mV | Passo 12.5 MHz",
+        min_uv / 1_000,
+        max_uv.div_ceil(1_000)
+    )
 }
