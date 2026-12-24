@@ -9,7 +9,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{
-    FanMode, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ,
+    CoreMode, FanMode, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ,
+    MEM_OFFSET_MIN_MHZ,
 };
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
@@ -171,6 +172,24 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         let p_max_w = f64::from(app.power_max_mw().max(app.power_min_mw() + 1_000)) as f32 / 1000.0;
         let eff_power_w = (f64::from(eff_power_mw) as f32 / 1000.0).clamp(p_min_w, p_max_w);
 
+        let uses_vf_curve =
+            prof.core.mode == CoreMode::NvApiVfCurve && !prof.core.point_offsets_khz.is_empty();
+        let core_badge = if uses_vf_curve {
+            format!("V/F ({} pts)", prof.core.point_offsets_khz.len())
+        } else {
+            format!("{:+} MHz", prof.core.offset_mhz)
+        };
+        let core_label = if uses_vf_curve {
+            "Core Offset (substitui curva V/F)"
+        } else {
+            "Core Offset"
+        };
+        let core_value = if uses_vf_curve {
+            format!("V/F ({} pts)", prof.core.point_offsets_khz.len())
+        } else {
+            format!("{:+} MHz", prof.core.offset_mhz)
+        };
+
         let mut col = column![
             row![
                 text(&prof.name)
@@ -180,8 +199,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 Space::with_width(Length::Fill),
                 status_badge(
                     format!(
-                        "{:+} MHz / {:+} MHz / {:.0} W / {} C",
-                        prof.core.offset_mhz, prof.mem_offset_mhz, eff_power_w, eff_temp_c
+                        "{core_badge} / {:+} MHz / {:.0} W / {} C",
+                        prof.mem_offset_mhz, eff_power_w, eff_temp_c
                     ),
                     BadgeTone::Neutral,
                 ),
@@ -189,12 +208,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .align_y(Alignment::Center),
             column![
                 row![
-                    text("Core Offset")
+                    text(core_label)
                         .font(theme::font_ui())
                         .size(theme::TEXT_LABEL)
                         .color(theme::TEXT_SECONDARY),
                     Space::with_width(Length::Fill),
-                    text(format!("{:+} MHz", prof.core.offset_mhz))
+                    text(core_value)
                         .font(theme::font_mono_semibold())
                         .size(theme::TEXT_LABEL)
                         .color(theme::TEXT_PRIMARY),

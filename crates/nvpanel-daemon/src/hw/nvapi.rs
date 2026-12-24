@@ -336,8 +336,8 @@ impl NvApi {
                 available: self.gpu_handles.len(),
             })?;
         let info = self.clock_client_clk_vf_points_get_info(handle)?;
-        let mut control =
-            self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
+        let snapshot = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
+        let mut control = snapshot.clone();
         for idx in 0..NVAPI_VF_POINTS_COUNT {
             if is_mask_bit_set(&info.vf_points_mask, idx)
                 && info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
@@ -347,7 +347,19 @@ impl NvApi {
                     ClockClientClkVfPointControlProgV1 { freq_offset_khz: 0 };
             }
         }
-        self.clock_client_clk_vf_points_set_control(handle, control.as_mut())
+        if let Err(err) = self.clock_client_clk_vf_points_set_control(handle, control.as_mut()) {
+            let mut rollback = snapshot;
+            if let Err(rollback_err) =
+                self.clock_client_clk_vf_points_set_control(handle, rollback.as_mut())
+            {
+                return Err(NvApiError::RollbackFailed {
+                    apply_status: err.to_string(),
+                    rollback_status: rollback_err.to_string(),
+                });
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn enum_physical_gpus(&self) -> Result<Vec<NvPhysicalGpuHandle>, NvApiError> {

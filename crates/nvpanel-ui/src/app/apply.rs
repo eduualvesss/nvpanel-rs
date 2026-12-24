@@ -5,8 +5,9 @@ use crate::ipc;
 use crate::staged::{compute_diff, AppSettingsSnapshot, ChangeDomain, ColorState};
 use crate::state::{BatchApplyOutcome, LogRecord, Message, Screen, ThreeDScope, ToastLevel};
 use iced::Task;
-use nvpanel_core::{CoreMode, GpuProfile};
+use nvpanel_core::{CoreMode, GpuProfile, PendingDisplayChange};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use tracing::{debug, warn};
 
 const THREE_D_GLOBAL_ERROR: &str =
@@ -38,14 +39,115 @@ pub(crate) struct BatchApplyPlan {
     pub(crate) attempted_domains: BTreeSet<ChangeDomain>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BatchApplyProgress {
+    pub(crate) recorded: bool,
+    pub(crate) tuning_done: bool,
+    pub(crate) vf_done: bool,
+    pub(crate) profile_saved: bool,
+    pub(crate) boot_updated: bool,
+    pub(crate) display_done: bool,
+    pub(crate) vibrance_done: bool,
+    pub(crate) cal_done: bool,
+    pub(crate) color_out_done: bool,
+    pub(crate) three_d_done: bool,
+    pub(crate) pending_display_change: Option<PendingDisplayChange>,
+}
+
+pub(crate) type SharedBatchApplyProgress = Arc<Mutex<BatchApplyProgress>>;
+
+fn lock_progress(
+    progress: &SharedBatchApplyProgress,
+) -> std::sync::MutexGuard<'_, BatchApplyProgress> {
+    match progress.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn update_progress(progress: &SharedBatchApplyProgress, f: impl FnOnce(&mut BatchApplyProgress)) {
+    let mut guard = lock_progress(progress);
+    f(&mut guard);
+}
+
+fn is_confirmed_profile_not_found(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let non_not_found_markers = [
+        "indisponivel",
+        "timeout",
+        "tempo limite",
+        "noreply",
+        "timedout",
+        "disconnected",
+        "serviceunknown",
+        "namehasnoowner",
+        "accessdenied",
+        "authfailed",
+        "polkit",
+        "permission denied",
+        "permissao negada",
+        "acesso negado",
+        "deserialize",
+        "deserializ",
+        "parse",
+        "corrupt",
+        "toml",
+        "inputoutput",
+        "io error",
+    ];
+    if non_not_found_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    if lower.contains("nao encontrado")
+        || lower.contains("não encontrado")
+        || lower.contains("not found")
+        || lower.contains("notfound")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+    {
+        return true;
+    }
+    let marker = "os error 2";
+    lower.match_indices(marker).any(|(idx, _)| {
+        lower
+            .as_bytes()
+            .get(idx + marker.len())
+            .is_none_or(|b| !b.is_ascii_digit())
+    })
+}
+
+pub(crate) fn classify_fetch_profile_result(
+    res: Result<GpuProfile, String>,
+) -> Result<Option<GpuProfile>, String> {
+    match res {
+        Ok(profile) => Ok(Some(profile)),
+        Err(err) if is_confirmed_profile_not_found(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn pending_matches_tuning(
+    pending: &BatchApplyPlan,
+    effective_staged: &AppSettingsSnapshot,
+) -> bool {
+    let mut staged_cmp = effective_staged.tuning.clone();
+    if pending.promoted_to_custom && staged_cmp.profile_name == "stock" {
+        staged_cmp.profile_name = pending.snapshot_for_apply.tuning.profile_name.clone();
+    }
+    staged_cmp == pending.snapshot_for_apply.tuning
+}
+
 impl BatchApplyPlan {
-    pub(crate) fn has_separate_vf_apply(&self) -> bool {
-        let profile_handles_vf = self.need_tuning
+    pub(crate) fn profile_handles_vf(&self) -> bool {
+        self.need_tuning
             && self.profile_opt.as_ref().is_some_and(|p| {
                 p.core.mode == CoreMode::NvApiVfCurve
                     || (p.core.mode == CoreMode::NvmlOffset && self.vf_offsets.is_empty())
-            });
-        self.need_vf && self.vf_validated && !profile_handles_vf
+            })
+    }
+
+    pub(crate) fn has_separate_vf_apply(&self) -> bool {
+        self.need_vf && self.vf_validated && !self.profile_handles_vf()
     }
 }
 
@@ -197,15 +299,27 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
     if app.apply_in_flight {
         return Ok(None);
     }
-    if let Some(plan) = &app.pending_profile_persistence {
-        return Ok(Some(plan.clone()));
-    }
-
     let owned = screen_owned_domains(app.active_screen);
     let effective_staged =
         revert_foreign_failed_domains(&app.staged, &app.applied, &app.failed_domains, owned);
     let diff = compute_diff(&app.applied, &effective_staged);
     if diff.is_empty() {
+        if let Some(pending) = &app.pending_profile_persistence {
+            if pending_matches_tuning(pending, &effective_staged)
+                && (pending.save_profile_to_disk || pending.update_boot_profile)
+            {
+                let mut retry = pending.clone();
+                retry.need_tuning = false;
+                retry.need_vf = false;
+                retry.need_display = false;
+                retry.need_vibrance = false;
+                retry.need_cal = false;
+                retry.need_color_out = false;
+                retry.need_three_d = false;
+                retry.attempted_domains.clear();
+                return Ok(Some(retry));
+            }
+        }
         return Ok(None);
     }
 
@@ -251,7 +365,7 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
         app.selected_three_d_program
             .as_deref()
             .filter(|s| !s.is_empty())
-            .and_then(|_| app.three_d_program_detail.clone())
+            .and_then(|sel| app.three_d_program_detail.clone().filter(|p| p.name == sel))
             .map(|mut p| {
                 p.env_3d = effective_staged.three_d.env_3d.clone();
                 p
@@ -354,7 +468,7 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
     let mut snapshot_for_apply = effective_staged;
     snapshot_for_apply.tuning.profile_name = target_profile_name;
 
-    Ok(Some(BatchApplyPlan {
+    let mut plan = BatchApplyPlan {
         need_tuning,
         need_vf,
         need_display,
@@ -375,7 +489,29 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
         three_d_target,
         snapshot_for_apply,
         attempted_domains,
-    }))
+    };
+
+    if let Some(pending) = &app.pending_profile_persistence {
+        if !plan.need_tuning
+            && !plan.need_vf
+            && pending_matches_tuning(pending, &plan.snapshot_for_apply)
+        {
+            if pending.save_profile_to_disk {
+                plan.save_profile_to_disk = true;
+            }
+            if pending.update_boot_profile {
+                plan.update_boot_profile = true;
+            }
+            if plan.profile_opt.is_none() && (plan.save_profile_to_disk || plan.update_boot_profile)
+            {
+                plan.profile_opt = pending.profile_opt.clone();
+            }
+            plan.persist_boot = pending.persist_boot;
+            plan.promoted_to_custom |= pending.promoted_to_custom;
+        }
+    }
+
+    Ok(Some(plan))
 }
 
 impl NvPanelApp {
@@ -391,11 +527,14 @@ impl NvPanelApp {
             }
         };
 
+        self.advance_apply_generation();
         self.invalidate_vf_curve_request();
         self.apply_in_flight = true;
         self.pending_apply_plan = Some(plan.clone());
+        let progress = Arc::new(Mutex::new(BatchApplyProgress::default()));
+        self.pending_apply_progress = Some(Arc::clone(&progress));
         let epoch = self.daemon_epoch;
-        Task::perform(execute_batch_apply(plan), move |res| {
+        Task::perform(execute_batch_apply(plan, progress), move |res| {
             Message::BatchApplyFinished(
                 epoch,
                 res.map_err(|err| (err.message, err.persistence_pending)),
@@ -413,6 +552,11 @@ impl NvPanelApp {
         }
         self.apply_in_flight = false;
         let submitted_plan = self.pending_apply_plan.take();
+        let progress = self
+            .pending_apply_progress
+            .take()
+            .map(|p| lock_progress(&p).clone())
+            .unwrap_or_default();
 
         match res {
             Ok(outcome) => {
@@ -467,17 +611,39 @@ impl NvPanelApp {
                 ])
             }
             Err((err, persistence_pending)) => {
-                if persistence_pending {
+                if progress.recorded {
+                    if let Some(ref plan) = submitted_plan {
+                        self.apply_completed_progress(plan, &progress, persistence_pending);
+                        if persistence_pending {
+                            self.pending_profile_persistence = plan.retry_with_progress(&progress);
+                        } else {
+                            self.pending_profile_persistence = None;
+                        }
+                    }
+                } else if persistence_pending {
                     if let Some(ref plan) = submitted_plan {
                         for &dom in &plan.attempted_domains {
                             apply_domain_snapshot(&mut self.applied, &plan.snapshot_for_apply, dom);
                             self.failed_domains.remove(&dom);
+                        }
+                        if plan.promoted_to_custom && self.staged.tuning.profile_name == "stock" {
+                            self.staged.tuning.profile_name =
+                                plan.snapshot_for_apply.tuning.profile_name.clone();
+                        }
+                        if plan.need_tuning || plan.need_vf {
+                            self.awaiting_post_apply_snapshot = true;
+                            if let Some(ref mut t) = self.telemetry {
+                                t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
+                            }
                         }
                         self.pending_profile_persistence = Some(plan.persistence_only_retry());
                     }
                 } else if let Some(ref plan) = submitted_plan {
                     self.failed_domains
                         .extend(plan.attempted_domains.iter().copied());
+                }
+                if let Some(chg) = progress.pending_display_change {
+                    self.pending_change = chg;
                 }
                 self.last_apply_error = Some(err.clone());
                 self.show_toast(ToastLevel::Error, err);
@@ -487,6 +653,98 @@ impl NvPanelApp {
                     self.fetch_kde_snapshot_task(),
                     self.fetch_logs_task(),
                 ])
+            }
+        }
+    }
+
+    fn apply_completed_progress(
+        &mut self,
+        plan: &BatchApplyPlan,
+        progress: &BatchApplyProgress,
+        persistence_pending: bool,
+    ) {
+        if progress.tuning_done {
+            for dom in [ChangeDomain::Tuning, ChangeDomain::Fan] {
+                if plan.attempted_domains.contains(&dom) {
+                    apply_domain_snapshot(&mut self.applied, &plan.snapshot_for_apply, dom);
+                    self.failed_domains.remove(&dom);
+                }
+            }
+            if plan.promoted_to_custom && self.staged.tuning.profile_name == "stock" {
+                self.staged.tuning.profile_name =
+                    plan.snapshot_for_apply.tuning.profile_name.clone();
+            }
+        }
+        if progress.vf_done && plan.attempted_domains.contains(&ChangeDomain::VfCurve) {
+            apply_domain_snapshot(
+                &mut self.applied,
+                &plan.snapshot_for_apply,
+                ChangeDomain::VfCurve,
+            );
+            self.failed_domains.remove(&ChangeDomain::VfCurve);
+        }
+        if progress.display_done && plan.attempted_domains.contains(&ChangeDomain::Display) {
+            apply_domain_snapshot(
+                &mut self.applied,
+                &plan.snapshot_for_apply,
+                ChangeDomain::Display,
+            );
+            self.failed_domains.remove(&ChangeDomain::Display);
+        }
+        if progress.vibrance_done {
+            self.applied.color.vibrance = plan.snapshot_for_apply.color.vibrance;
+        }
+        if progress.cal_done {
+            self.applied.color.calibration = plan.snapshot_for_apply.color.calibration;
+            self.applied.color.target = plan.snapshot_for_apply.color.target;
+        }
+        let color_complete = (!plan.need_vibrance || progress.vibrance_done)
+            && (!plan.need_cal || progress.cal_done);
+        if color_complete && plan.attempted_domains.contains(&ChangeDomain::Color) {
+            apply_domain_snapshot(
+                &mut self.applied,
+                &plan.snapshot_for_apply,
+                ChangeDomain::Color,
+            );
+            self.failed_domains.remove(&ChangeDomain::Color);
+        }
+        if progress.color_out_done && plan.attempted_domains.contains(&ChangeDomain::ColorOutput) {
+            apply_domain_snapshot(
+                &mut self.applied,
+                &plan.snapshot_for_apply,
+                ChangeDomain::ColorOutput,
+            );
+            self.failed_domains.remove(&ChangeDomain::ColorOutput);
+        }
+        if progress.three_d_done && plan.attempted_domains.contains(&ChangeDomain::ThreeD) {
+            apply_domain_snapshot(
+                &mut self.applied,
+                &plan.snapshot_for_apply,
+                ChangeDomain::ThreeD,
+            );
+            self.failed_domains.remove(&ChangeDomain::ThreeD);
+        }
+
+        if progress.tuning_done || progress.vf_done {
+            self.awaiting_post_apply_snapshot = true;
+            if let Some(ref mut t) = self.telemetry {
+                t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
+            }
+        }
+
+        if !persistence_pending {
+            for &dom in &plan.attempted_domains {
+                let done = match dom {
+                    ChangeDomain::Tuning | ChangeDomain::Fan => progress.tuning_done,
+                    ChangeDomain::VfCurve => progress.vf_done,
+                    ChangeDomain::Display => progress.display_done,
+                    ChangeDomain::Color => color_complete,
+                    ChangeDomain::ColorOutput => progress.color_out_done,
+                    ChangeDomain::ThreeD => progress.three_d_done,
+                };
+                if !done {
+                    self.failed_domains.insert(dom);
+                }
             }
         }
     }
@@ -503,6 +761,56 @@ impl BatchApplyPlan {
         retry.need_color_out = false;
         retry.attempted_domains.clear();
         retry
+    }
+
+    fn retry_with_progress(&self, progress: &BatchApplyProgress) -> Option<Self> {
+        let mut retry = self.clone();
+        if progress.tuning_done {
+            retry.need_tuning = false;
+            retry.attempted_domains.remove(&ChangeDomain::Tuning);
+            retry.attempted_domains.remove(&ChangeDomain::Fan);
+        }
+        if progress.vf_done {
+            retry.need_vf = false;
+            retry.attempted_domains.remove(&ChangeDomain::VfCurve);
+        }
+        if progress.profile_saved {
+            retry.save_profile_to_disk = false;
+        }
+        if progress.boot_updated {
+            retry.update_boot_profile = false;
+        }
+        if progress.display_done {
+            retry.need_display = false;
+            retry.attempted_domains.remove(&ChangeDomain::Display);
+        }
+        if progress.vibrance_done {
+            retry.need_vibrance = false;
+        }
+        if progress.cal_done {
+            retry.need_cal = false;
+        }
+        if !retry.need_vibrance && !retry.need_cal {
+            retry.attempted_domains.remove(&ChangeDomain::Color);
+        }
+        if progress.color_out_done {
+            retry.need_color_out = false;
+            retry.attempted_domains.remove(&ChangeDomain::ColorOutput);
+        }
+        if progress.three_d_done {
+            retry.need_three_d = false;
+            retry.attempted_domains.remove(&ChangeDomain::ThreeD);
+        }
+        let has_work = retry.need_tuning
+            || retry.need_vf
+            || retry.save_profile_to_disk
+            || retry.update_boot_profile
+            || retry.need_display
+            || retry.need_vibrance
+            || retry.need_cal
+            || retry.need_color_out
+            || retry.need_three_d;
+        has_work.then_some(retry)
     }
 }
 
@@ -530,14 +838,27 @@ impl BatchApplyError {
     }
 }
 
-async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, BatchApplyError> {
+async fn execute_batch_apply(
+    plan: BatchApplyPlan,
+    progress: SharedBatchApplyProgress,
+) -> Result<BatchApplyOutcome, BatchApplyError> {
+    update_progress(&progress, |p| {
+        p.recorded = true;
+    });
     let mut done = Vec::new();
     let mut pending_display_change = None;
+    let profile_handles_vf = plan.profile_handles_vf();
     let separate_vf = plan.has_separate_vf_apply();
 
     if let Some(ref prof) = plan.profile_opt {
         if plan.need_tuning {
             ipc::apply_profile(prof.clone()).await?;
+            update_progress(&progress, |p| {
+                p.tuning_done = true;
+                if plan.need_vf && profile_handles_vf {
+                    p.vf_done = true;
+                }
+            });
             done.push(String::from("Tuning"));
             if prof.core.mode == CoreMode::NvApiVfCurve {
                 done.push(String::from("Curva V/F"));
@@ -547,6 +868,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
 
     if separate_vf {
         ipc::apply_vf_curve(plan.vf_offsets).await?;
+        update_progress(&progress, |p| {
+            p.vf_done = true;
+        });
         done.push(String::from("Curva V/F"));
     }
 
@@ -559,7 +883,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             plan.persist_boot,
         );
         if actions.need_disk_profile() {
-            let existing = ipc::fetch_profile(prof.name.clone()).await.ok();
+            let existing =
+                classify_fetch_profile_result(ipc::fetch_profile(prof.name.clone()).await)
+                    .map_err(BatchApplyError::persistence)?;
             let (disk_prof, merged_three_d) = merge_disk_profile_for_save(
                 prof,
                 existing.as_ref(),
@@ -570,6 +896,14 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
                 ipc::save_profile(disk_prof.clone())
                     .await
                     .map_err(BatchApplyError::persistence)?;
+                update_progress(&progress, |p| {
+                    if actions.save_profile {
+                        p.profile_saved = true;
+                    }
+                    if merged_three_d {
+                        p.three_d_done = true;
+                    }
+                });
                 if actions.save_profile {
                     done.push(String::from("Perfil Salvo"));
                 }
@@ -582,6 +916,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
                 ipc::set_boot_profile(disk_prof)
                     .await
                     .map_err(BatchApplyError::persistence)?;
+                update_progress(&progress, |p| {
+                    p.boot_updated = true;
+                });
                 done.push(String::from("Boot"));
             }
         }
@@ -589,6 +926,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             ipc::set_boot_profile(GpuProfile::stock_default())
                 .await
                 .map_err(BatchApplyError::persistence)?;
+            update_progress(&progress, |p| {
+                p.boot_updated = true;
+            });
             done.push(String::from("Boot"));
         }
     }
@@ -604,6 +944,10 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             .into());
         }
         let chg = ipc::apply_mode(out_name.clone(), plan.mode_id).await?;
+        update_progress(&progress, |p| {
+            p.display_done = true;
+            p.pending_display_change = Some(chg.clone());
+        });
         pending_display_change = Some(chg);
         done.push(String::from("Modo de Video"));
     }
@@ -613,6 +957,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             return Err(String::from(MISSING_OUTPUT_ERROR).into());
         };
         let applied_vib = ipc::set_vibrance(out_name.clone(), plan.color.vibrance).await?;
+        update_progress(&progress, |p| {
+            p.vibrance_done = true;
+        });
         debug!(output = %out_name, vibrance = applied_vib, "Digital Vibrance aplicado");
         done.push(String::from("Digital Vibrance"));
     }
@@ -627,6 +974,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             plan.color.calibration,
         )
         .await?;
+        update_progress(&progress, |p| {
+            p.cal_done = true;
+        });
         debug!(output = %out_name, %icc_path, "calibracao ICC aplicada");
         done.push(String::from("Calibracao ICC"));
     }
@@ -641,6 +991,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
             plan.color.color_range,
         )
         .await?;
+        update_progress(&progress, |p| {
+            p.color_out_done = true;
+        });
         done.push(String::from("Saida de Cor"));
     }
 
@@ -648,11 +1001,15 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
         let Some(prof) = plan.three_d_target else {
             return Err(String::from(THREE_D_GLOBAL_ERROR).into());
         };
-        let existing = ipc::fetch_profile(prof.name.clone()).await.ok();
+        let existing = classify_fetch_profile_result(ipc::fetch_profile(prof.name.clone()).await)
+            .map_err(BatchApplyError::persistence)?;
         let disk_prof = merge_three_d_only(&prof, existing);
         ipc::save_profile(disk_prof)
             .await
             .map_err(BatchApplyError::persistence)?;
+        update_progress(&progress, |p| {
+            p.three_d_done = true;
+        });
         done.push(String::from("Configuracoes 3D"));
     }
 

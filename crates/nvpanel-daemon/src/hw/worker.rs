@@ -468,7 +468,9 @@ fn apply_vf_curve_atomic<B: GpuBackend>(
         let normalized_offsets =
             normalize_vf_rounding_jitter(&reading.points, point_offsets_khz, false)?;
         if normalized_offsets.is_empty() {
-            backend.reset_vf_point_offsets()?;
+            backend
+                .reset_vf_point_offsets()
+                .map_err(map_nvapi_rollback_err)?;
         } else {
             backend
                 .apply_vf_point_offsets(&normalized_offsets)
@@ -479,7 +481,9 @@ fn apply_vf_curve_atomic<B: GpuBackend>(
 
     if let Err(err) = res {
         if cleared_nvml {
-            if let Err(rb_err) = backend.restore_snapshot(&snap) {
+            let mut rollback_snap = snap.clone();
+            rollback_snap.temp_limit_c = 0;
+            if let Err(rb_err) = backend.restore_snapshot(&rollback_snap) {
                 error!("falha no rollback de core_offset_mhz apos erro V/F ({err}): {rb_err}");
                 return Err(HwError::RollbackFailed {
                     apply_error: err.to_string(),
@@ -719,6 +723,28 @@ fn stabilize_vf_flatline_for_temp_drift(
     Some(stabilized)
 }
 
+/// Normaliza jitter de arredondamento sub-1 MHz e, em caso de curva nao
+/// monotonica causada por drift termico em plato V/F achatado, tenta estabilizar
+/// a cauda antes de rejeitar com `NonMonotonicVfCurve`.
+pub(crate) fn normalize_and_stabilize_vf_offsets(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+) -> Result<BTreeMap<u8, i32>, HwError> {
+    match normalize_vf_rounding_jitter(current_points, point_offsets_khz, true) {
+        Ok(offsets) => Ok(offsets),
+        Err(err @ HwError::NonMonotonicVfCurve { .. }) => {
+            if let Some(stabilized) =
+                stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)
+            {
+                normalize_vf_rounding_jitter(current_points, &stabilized, true)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Valida os limites de offset por ponto e a monotonia nao-decrescente da curva
 /// V/F resultante. Curvas achatadas (`eff == prev_eff`) sao explicitamente permitidas.
 pub fn validate_vf_curve_application(
@@ -889,24 +915,10 @@ fn apply_profile_atomic<B: GpuBackend>(
                 backend.set_core_offset_mhz(profile.core.offset_mhz)?;
             }
             let current_vf = backend.read_vf_curve()?;
-            let normalized_offsets = match normalize_vf_rounding_jitter(
+            let normalized_offsets = normalize_and_stabilize_vf_offsets(
                 &current_vf.points,
                 &profile.core.point_offsets_khz,
-                true,
-            ) {
-                Ok(offsets) => offsets,
-                Err(err @ HwError::NonMonotonicVfCurve { .. }) => {
-                    if let Some(stabilized) = stabilize_vf_flatline_for_temp_drift(
-                        &current_vf.points,
-                        &profile.core.point_offsets_khz,
-                    ) {
-                        normalize_vf_rounding_jitter(&current_vf.points, &stabilized, true)?
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
-            };
+            )?;
             let prior_offsets = current_vf
                 .points
                 .iter()
@@ -1236,6 +1248,7 @@ mod tests {
         applied_vf_offsets: BTreeMap<u8, i32>,
         custom_vf_base_points: Option<Vec<(u8, u32, u32)>>,
         call_order: Vec<&'static str>,
+        last_restored_temp_limit_c: Option<u32>,
         write_calls: usize,
         reset_called: bool,
     }
@@ -1283,6 +1296,7 @@ mod tests {
                 applied_vf_offsets: BTreeMap::new(),
                 custom_vf_base_points: None,
                 call_order: Vec::new(),
+                last_restored_temp_limit_c: None,
                 write_calls: 0,
                 reset_called: false,
             }));
@@ -1505,6 +1519,7 @@ mod tests {
         fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.call_order.push("restore_snapshot");
+            st.last_restored_temp_limit_c = Some(snap.temp_limit_c);
             st.power_limit_mw = snap.power_limit_mw;
             if snap.temp_limit_c > 0 {
                 st.temp_limit_c = snap.temp_limit_c;
@@ -2100,7 +2115,12 @@ mod tests {
         non_mono.insert(3, -200_000);
         let err = worker.apply_vf_curve(non_mono).await.unwrap_err();
         assert!(matches!(err, HwError::NonMonotonicVfCurve { .. }));
-        assert_eq!(state.lock().unwrap().core_offset_mhz, 210);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.core_offset_mhz, 210);
+            assert_eq!(st.last_restored_temp_limit_c, Some(0));
+            assert!(!st.call_order.contains(&"set_temp_limit_c"));
+        }
 
         // Aplicacao V/F valida deve zerar core_offset_mhz para nao conflitar no GP106
         let mut valid = BTreeMap::new();

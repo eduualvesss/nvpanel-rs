@@ -12,18 +12,50 @@ use nvpanel_core::{
 };
 
 impl NvPanelApp {
+    fn selected_three_d_program_ready(&self) -> bool {
+        matches!(
+            (&self.selected_three_d_program, &self.three_d_program_detail),
+            (Some(sel), Some(detail)) if !sel.is_empty() && detail.name == *sel
+        )
+    }
+
     pub(crate) fn update_three_d_profiles_and_logs(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectThreeDScope(scope) => {
+                let scope_changed = self.three_d_scope != scope;
                 self.three_d_scope = scope;
                 self.three_d_detail_request_id = self.three_d_detail_request_id.wrapping_add(1);
+                if scope_changed {
+                    self.three_d_program_detail = None;
+                    if scope == ThreeDScope::Program {
+                        self.applied.three_d.env_3d.clear();
+                        self.staged.three_d.env_3d.clear();
+                        if let Some(prog) = self.selected_three_d_program.clone() {
+                            return self.fetch_three_d_program_task(prog);
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::SelectThreeDProgram(prog) => {
+                self.three_d_detail_request_id = self.three_d_detail_request_id.wrapping_add(1);
                 if prog != "(nenhum perfil salvo)" {
+                    if self.selected_three_d_program.as_deref() != Some(prog.as_str()) {
+                        self.three_d_program_detail = None;
+                        self.applied.three_d.env_3d.clear();
+                        self.staged.three_d.env_3d.clear();
+                    } else if self
+                        .three_d_program_detail
+                        .as_ref()
+                        .is_some_and(|p| p.name != prog)
+                    {
+                        self.three_d_program_detail = None;
+                    }
                     self.selected_three_d_program = Some(prog.clone());
                     return self.fetch_three_d_program_task(prog);
                 }
+                self.selected_three_d_program = None;
+                self.three_d_program_detail = None;
                 Task::none()
             }
             Message::ThreeDProgramLoaded(epoch, req_id, res) => {
@@ -71,6 +103,7 @@ impl NvPanelApp {
                             .filter(|&v| v > 0)
                             .unwrap_or(83);
                         let is_boot = self.boot_profile.as_ref().is_some_and(|b| b.name == name);
+                        self.pending_profile_persistence = None;
                         self.staged.tuning =
                             TuningState::from_profile(&p, def_pw, def_temp, is_boot);
                         self.sync_input_buffers_from_staged();
@@ -93,6 +126,11 @@ impl NvPanelApp {
                 Task::none()
             }
             Message::SetThreeDOption(key, value) => {
+                if self.three_d_scope == ThreeDScope::Program
+                    && !self.selected_three_d_program_ready()
+                {
+                    return Task::none();
+                }
                 self.selected_three_d_key = key.clone();
                 if value.is_empty() {
                     self.staged.three_d.env_3d.remove(&key);
@@ -101,7 +139,18 @@ impl NvPanelApp {
                 }
                 Task::none()
             }
-            Message::SaveProgramThreeD => self.start_batch_apply(),
+            Message::SaveProgramThreeD => {
+                if self.three_d_scope == ThreeDScope::Program
+                    && !self.selected_three_d_program_ready()
+                {
+                    self.show_toast(
+                        ToastLevel::Error,
+                        "Aguarde o carregamento do perfil selecionado antes de salvar configuracoes 3D.",
+                    );
+                    return Task::none();
+                }
+                self.start_batch_apply()
+            }
             Message::SelectProfile(name) => {
                 self.selected_profile_name = Some(name.clone());
                 self.pending_delete_profile = None;
@@ -353,6 +402,7 @@ impl NvPanelApp {
                 } else {
                     prof.core.offset_mhz
                 };
+                self.advance_apply_generation();
                 self.pending_profile_apply = Some(PendingProfileApply {
                     submitted_tuning: self.staged.tuning.clone(),
                     inspector_rev: self.inspector_edit_revision,
@@ -434,6 +484,7 @@ impl NvPanelApp {
                 let pending = self.pending_profile_apply.take();
                 match res {
                     Ok(()) => {
+                        self.pending_profile_persistence = None;
                         let staging_unchanged = pending
                             .as_ref()
                             .is_none_or(|p| self.staged.tuning == p.submitted_tuning);
@@ -504,6 +555,12 @@ impl NvPanelApp {
                             }
                             if self.staged.tuning.profile_name == name {
                                 self.staged.tuning.profile_name = String::from("custom");
+                            }
+                            if self.pending_profile_persistence.as_ref().is_some_and(|p| {
+                                p.profile_opt.as_ref().is_some_and(|prof| prof.name == name)
+                                    || p.three_d_target.as_ref().is_some_and(|td| td.name == name)
+                            }) {
+                                self.pending_profile_persistence = None;
                             }
                         }
                         self.show_toast(ToastLevel::Success, ok_msg);

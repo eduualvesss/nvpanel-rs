@@ -4,7 +4,9 @@
 use crate::hw::backend::HwError;
 use crate::hw::nvapi::{NvApiError, VF_WRITE_VALIDATED};
 use crate::hw::nvml::read_sysfs_bool;
-use crate::hw::worker::{validate_vf_point_offsets, HardwareWorkerHandle};
+use crate::hw::worker::{
+    normalize_and_stabilize_vf_offsets, validate_vf_point_offsets, HardwareWorkerHandle,
+};
 use crate::leases::{LeaseError, LeaseManager};
 use crate::polkit::{
     PolkitAuthorizer, PolkitError, ACTION_ACQUIRE_LEASE, ACTION_APPLY_PROFILE,
@@ -392,7 +394,7 @@ impl DaemonState {
             .map_err(hw_err_to_fdo)?;
         let _guard = self.apply_lock.lock().await;
 
-        let (previous_base, should_apply_now) = {
+        let (previous_base, pending_deferred_base) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             let prev = mgr.base_profile().clone();
             let next_base = next_base_for_vf_curve(&prev, &point_offsets_khz);
@@ -401,17 +403,35 @@ impl DaemonState {
                 validate_vf_point_offsets(&next_base.core.point_offsets_khz)
                     .map_err(hw_err_to_fdo)?;
             }
-            let apply_now = mgr.set_base_profile(next_base);
-            (prev, apply_now)
+            if !mgr.is_empty() {
+                (prev, Some(next_base))
+            } else {
+                let _ = mgr.set_base_profile(next_base);
+                (prev, None)
+            }
         };
 
-        if !should_apply_now {
-            self.invalidate_read_cache();
-            self.log_event(
-                "IPC",
-                "ApplyVfCurve atualizado como base (lease ativo mantem hardware)",
-            );
-            return Ok(());
+        if let Some(next_base) = pending_deferred_base {
+            if next_base.core.mode == CoreMode::NvApiVfCurve {
+                let current_vf = self.worker.read_vf_curve().await.map_err(hw_err_to_fdo)?;
+                normalize_and_stabilize_vf_offsets(
+                    &current_vf.points,
+                    &next_base.core.point_offsets_khz,
+                )
+                .map_err(hw_err_to_fdo)?;
+            }
+            let apply_now = {
+                let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
+                mgr.set_base_profile(next_base)
+            };
+            if !apply_now {
+                self.invalidate_read_cache();
+                self.log_event(
+                    "IPC",
+                    "ApplyVfCurve atualizado como base (lease ativo mantem hardware)",
+                );
+                return Ok(());
+            }
         }
 
         if let Err(err) = self.lock_coordinator.acquire() {
@@ -961,7 +981,9 @@ fn validate_profile_against_limits(
         } else {
             profile.temp_limit_c
         };
-        if target_temp_c < limits.temp_min_c || target_temp_c > limits.temp_max_c {
+        if (target_temp_c != 0 || profile.temp_limit_c != 0)
+            && (target_temp_c < limits.temp_min_c || target_temp_c > limits.temp_max_c)
+        {
             return Err(HwError::TempLimitOutOfRange {
                 requested_c: target_temp_c,
                 min_c: limits.temp_min_c,
@@ -2642,5 +2664,113 @@ mod tests {
             hw_err_to_fdo(err_range),
             fdo::Error::InvalidArgs(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn validate_profile_against_limits_skips_unavailable_default_temp_limit() {
+        let limits = GpuLimits {
+            power_min_mw: 60_000,
+            power_max_mw: 140_000,
+            power_default_mw: 120_000,
+            temp_min_c: 60,
+            temp_max_c: 92,
+            temp_default_c: 0,
+            fan_count: 1,
+            fan_min_speed_percent: 0,
+            fan_max_speed_percent: 100,
+            locked_clocks_supported: false,
+        };
+
+        let mut stock_temp = make_profile("temp-default-zero", 120_000, 0, 0);
+        stock_temp.temp_limit_c = 0;
+        assert!(validate_profile_against_limits(&stock_temp, &limits).is_ok());
+
+        let mut explicit_out_of_range = stock_temp.clone();
+        explicit_out_of_range.temp_limit_c = 50;
+        assert!(matches!(
+            validate_profile_against_limits(&explicit_out_of_range, &limits),
+            Err(HwError::TempLimitOutOfRange {
+                requested_c: 50,
+                min_c: 60,
+                max_c: 92,
+            })
+        ));
+
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("temp_default_zero", polkit);
+        fixture.hw_state.lock().unwrap().limits.temp_default_c = 0;
+
+        fixture
+            .state
+            .save_profile_as(":1.10", stock_temp.clone())
+            .await
+            .unwrap();
+        fixture
+            .state
+            .set_boot_profile_as(":1.10", stock_temp.clone())
+            .await
+            .unwrap();
+        let lease = fixture
+            .state
+            .acquire_lease_as(":1.20", "temp-default-zero", 6200)
+            .await
+            .unwrap();
+        assert_eq!(lease.profile_name, "temp-default-zero");
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_vf_curve_as_rejects_non_monotonic_under_active_lease_preserving_base_profile() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("vf_non_mono_under_lease", polkit);
+
+        let base = make_profile("base-mono", 115_000, 25, 60);
+        fixture
+            .state
+            .apply_profile_as(":1.10", base.clone())
+            .await
+            .unwrap();
+
+        let game = make_profile("game-lease", 135_000, 80, 180);
+        fixture.state.save_profile_as(":1.10", game).await.unwrap();
+        let lease = fixture
+            .state
+            .acquire_lease_as(":1.20", "game-lease", 6150)
+            .await
+            .unwrap();
+
+        let non_mono = BTreeMap::from([(2u8, 0i32), (3u8, -200_000i32)]);
+        let err = fixture
+            .state
+            .apply_vf_curve_as(":1.10", non_mono)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, fdo::Error::InvalidArgs(_)),
+            "esperado InvalidArgs para curva nao monotonica sob lease ativo, obtido: {err:?}"
+        );
+
+        // base_profile permanece intacto apos rejeicao
+        {
+            let mgr = fixture.state.leases.lock().unwrap();
+            assert_eq!(mgr.base_profile(), &base);
+        }
+
+        // Ao liberar o lease, o base_profile original e restaurado no hardware
+        fixture
+            .state
+            .release_lease_as(":1.20", &lease.lease_id)
+            .await
+            .unwrap();
+        {
+            let st = fixture.hw_state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 115_000);
+            assert_eq!(st.core_offset_mhz, 25);
+            assert_eq!(st.mem_offset_mhz, 60);
+            assert!(st.applied_vf_offsets.is_empty());
+        }
+
+        fixture.worker.shutdown().await.unwrap();
     }
 }

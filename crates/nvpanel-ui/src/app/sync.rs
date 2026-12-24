@@ -14,19 +14,25 @@ use nvpanel_core::{
 use tracing::warn;
 
 impl NvPanelApp {
+    pub(crate) fn advance_apply_generation(&mut self) {
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+    }
+
     pub(crate) fn fetch_daemon_snapshot_task(&mut self) -> Task<Message> {
         let epoch = self.daemon_epoch;
+        let generation = self.apply_generation;
         let forced_capture = self
             .clear_tuning_dirty_on_snapshot
             .then(|| self.staged.tuning.clone());
         self.clear_tuning_dirty_on_snapshot = false;
         if let Some(capture) = forced_capture {
+            self.forced_snapshot_generation = Some(generation);
             Task::perform(ipc::fetch_daemon_snapshot(), move |res| {
                 Message::ForcedDaemonSnapshotLoaded(epoch, capture.clone(), res.map(Box::new))
             })
         } else {
             Task::perform(ipc::fetch_daemon_snapshot(), move |res| {
-                Message::DaemonSnapshotLoaded(epoch, res.map(Box::new))
+                Message::DaemonSnapshotLoaded(epoch, generation, res.map(Box::new))
             })
         }
     }
@@ -100,9 +106,10 @@ impl NvPanelApp {
     pub(crate) fn handle_daemon_snapshot_loaded(
         &mut self,
         epoch: u64,
+        generation: u64,
         res: Result<Box<DaemonSnapshot>, String>,
     ) -> Task<Message> {
-        self.handle_daemon_snapshot_loaded_with_capture(epoch, None, res)
+        self.handle_daemon_snapshot_loaded_with_capture(epoch, generation, None, res)
     }
 
     pub(crate) fn handle_forced_daemon_snapshot_loaded(
@@ -111,16 +118,21 @@ impl NvPanelApp {
         capture: TuningState,
         res: Result<Box<DaemonSnapshot>, String>,
     ) -> Task<Message> {
-        self.handle_daemon_snapshot_loaded_with_capture(epoch, Some(capture), res)
+        let generation = self
+            .forced_snapshot_generation
+            .take()
+            .unwrap_or(self.apply_generation);
+        self.handle_daemon_snapshot_loaded_with_capture(epoch, generation, Some(capture), res)
     }
 
     fn handle_daemon_snapshot_loaded_with_capture(
         &mut self,
         epoch: u64,
+        generation: u64,
         force_capture: Option<TuningState>,
         res: Result<Box<DaemonSnapshot>, String>,
     ) -> Task<Message> {
-        if epoch != self.daemon_epoch {
+        if epoch != self.daemon_epoch || generation != self.apply_generation {
             return Task::none();
         }
         match res {
@@ -207,11 +219,13 @@ impl NvPanelApp {
                     new_tuning.fan_curve = self.applied.tuning.fan_curve.clone();
                     new_tuning.fan_update_interval_ms = self.applied.tuning.fan_update_interval_ms;
                 }
+                let vf_curve_is_current = self.vf_curve_generation == self.apply_generation;
                 if snap.telemetry.core_offset_mhz != 0 {
                     new_tuning.vf_offsets_khz.clear();
                 } else if (force_sync_vf
                     || (self.telemetry.is_none() && self.applied.tuning.vf_offsets_khz.is_empty()))
                     && !self.vf_curve.is_empty()
+                    && vf_curve_is_current
                 {
                     new_tuning.vf_offsets_khz = self
                         .vf_curve
@@ -395,6 +409,7 @@ impl NvPanelApp {
                 }
 
                 self.vf_curve = points;
+                self.vf_curve_generation = self.apply_generation;
                 if self.selected_vf_point_idx.is_none() && !self.vf_curve.is_empty() {
                     self.selected_vf_point_idx = Some(self.vf_curve.len() / 2);
                 }
@@ -453,11 +468,15 @@ impl NvPanelApp {
         self.open_menu = None;
         self.daemon_epoch = self.daemon_epoch.wrapping_add(1);
         self.kde_epoch = self.kde_epoch.wrapping_add(1);
+        self.advance_apply_generation();
         self.daemon_status = ServiceStatus::Connecting;
         self.kde_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
         self.pending_apply_plan = None;
+        self.pending_apply_progress = None;
+        self.pending_profile_persistence = None;
         self.pending_profile_apply = None;
+        self.forced_snapshot_generation = None;
         self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.pending_sync_in_flight = false;
@@ -473,10 +492,14 @@ impl NvPanelApp {
 
     pub(crate) fn handle_reconnect_daemon(&mut self) -> Task<Message> {
         self.daemon_epoch = self.daemon_epoch.wrapping_add(1);
+        self.advance_apply_generation();
         self.daemon_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
         self.pending_apply_plan = None;
+        self.pending_apply_progress = None;
+        self.pending_profile_persistence = None;
         self.pending_profile_apply = None;
+        self.forced_snapshot_generation = None;
         self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.invalidate_vf_curve_request();

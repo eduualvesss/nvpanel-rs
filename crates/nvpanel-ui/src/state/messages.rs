@@ -39,7 +39,7 @@ pub enum Message {
 
     // --- Ciclo de vida / Polling ---
     Tick,
-    DaemonSnapshotLoaded(u64, Result<Box<DaemonSnapshot>, String>),
+    DaemonSnapshotLoaded(u64, u64, Result<Box<DaemonSnapshot>, String>),
     ForcedDaemonSnapshotLoaded(
         u64,
         crate::staged::TuningState,

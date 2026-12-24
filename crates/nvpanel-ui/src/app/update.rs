@@ -59,10 +59,12 @@ impl NvPanelApp {
 
             // --- Rodape persistente ---
             Message::DiscardStagedChanges => {
+                self.pending_profile_persistence = None;
                 self.staged = self.applied.clone();
                 self.finish_discard("Alteracoes pendentes descartadas.")
             }
             Message::DiscardFailedDomains => {
+                self.pending_profile_persistence = None;
                 let to_revert: Vec<ChangeDomain> = self.failed_domains.iter().copied().collect();
                 for dom in to_revert {
                     apply_domain_snapshot(&mut self.staged, &self.applied, dom);
@@ -93,6 +95,7 @@ impl NvPanelApp {
                 if self.three_d_scope == ThreeDScope::Global {
                     defaults.three_d.env_3d = self.applied.three_d.env_3d.clone();
                 }
+                self.pending_profile_persistence = None;
                 self.staged = defaults;
                 self.failed_domains.clear();
                 self.last_apply_error = None;
@@ -115,8 +118,8 @@ impl NvPanelApp {
 
             // --- Polling / Snapshots ---
             Message::Tick => self.handle_tick(),
-            Message::DaemonSnapshotLoaded(epoch, res) => {
-                self.handle_daemon_snapshot_loaded(epoch, res)
+            Message::DaemonSnapshotLoaded(epoch, generation, res) => {
+                self.handle_daemon_snapshot_loaded(epoch, generation, res)
             }
             Message::ForcedDaemonSnapshotLoaded(epoch, capture, res) => {
                 self.handle_forced_daemon_snapshot_loaded(epoch, capture, res)
@@ -448,6 +451,7 @@ impl NvPanelApp {
                 .as_ref()
                 .map(|t| t.default_temp_limit_c)
                 .unwrap_or(83);
+            self.pending_profile_persistence = None;
             self.staged.tuning =
                 TuningState::from_profile(&GpuProfile::stock_default(), def_pw, def_temp, false);
             self.sync_input_buffers_from_staged();

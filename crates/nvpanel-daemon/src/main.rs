@@ -80,40 +80,108 @@ fn should_skip_hw_reset_for_test(is_root: bool, env_skip: Option<&str>) -> bool 
     !is_root && env_skip == Some("1")
 }
 
-/// Le o baseline persistido de `stock_temp_limit_c`, aceitando apenas valores
-/// inteiros dentro da faixa sanitaria absoluta `40..=110` C.
-fn read_persisted_stock_temp_limit(path: &Path) -> Option<u32> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let parsed = raw.trim().parse::<u32>().ok()?;
+/// Normaliza a identidade estavel da GPU (UUID ou fallback PCI/nome),
+/// rejeitando strings vazias ou com caracteres de controle.
+fn normalize_gpu_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Faz parse do arquivo `stock_temp_limit_c` associado a identidade da GPU.
+/// Formato oficial:
+/// ```text
+/// gpu_id=<identificador>
+/// temp_limit_c=<valor>
+/// ```
+/// Arquivos legados sem identidade ou pertencentes a outra GPU retornam `None`
+/// para forcar recaptura atomica com identidade vinculada.
+fn parse_persisted_stock_temp_limit(raw: &str, expected_gpu_id: &str) -> Option<u32> {
+    let expected = normalize_gpu_identity(expected_gpu_id)?;
+    let mut gpu_id: Option<&str> = None;
+    let mut temp_limit_c: Option<u32> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("gpu_id=") {
+            if gpu_id.is_some() {
+                return None;
+            }
+            gpu_id = Some(val.trim());
+        } else {
+            let val = trimmed.strip_prefix("temp_limit_c=")?;
+            if temp_limit_c.is_some() {
+                return None;
+            }
+            temp_limit_c = Some(val.trim().parse::<u32>().ok()?);
+        }
+    }
+
+    if gpu_id != Some(expected.as_str()) {
+        return None;
+    }
+    let parsed = temp_limit_c?;
     (STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C)
         .contains(&parsed)
         .then_some(parsed)
 }
 
-/// Le e valida o baseline persistido contra a faixa sanitaria e a faixa suportada
-/// pela VBIOS (`min_c..=max_c`).
-fn read_validated_stock_temp_limit(path: &Path, min_c: u32, max_c: u32) -> Option<u32> {
+/// Le o baseline persistido de `stock_temp_limit_c` apenas quando pertence a
+/// GPU identificada por `expected_gpu_id` e esta dentro da faixa sanitaria `40..=110` C.
+fn read_persisted_stock_temp_limit(path: &Path, expected_gpu_id: &str) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_persisted_stock_temp_limit(&raw, expected_gpu_id)
+}
+
+/// Le e valida o baseline persistido contra a identidade da GPU, a faixa
+/// sanitaria e a faixa suportada pela VBIOS (`min_c..=max_c`).
+fn read_validated_stock_temp_limit(
+    path: &Path,
+    expected_gpu_id: &str,
+    min_c: u32,
+    max_c: u32,
+) -> Option<u32> {
     if min_c == 0 || max_c == 0 || min_c > max_c {
         return None;
     }
-    let val = read_persisted_stock_temp_limit(path)?;
+    let val = read_persisted_stock_temp_limit(path, expected_gpu_id)?;
     (min_c..=max_c).contains(&val).then_some(val)
 }
 
-/// Garante que `stock_temp_limit_c` contenha um baseline valido persistido
-/// atomicamente. Retorna `Ok(true)` quando o arquivo foi criado/substituido,
-/// `Ok(false)` quando um baseline valido ja existia ou o limite nao e suportado,
-/// e `Err` em caso de falha de E/S (removendo o temporario `.tmp`).
+/// Carrega o baseline termico persistido somente se corresponder a GPU atual
+/// e o aplica no cache em memoria do backend.
+fn load_matching_persisted_temp_limit(backend: &mut RealGpuBackend, stock_temp_path: &Path) {
+    let Some(gpu_id) = backend.gpu_identity().map(str::to_owned) else {
+        return;
+    };
+    if let Some(persisted) = read_persisted_stock_temp_limit(stock_temp_path, &gpu_id) {
+        let _ = backend.apply_persisted_stock_temp_limit_c(persisted);
+    }
+}
+
+/// Garante que `stock_temp_limit_c` contenha um baseline valido vinculado a
+/// `gpu_id`, persistido atomicamente. Retorna `Ok(true)` quando o arquivo foi
+/// criado/substituido, `Ok(false)` quando um baseline valido para a mesma GPU
+/// ja existia ou o limite/identidade nao e suportado, e `Err` em falha de E/S.
 fn ensure_stock_temp_limit_persisted(
     path: &Path,
+    gpu_id: &str,
     stock_temp_c: u32,
     min_c: u32,
     max_c: u32,
 ) -> std::io::Result<bool> {
+    let Some(normalized_id) = normalize_gpu_identity(gpu_id) else {
+        return Ok(false);
+    };
     if min_c == 0 || max_c == 0 || min_c > max_c {
         return Ok(false);
     }
-    if read_validated_stock_temp_limit(path, min_c, max_c).is_some() {
+    if read_validated_stock_temp_limit(path, &normalized_id, min_c, max_c).is_some() {
         return Ok(false);
     }
     if !(STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&stock_temp_c)
@@ -135,13 +203,14 @@ fn ensure_stock_temp_limit_persisted(
         .and_then(|n| n.to_str())
         .unwrap_or("stock_temp_limit_c");
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let payload = format!("gpu_id={normalized_id}\ntemp_limit_c={stock_temp_c}\n");
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(stock_temp_c.to_string().as_bytes())?;
+        file.write_all(payload.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp_path, path)?;
@@ -196,9 +265,9 @@ fn run_reset_mode() {
         );
     } else {
         let stock_temp_path = lock_path.with_file_name("stock_temp_limit_c");
-        let persisted_stock_temp = read_persisted_stock_temp_limit(&stock_temp_path);
-        match RealGpuBackend::new(0, persisted_stock_temp) {
+        match RealGpuBackend::new(0, None) {
             Ok(mut backend) => {
+                load_matching_persisted_temp_limit(&mut backend, &stock_temp_path);
                 if let Err(err) = backend.reset_to_stock() {
                     error!("falha ao restaurar GPU para stock em --reset: {err}");
                 } else {
@@ -303,17 +372,15 @@ async fn run_daemon() -> Result<()> {
         .lock_path
         .parent()
         .map(|parent| parent.join("stock_temp_limit_c"));
-    let persisted_stock_temp = stock_temp_path
-        .as_deref()
-        .and_then(read_persisted_stock_temp_limit);
 
-    let worker = spawn_hw_worker(persisted_stock_temp)?;
+    let (worker, gpu_identity) = spawn_hw_worker(stock_temp_path.as_deref())?;
 
     if !using_fake_test_backend() {
-        if let Some(ref stock_temp_path) = stock_temp_path {
+        if let (Some(ref stock_temp_path), Some(ref gpu_id)) = (&stock_temp_path, &gpu_identity) {
             match worker.read_limits().await {
                 Ok(limits) => match ensure_stock_temp_limit_persisted(
                     stock_temp_path,
+                    gpu_id,
                     limits.temp_default_c,
                     limits.temp_min_c,
                     limits.temp_max_c,
@@ -321,6 +388,7 @@ async fn run_daemon() -> Result<()> {
                     Ok(true) => {
                         info!(
                             path = %stock_temp_path.display(),
+                            gpu_id = %gpu_id,
                             temp_c = limits.temp_default_c,
                             "baseline stock_temp_limit_c persistido atomicamente"
                         );
@@ -443,20 +511,28 @@ async fn run_daemon() -> Result<()> {
     Ok(())
 }
 
-fn spawn_hw_worker(persisted_stock_temp_limit_c: Option<u32>) -> Result<HardwareWorkerHandle> {
+fn spawn_hw_worker(
+    stock_temp_path: Option<&Path>,
+) -> Result<(HardwareWorkerHandle, Option<String>)> {
     #[cfg(feature = "test-backend")]
     if using_fake_test_backend() {
         use nvpanel_daemon::hw::test_backend::FaultInjectingBackend;
         info!("iniciando FaultInjectingBackend (feature = test-backend)");
         let backend = FaultInjectingBackend::from_env();
-        return HardwareWorkerHandle::try_spawn(backend)
-            .context("falha ao iniciar thread dedicada nvpanel-hw-worker (test-backend)");
+        let handle = HardwareWorkerHandle::try_spawn(backend)
+            .context("falha ao iniciar thread dedicada nvpanel-hw-worker (test-backend)")?;
+        return Ok((handle, None));
     }
 
-    let backend = RealGpuBackend::new(0, persisted_stock_temp_limit_c)
-        .context("falha ao inicializar RealGpuBackend na GPU 0")?;
-    HardwareWorkerHandle::try_spawn(backend)
-        .context("falha ao iniciar thread dedicada nvpanel-hw-worker")
+    let mut backend =
+        RealGpuBackend::new(0, None).context("falha ao inicializar RealGpuBackend na GPU 0")?;
+    if let Some(path) = stock_temp_path {
+        load_matching_persisted_temp_limit(&mut backend, path);
+    }
+    let gpu_identity = backend.gpu_identity().map(str::to_owned);
+    let handle = HardwareWorkerHandle::try_spawn(backend)
+        .context("falha ao iniciar thread dedicada nvpanel-hw-worker")?;
+    Ok((handle, gpu_identity))
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
@@ -563,48 +639,92 @@ mod tests {
     {
         let root = TempTestDir::new("stock_temp");
         let path = root.0.join("nested").join("stock_temp_limit_c");
+        let gpu_a = "GPU-11111111-1111-1111-1111-111111111111";
+        let gpu_b = "GPU-22222222-2222-2222-2222-222222222222";
 
-        // 1. Arquivo ausente: cria diretorio pai e persiste atomicamente
-        assert!(ensure_stock_temp_limit_persisted(&path, 83, 60, 92).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
-        assert_eq!(read_validated_stock_temp_limit(&path, 60, 92), Some(83));
+        // 1. Arquivo ausente: cria diretorio pai e persiste atomicamente com identidade
+        assert!(ensure_stock_temp_limit_persisted(&path, gpu_a, 83, 60, 92).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("gpu_id={gpu_a}\ntemp_limit_c=83\n")
+        );
+        assert_eq!(
+            read_validated_stock_temp_limit(&path, gpu_a, 60, 92),
+            Some(83)
+        );
         assert!(!has_tmp_files(path.parent().unwrap()));
 
-        // 2. Arquivo valido existente: preserva sem sobrescrever mesmo com outro stock_temp_c
-        assert!(!ensure_stock_temp_limit_persisted(&path, 87, 60, 92).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
+        // 2. Mesma GPU com arquivo valido existente: preserva sem sobrescrever
+        assert!(!ensure_stock_temp_limit_persisted(&path, gpu_a, 87, 60, 92).unwrap());
+        assert_eq!(read_persisted_stock_temp_limit(&path, gpu_a), Some(83));
         assert!(!has_tmp_files(path.parent().unwrap()));
 
-        // 3. Arquivo vazio, corrompido ou fora da faixa: substitui atomicamente
-        for bad_content in ["", "   \n", "not-a-number", "39", "111", "55", "95"] {
+        // 3. GPU diferente: leitura rejeita baseline anterior e recaptura atomicamente
+        assert_eq!(read_persisted_stock_temp_limit(&path, gpu_b), None);
+        assert_eq!(read_validated_stock_temp_limit(&path, gpu_b, 60, 92), None);
+        assert!(ensure_stock_temp_limit_persisted(&path, gpu_b, 85, 60, 92).unwrap());
+        assert_eq!(
+            read_validated_stock_temp_limit(&path, gpu_b, 60, 92),
+            Some(85)
+        );
+        assert_eq!(read_persisted_stock_temp_limit(&path, gpu_a), None);
+        assert!(!has_tmp_files(path.parent().unwrap()));
+
+        // 4. Arquivo legado sem identidade, vazio, corrompido ou fora da faixa:
+        // substitui atomicamente.
+        for bad_content in [
+            "83",
+            "83\n",
+            "",
+            "   \n",
+            "not-a-number",
+            "gpu_id=\ntemp_limit_c=83\n",
+            "gpu_id=GPU-11111111-1111-1111-1111-111111111111\ntemp_limit_c=39\n",
+            "gpu_id=GPU-11111111-1111-1111-1111-111111111111\ntemp_limit_c=111\n",
+            "gpu_id=GPU-11111111-1111-1111-1111-111111111111\ntemp_limit_c=55\n",
+            "gpu_id=GPU-11111111-1111-1111-1111-111111111111\ntemp_limit_c=95\n",
+            "gpu_id=GPU-11111111-1111-1111-1111-111111111111\ntemp_limit_c=83\nextra=1\n",
+        ] {
             std::fs::write(&path, bad_content).unwrap();
+            assert_eq!(
+                read_validated_stock_temp_limit(&path, gpu_a, 60, 92),
+                None,
+                "esperado rejeitar conteudo invalido {bad_content:?}"
+            );
             assert!(
-                ensure_stock_temp_limit_persisted(&path, 83, 60, 92).unwrap(),
+                ensure_stock_temp_limit_persisted(&path, gpu_a, 83, 60, 92).unwrap(),
                 "esperado substituir conteudo invalido {bad_content:?}"
             );
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
+            assert_eq!(
+                read_validated_stock_temp_limit(&path, gpu_a, 60, 92),
+                Some(83)
+            );
             assert!(!has_tmp_files(path.parent().unwrap()));
         }
 
-        // 4. Faixa VBIOS ausente ou stock_temp_c fora da faixa nao grava
+        // 5. Identidade invalida, faixa VBIOS ausente ou stock_temp_c fora da faixa nao grava
         let unsupported_path = root.0.join("unsupported_temp");
-        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, 83, 0, 0).unwrap());
+        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, "", 83, 60, 92).unwrap());
+        assert!(
+            !ensure_stock_temp_limit_persisted(&unsupported_path, "gpu\nid", 83, 60, 92).unwrap()
+        );
+        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, gpu_a, 83, 0, 0).unwrap());
         assert!(!unsupported_path.exists());
-        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, 95, 60, 92).unwrap());
+        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, gpu_a, 95, 60, 92).unwrap());
         assert!(!unsupported_path.exists());
 
-        // 5. Erro no rename (destino e diretorio existente): retorna Err e remove arquivo .tmp
+        // 6. Erro no rename (destino e diretorio existente): retorna Err e remove arquivo .tmp
         let dir_as_target = root.0.join("target_is_dir");
         std::fs::create_dir_all(&dir_as_target).unwrap();
-        let rename_err = ensure_stock_temp_limit_persisted(&dir_as_target, 83, 60, 92);
+        let rename_err = ensure_stock_temp_limit_persisted(&dir_as_target, gpu_a, 83, 60, 92);
         assert!(rename_err.is_err());
         assert!(!has_tmp_files(&root.0));
 
-        // 6. Erro de diretorio pai (pai e arquivo regular): retorna Err sem lixo .tmp
+        // 7. Erro de diretorio pai (pai e arquivo regular): retorna Err sem lixo .tmp
         let file_as_parent = root.0.join("file_parent");
         std::fs::write(&file_as_parent, "blocker").unwrap();
         let blocked_target = file_as_parent.join("stock_temp_limit_c");
-        let dir_err = ensure_stock_temp_limit_persisted(&blocked_target, 83, 60, 92);
+        let dir_err = ensure_stock_temp_limit_persisted(&blocked_target, gpu_a, 83, 60, 92);
         assert!(dir_err.is_err());
         assert!(!has_tmp_files(&root.0));
     }

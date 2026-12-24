@@ -33,6 +33,50 @@ fn log_nvml_read<T: Default>(field: &str, res: Result<T, NvmlError>) -> T {
 pub const STOCK_TEMP_LIMIT_MIN_C: u32 = 40;
 pub const STOCK_TEMP_LIMIT_MAX_C: u32 = 110;
 
+/// Valida um candidato a baseline termico stock contra a faixa sanitaria absoluta
+/// (`40..=110` C) e a faixa suportada pela VBIOS (`min_c..=max_c`).
+pub fn validate_stock_temp_limit_c(candidate_c: u32, min_c: u32, max_c: u32) -> Option<u32> {
+    if min_c == 0 || max_c == 0 || min_c > max_c {
+        return None;
+    }
+    ((STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&candidate_c)
+        && (min_c..=max_c).contains(&candidate_c))
+    .then_some(candidate_c)
+}
+
+/// Atualiza o cache em memoria do baseline termico stock antes de qualquer mutacao
+/// de hardware. Em falha temporaria de leitura da faixa (`min_c == 0 || max_c == 0`),
+/// preserva o candidato ja cacheado para revalidacao posterior.
+pub fn capture_stock_temp_limit_baseline(
+    current_cached: Option<u32>,
+    acoustic_curr: u32,
+    min_c: u32,
+    max_c: u32,
+) -> Option<u32> {
+    if min_c == 0 || max_c == 0 || min_c > max_c {
+        return current_cached;
+    }
+    if let Some(cached) = current_cached {
+        if validate_stock_temp_limit_c(cached, min_c, max_c).is_some() {
+            return Some(cached);
+        }
+    }
+    validate_stock_temp_limit_c(acoustic_curr, min_c, max_c)
+}
+
+/// Indica se `restore_snapshot` precisa executar escrita termica no hardware.
+/// Evita escrita desnecessaria ou erro quando o snapshot nao contem limite (`0`)
+/// ou quando o valor atual da GPU ja coincide com o valor salvo no snapshot.
+pub fn should_restore_temp_limit(
+    current_temp_limit_c: Option<u32>,
+    snapshot_temp_limit_c: u32,
+) -> bool {
+    if snapshot_temp_limit_c == 0 {
+        return false;
+    }
+    current_temp_limit_c != Some(snapshot_temp_limit_c)
+}
+
 /// Resolve o `default_temp_limit_c` do backend combinando o baseline persistido
 /// em disco com o valor atual e a faixa reportada pela VBIOS (`AcousticMin..=AcousticMax`).
 pub fn resolve_default_temp_limit_c(
@@ -45,9 +89,7 @@ pub fn resolve_default_temp_limit_c(
         return 0;
     }
     if let Some(v) = persisted {
-        if (STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&v)
-            && (min_c..=max_c).contains(&v)
-        {
+        if validate_stock_temp_limit_c(v, min_c, max_c).is_some() {
             return v;
         }
     }
@@ -58,6 +100,7 @@ pub fn resolve_default_temp_limit_c(
 pub struct RealGpuBackend {
     nvml: Nvml,
     gpu_index: u32,
+    gpu_identity: Option<String>,
     nvapi: Option<NvApi>,
     persisted_stock_temp_limit_c: Option<u32>,
 }
@@ -65,10 +108,26 @@ pub struct RealGpuBackend {
 impl RealGpuBackend {
     pub fn new(gpu_index: u32, persisted_stock_temp_limit_c: Option<u32>) -> Result<Self, HwError> {
         let nvml = Nvml::init().map_err(|err| HwError::Nvml(err.to_string()))?;
-        // Valida que o indice existe antes de aceitar o backend.
-        let _dev = nvml
-            .device_by_index(gpu_index)
-            .map_err(|err| HwError::Nvml(err.to_string()))?;
+        // Valida que o indice existe e captura identidade + baseline termico
+        // em memoria antes de qualquer mutacao de hardware.
+        let (gpu_identity, cached_stock_temp_limit_c) = {
+            let dev = nvml
+                .device_by_index(gpu_index)
+                .map_err(|err| HwError::Nvml(err.to_string()))?;
+            let id = Self::read_gpu_identity(&dev);
+            let (temp_min_c, temp_max_c) = Self::read_temp_limit_range(&dev);
+            let acoustic_curr = log_nvml_read(
+                "temperature_threshold(AcousticCurr)",
+                dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+            );
+            let cached = capture_stock_temp_limit_baseline(
+                persisted_stock_temp_limit_c,
+                acoustic_curr,
+                temp_min_c,
+                temp_max_c,
+            );
+            (id, cached)
+        };
         let nvapi = match NvApi::new() {
             Ok(api) => Some(api),
             Err(err) => {
@@ -80,9 +139,73 @@ impl RealGpuBackend {
         Ok(Self {
             nvml,
             gpu_index,
+            gpu_identity,
             nvapi,
-            persisted_stock_temp_limit_c,
+            persisted_stock_temp_limit_c: cached_stock_temp_limit_c,
         })
+    }
+
+    pub fn gpu_identity(&self) -> Option<&str> {
+        self.gpu_identity.as_deref()
+    }
+
+    /// Aplica no cache em memoria um baseline termico persistido associado a
+    /// identidade da GPU atual. Se a faixa da VBIOS estiver temporariamente
+    /// indisponivel (`0..=0`), preserva o candidato para revalidacao posterior.
+    pub fn apply_persisted_stock_temp_limit_c(&mut self, persisted_c: u32) -> bool {
+        if !(STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&persisted_c) {
+            return false;
+        }
+        let range = self
+            .device()
+            .ok()
+            .map(|dev| Self::read_temp_limit_range(&dev))
+            .unwrap_or((0, 0));
+        match range {
+            (0, _) | (_, 0) => {
+                self.persisted_stock_temp_limit_c = Some(persisted_c);
+                true
+            }
+            (min_c, max_c) => {
+                if validate_stock_temp_limit_c(persisted_c, min_c, max_c).is_some() {
+                    self.persisted_stock_temp_limit_c = Some(persisted_c);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn read_gpu_identity(dev: &Device<'_>) -> Option<String> {
+        match dev.uuid() {
+            Ok(uuid) => {
+                let trimmed = uuid.trim();
+                if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            Err(err) => {
+                warn!("NVML falha ao ler 'uuid' da GPU; tentando pci_info: {err}");
+            }
+        }
+        match dev.pci_info() {
+            Ok(pci) => {
+                let bus_id = pci.bus_id.trim();
+                if !bus_id.is_empty() && !bus_id.chars().any(char::is_control) {
+                    let name = dev.name().unwrap_or_default();
+                    let name_trimmed = name.trim();
+                    if name_trimmed.is_empty() || name_trimmed.chars().any(char::is_control) {
+                        return Some(format!("pci:{bus_id}"));
+                    }
+                    return Some(format!("pci:{bus_id}|{name_trimmed}"));
+                }
+            }
+            Err(err) => {
+                warn!("NVML falha ao ler 'pci_info' para identidade da GPU: {err}");
+            }
+        }
+        None
     }
 
     fn read_temp_limit_range(dev: &Device<'_>) -> (u32, u32) {
@@ -316,35 +439,64 @@ impl GpuBackend for RealGpuBackend {
     }
 
     fn read_limits(&mut self) -> Result<GpuLimits, HwError> {
-        let dev = self.device()?;
-        let constraints = dev
-            .power_management_limit_constraints()
-            .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let power_default_mw = dev
-            .power_management_limit_default()
-            .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let fan_count = dev.num_fans().unwrap_or(0);
-        let locked_clocks_supported = dev
-            .architecture()
-            .map(arch_supports_locked_clocks)
-            .unwrap_or(false);
+        let (
+            constraints,
+            power_default_mw,
+            fan_count,
+            locked_clocks_supported,
+            fan_min_speed_percent,
+            fan_max_speed_percent,
+            temp_min_c,
+            temp_max_c,
+            acoustic_curr,
+        ) = {
+            let dev = self.device()?;
+            let constraints = dev
+                .power_management_limit_constraints()
+                .map_err(|err| HwError::Nvml(err.to_string()))?;
+            let power_default_mw = dev
+                .power_management_limit_default()
+                .map_err(|err| HwError::Nvml(err.to_string()))?;
+            let fan_count = dev.num_fans().unwrap_or(0);
+            let locked_clocks_supported = dev
+                .architecture()
+                .map(arch_supports_locked_clocks)
+                .unwrap_or(false);
 
-        let (fan_min_speed_percent, fan_max_speed_percent) = match dev.min_max_fan_speed() {
-            Ok((min_s, max_s)) => (
-                u8::try_from(min_s).unwrap_or(0).min(100),
-                u8::try_from(max_s).unwrap_or(100).min(100),
-            ),
-            Err(NvmlError::NotSupported) => (0, 100),
-            Err(err) => {
-                warn!("NVML falha ao ler 'min_max_fan_speed' em read_limits: {err}");
-                (0, 100)
-            }
+            let (fan_min_speed_percent, fan_max_speed_percent) = match dev.min_max_fan_speed() {
+                Ok((min_s, max_s)) => (
+                    u8::try_from(min_s).unwrap_or(0).min(100),
+                    u8::try_from(max_s).unwrap_or(100).min(100),
+                ),
+                Err(NvmlError::NotSupported) => (0, 100),
+                Err(err) => {
+                    warn!("NVML falha ao ler 'min_max_fan_speed' em read_limits: {err}");
+                    (0, 100)
+                }
+            };
+
+            let (temp_min_c, temp_max_c) = Self::read_temp_limit_range(&dev);
+            let acoustic_curr = log_nvml_read(
+                "temperature_threshold(AcousticCurr)",
+                dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+            );
+            (
+                constraints,
+                power_default_mw,
+                fan_count,
+                locked_clocks_supported,
+                fan_min_speed_percent,
+                fan_max_speed_percent,
+                temp_min_c,
+                temp_max_c,
+                acoustic_curr,
+            )
         };
-
-        let (temp_min_c, temp_max_c) = Self::read_temp_limit_range(&dev);
-        let acoustic_curr = log_nvml_read(
-            "temperature_threshold(AcousticCurr)",
-            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+        self.persisted_stock_temp_limit_c = capture_stock_temp_limit_baseline(
+            self.persisted_stock_temp_limit_c,
+            acoustic_curr,
+            temp_min_c,
+            temp_max_c,
         );
         let temp_default_c = resolve_default_temp_limit_c(
             self.persisted_stock_temp_limit_c,
@@ -529,8 +681,20 @@ impl GpuBackend for RealGpuBackend {
             first_err.get_or_insert(err);
         }
         if snap.temp_limit_c > 0 {
-            if let Err(err) = self.set_temp_limit_c(snap.temp_limit_c) {
-                first_err.get_or_insert(err);
+            let current_temp = self.device().ok().and_then(|dev| {
+                match dev.temperature_threshold(TemperatureThreshold::AcousticCurr) {
+                    Ok(v) => Some(v),
+                    Err(NvmlError::NotSupported) => None,
+                    Err(err) => {
+                        warn!("NVML restore_snapshot falha ao ler AcousticCurr: {err}");
+                        None
+                    }
+                }
+            });
+            if should_restore_temp_limit(current_temp, snap.temp_limit_c) {
+                if let Err(err) = self.set_temp_limit_c(snap.temp_limit_c) {
+                    first_err.get_or_insert(err);
+                }
             }
         }
         if let Err(err) = self.set_core_offset_mhz(snap.core_offset_mhz) {
@@ -669,5 +833,45 @@ mod tests {
         // it is validated again once the range becomes available.
         assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 0, 0), 0);
         assert_eq!(resolve_default_temp_limit_c(Some(83), 87, 60, 92), 83);
+    }
+
+    #[test]
+    fn capture_stock_temp_limit_baseline_caches_and_preserves_across_states() {
+        // Sem valor persistido: captura acoustic_curr valido no backend em memoria
+        assert_eq!(
+            capture_stock_temp_limit_baseline(None, 83, 60, 92),
+            Some(83)
+        );
+        // Com valor valido ja cacheado: preserva mesmo se acoustic_curr mudar depois
+        assert_eq!(
+            capture_stock_temp_limit_baseline(Some(83), 70, 60, 92),
+            Some(83)
+        );
+        // Valor persistido invalido e substituido por acoustic_curr valido
+        assert_eq!(
+            capture_stock_temp_limit_baseline(Some(99), 83, 60, 92),
+            Some(83)
+        );
+        assert_eq!(
+            capture_stock_temp_limit_baseline(Some(35), 83, 30, 92),
+            Some(83)
+        );
+        // Falha temporaria de leitura da faixa preserva cache existente (ou None)
+        assert_eq!(
+            capture_stock_temp_limit_baseline(Some(83), 70, 0, 0),
+            Some(83)
+        );
+        assert_eq!(capture_stock_temp_limit_baseline(None, 83, 0, 0), None);
+        // Sem suporte (acoustic_curr == 0) permanece None
+        assert_eq!(capture_stock_temp_limit_baseline(None, 0, 60, 92), None);
+    }
+
+    #[test]
+    fn should_restore_temp_limit_skips_zero_and_unchanged_values() {
+        assert!(!should_restore_temp_limit(Some(83), 0));
+        assert!(!should_restore_temp_limit(None, 0));
+        assert!(!should_restore_temp_limit(Some(83), 83));
+        assert!(should_restore_temp_limit(Some(75), 83));
+        assert!(should_restore_temp_limit(None, 83));
     }
 }
