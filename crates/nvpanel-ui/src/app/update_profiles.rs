@@ -1,9 +1,9 @@
 //! Handlers de eventos para Configuracoes 3D (Tela 8), Perfis/Leases (Tela 9) e Logs (Tela 10).
 
-use crate::app::{current_unix_secs, NvPanelApp};
+use crate::app::{current_unix_secs, NvPanelApp, PendingProfileApply};
 use crate::ipc;
 use crate::staged::{ChangeDomain, TuningState};
-use crate::state::{Message, NewProfileModal, ToastLevel};
+use crate::state::{Message, NewProfileModal, ThreeDScope, ToastLevel};
 use crate::views::daemon_logs::build_diagnostics_report;
 use iced::{clipboard, Task};
 use nvpanel_core::{
@@ -16,6 +16,7 @@ impl NvPanelApp {
         match message {
             Message::SelectThreeDScope(scope) => {
                 self.three_d_scope = scope;
+                self.three_d_detail_request_id = self.three_d_detail_request_id.wrapping_add(1);
                 Task::none()
             }
             Message::SelectThreeDProgram(prog) => {
@@ -26,12 +27,18 @@ impl NvPanelApp {
                 Task::none()
             }
             Message::ThreeDProgramLoaded(epoch, req_id, res) => {
-                if epoch != self.daemon_epoch || req_id != self.three_d_detail_request_id {
+                if epoch != self.daemon_epoch
+                    || req_id != self.three_d_detail_request_id
+                    || self.three_d_scope != ThreeDScope::Program
+                {
                     return Task::none();
                 }
                 match res {
                     Ok(prof) => {
                         let p = *prof;
+                        if self.selected_three_d_program.as_deref() != Some(p.name.as_str()) {
+                            return Task::none();
+                        }
                         self.applied.three_d.env_3d = p.env_3d.clone();
                         self.staged.three_d.env_3d = p.env_3d.clone();
                         self.three_d_program_detail = Some(p);
@@ -98,15 +105,21 @@ impl NvPanelApp {
             Message::SelectProfile(name) => {
                 self.selected_profile_name = Some(name.clone());
                 self.pending_delete_profile = None;
-                self.fetch_profile_detail_task(name)
+                self.fetch_profile_detail_task(name, None)
             }
-            Message::ProfileDetailLoaded(epoch, req_id, res) => {
+            Message::ProfileDetailLoaded(epoch, req_id, expected_inspector_rev, res) => {
                 if epoch != self.daemon_epoch || req_id != self.profile_detail_request_id {
                     return Task::none();
                 }
                 match res {
                     Ok(prof) => {
                         let p = *prof;
+                        if expected_inspector_rev
+                            .is_some_and(|rev| rev != self.inspector_edit_revision)
+                        {
+                            self.selected_profile_baseline = Some(p);
+                            return Task::none();
+                        }
                         self.inspector_gs_width = if p.gamescope.width > 0 {
                             p.gamescope.width.to_string()
                         } else {
@@ -174,12 +187,14 @@ impl NvPanelApp {
             Message::InspectorAutoSwitchToggled(v) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.auto_switch = v;
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
             Message::InspectorExecChanged(v) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.process_name = v;
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -192,6 +207,7 @@ impl NvPanelApp {
                         p.mem_offset_mhz = 0;
                         p.power_limit_mw = 0;
                         p.temp_limit_c = 0;
+                        self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                     }
                 }
                 Task::none()
@@ -204,12 +220,14 @@ impl NvPanelApp {
                         p.core.mode = nvpanel_core::CoreMode::NvmlOffset;
                         p.core.point_offsets_khz.clear();
                     }
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
             Message::InspectorMemOffsetChanged(mhz) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.mem_offset_mhz = mhz.clamp(MEM_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ);
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -219,6 +237,7 @@ impl NvPanelApp {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.power_limit_mw =
                         ((f64::from(w) * 1000.0).round() as u32).clamp(min_mw, max_mw);
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -230,24 +249,28 @@ impl NvPanelApp {
                     } else {
                         c
                     };
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
             Message::InspectorFanModeChanged(mode) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.fan.mode = mode;
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
             Message::InspectorHasVibranceToggled(v) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.has_vibrance_override = v;
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
             Message::InspectorVibranceChanged(v) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.vibrance_override = v.clamp(-1024, 1023);
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -262,6 +285,7 @@ impl NvPanelApp {
                         p.gamescope.refresh_hz = 180;
                         p.gamescope.stretch = true;
                     }
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -270,6 +294,7 @@ impl NvPanelApp {
                 if let (Some(ref mut p), Ok(w)) = (&mut self.selected_profile_detail, v.parse()) {
                     p.gamescope.width = w;
                 }
+                self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 Task::none()
             }
             Message::InspectorGamescopeHeightChanged(v) => {
@@ -277,6 +302,7 @@ impl NvPanelApp {
                 if let (Some(ref mut p), Ok(h)) = (&mut self.selected_profile_detail, v.parse()) {
                     p.gamescope.height = h;
                 }
+                self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 Task::none()
             }
             Message::InspectorGamescopeHzChanged(v) => {
@@ -284,11 +310,13 @@ impl NvPanelApp {
                 if let (Some(ref mut p), Ok(hz)) = (&mut self.selected_profile_detail, v.parse()) {
                     p.gamescope.refresh_hz = hz;
                 }
+                self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 Task::none()
             }
             Message::InspectorGamescopeStretchToggled(v) => {
                 if let Some(ref mut p) = self.selected_profile_detail {
                     p.gamescope.stretch = v;
+                    self.inspector_edit_revision = self.inspector_edit_revision.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -297,9 +325,16 @@ impl NvPanelApp {
                     return Task::none();
                 };
                 let epoch = self.daemon_epoch;
+                let inspector_rev = self.inspector_edit_revision;
                 let msg = format!("Perfil '{}' salvo.", prof.name);
                 Task::perform(ipc::save_profile(prof), move |res| {
-                    Message::ProfileMutationFinished(epoch, msg.clone(), res)
+                    Message::ProfileMutationFinished {
+                        epoch,
+                        ok_msg: msg.clone(),
+                        refresh_selected: true,
+                        expected_inspector_rev: Some(inspector_rev),
+                        res,
+                    }
                 })
             }
             Message::ApplySelectedProfileNow => {
@@ -308,6 +343,17 @@ impl NvPanelApp {
                 };
                 let dirty = self.selected_profile_baseline.as_ref() != Some(&prof);
                 let name = prof.name.clone();
+                let applied_core_offset = if prof.core.mode == nvpanel_core::CoreMode::NvApiVfCurve
+                {
+                    0
+                } else {
+                    prof.core.offset_mhz
+                };
+                self.pending_profile_apply = Some(PendingProfileApply {
+                    submitted_tuning: self.staged.tuning.clone(),
+                    inspector_rev: self.inspector_edit_revision,
+                    applied_core_offset,
+                });
                 let epoch = self.daemon_epoch;
                 let msg = format!("Perfil '{name}' aplicado.");
                 Task::perform(
@@ -326,6 +372,7 @@ impl NvPanelApp {
                 };
                 let dirty = self.selected_profile_baseline.as_ref() != Some(&prof);
                 let epoch = self.daemon_epoch;
+                let inspector_rev = self.inspector_edit_revision;
                 let msg = format!("Perfil '{}' definido para o boot.", prof.name);
                 Task::perform(
                     async move {
@@ -334,7 +381,13 @@ impl NvPanelApp {
                         }
                         ipc::set_boot_profile(prof).await
                     },
-                    move |res| Message::ProfileMutationFinished(epoch, msg.clone(), res),
+                    move |res| Message::ProfileMutationFinished {
+                        epoch,
+                        ok_msg: msg.clone(),
+                        refresh_selected: true,
+                        expected_inspector_rev: Some(inspector_rev),
+                        res,
+                    },
                 )
             }
             Message::RequestDeleteProfile(name) => {
@@ -362,7 +415,13 @@ impl NvPanelApp {
                 let epoch = self.daemon_epoch;
                 let msg = format!("Perfil '{name}' removido.");
                 Task::perform(ipc::delete_profile(name), move |res| {
-                    Message::ProfileMutationFinished(epoch, msg.clone(), res)
+                    Message::ProfileMutationFinished {
+                        epoch,
+                        ok_msg: msg.clone(),
+                        refresh_selected: false,
+                        expected_inspector_rev: None,
+                        res,
+                    }
                 })
             }
             Message::ReleaseLease(id) => {
@@ -377,11 +436,25 @@ impl NvPanelApp {
                 if epoch != self.daemon_epoch {
                     return Task::none();
                 }
+                let pending = self.pending_profile_apply.take();
                 match res {
                     Ok(()) => {
-                        self.clear_tuning_dirty_on_snapshot = true;
+                        let staging_unchanged = pending
+                            .as_ref()
+                            .is_none_or(|p| self.staged.tuning == p.submitted_tuning);
+                        let expected_inspector_rev = pending.as_ref().map(|p| p.inspector_rev);
+                        if staging_unchanged {
+                            self.clear_tuning_dirty_on_snapshot = true;
+                            self.staged.tuning.vf_offsets_khz.clear();
+                        }
                         self.applied.tuning.vf_offsets_khz.clear();
-                        self.staged.tuning.vf_offsets_khz.clear();
+                        if let Some(p) = pending.as_ref() {
+                            self.applied.tuning.core_offset_mhz = p.applied_core_offset;
+                            if let Some(ref mut t) = self.telemetry {
+                                t.core_offset_mhz = p.applied_core_offset;
+                            }
+                            self.awaiting_post_apply_snapshot = true;
+                        }
                         self.failed_domains.remove(&ChangeDomain::Tuning);
                         self.failed_domains.remove(&ChangeDomain::Fan);
                         self.failed_domains.remove(&ChangeDomain::VfCurve);
@@ -397,7 +470,7 @@ impl NvPanelApp {
                             self.fetch_logs_task(),
                         ];
                         if let Some(sel) = self.selected_profile_name.clone() {
-                            tasks.push(self.fetch_profile_detail_task(sel));
+                            tasks.push(self.fetch_profile_detail_task(sel, expected_inspector_rev));
                         }
                         Task::batch(tasks)
                     }
@@ -407,18 +480,25 @@ impl NvPanelApp {
                     }
                 }
             }
-            Message::ProfileMutationFinished(epoch, ok_msg, res) => {
+            Message::ProfileMutationFinished {
+                epoch,
+                ok_msg,
+                refresh_selected,
+                expected_inspector_rev,
+                res,
+            } => {
                 if epoch != self.daemon_epoch {
                     return Task::none();
                 }
                 match res {
                     Ok(()) => {
-                        let refresh_sel = !ok_msg.contains("removido");
                         self.show_toast(ToastLevel::Success, ok_msg);
                         let mut tasks = vec![self.fetch_daemon_snapshot_task()];
-                        if refresh_sel {
+                        if refresh_selected {
                             if let Some(sel) = self.selected_profile_name.clone() {
-                                tasks.push(self.fetch_profile_detail_task(sel));
+                                tasks.push(
+                                    self.fetch_profile_detail_task(sel, expected_inspector_rev),
+                                );
                             }
                         }
                         Task::batch(tasks)
@@ -579,7 +659,13 @@ impl NvPanelApp {
                 }
                 ipc::save_profile(profile).await
             },
-            move |res| Message::ProfileMutationFinished(epoch, msg_ok.clone(), res),
+            move |res| Message::ProfileMutationFinished {
+                epoch,
+                ok_msg: msg_ok.clone(),
+                refresh_selected: true,
+                expected_inspector_rev: None,
+                res,
+            },
         )
     }
 }

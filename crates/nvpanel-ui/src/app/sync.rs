@@ -50,12 +50,16 @@ impl NvPanelApp {
         })
     }
 
-    pub(crate) fn fetch_profile_detail_task(&mut self, name: String) -> Task<Message> {
+    pub(crate) fn fetch_profile_detail_task(
+        &mut self,
+        name: String,
+        expected_inspector_rev: Option<u64>,
+    ) -> Task<Message> {
         self.profile_detail_request_id = self.profile_detail_request_id.wrapping_add(1);
         let req_id = self.profile_detail_request_id;
         let epoch = self.daemon_epoch;
         Task::perform(ipc::fetch_profile(name), move |res| {
-            Message::ProfileDetailLoaded(epoch, req_id, res.map(Box::new))
+            Message::ProfileDetailLoaded(epoch, req_id, expected_inspector_rev, res.map(Box::new))
         })
     }
 
@@ -87,6 +91,7 @@ impl NvPanelApp {
         }
         match res {
             Ok(snap) => {
+                self.awaiting_post_apply_snapshot = false;
                 let force_sync_tuning = std::mem::take(&mut self.clear_tuning_dirty_on_snapshot);
                 let tuning_dirty = !force_sync_tuning
                     && (self.applied.tuning.profile_name != self.staged.tuning.profile_name
@@ -276,10 +281,13 @@ impl NvPanelApp {
             Ok(mut points) => {
                 let vf_dirty =
                     self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
-                let daemon_core_offset = self
-                    .telemetry
-                    .as_ref()
-                    .map_or(self.applied.tuning.core_offset_mhz, |t| t.core_offset_mhz);
+                let daemon_core_offset = if self.awaiting_post_apply_snapshot {
+                    self.applied.tuning.core_offset_mhz
+                } else {
+                    self.telemetry
+                        .as_ref()
+                        .map_or(self.applied.tuning.core_offset_mhz, |t| t.core_offset_mhz)
+                };
                 if daemon_core_offset == 0 {
                     let hw_offsets: std::collections::BTreeMap<u8, i32> = points
                         .iter()
@@ -362,6 +370,8 @@ impl NvPanelApp {
         self.kde_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
         self.pending_apply_plan = None;
+        self.pending_profile_apply = None;
+        self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.pending_sync_in_flight = false;
         self.vf_curve_in_flight = false;
@@ -379,6 +389,8 @@ impl NvPanelApp {
         self.daemon_status = ServiceStatus::Connecting;
         self.apply_in_flight = false;
         self.pending_apply_plan = None;
+        self.pending_profile_apply = None;
+        self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.vf_curve_in_flight = false;
         Task::batch([

@@ -103,6 +103,62 @@ pub(crate) fn apply_domain_snapshot(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BootPersistenceActions {
+    pub(crate) save_profile: bool,
+    pub(crate) set_boot_to_profile: bool,
+    pub(crate) reset_boot_to_stock: bool,
+}
+
+impl BootPersistenceActions {
+    pub(crate) fn need_disk_profile(self) -> bool {
+        self.save_profile || self.set_boot_to_profile
+    }
+}
+
+pub(crate) fn boot_profile_persistence_actions(
+    save_profile_to_disk: bool,
+    update_boot_profile: bool,
+    persist_boot: bool,
+) -> BootPersistenceActions {
+    BootPersistenceActions {
+        save_profile: save_profile_to_disk,
+        set_boot_to_profile: update_boot_profile && persist_boot,
+        reset_boot_to_stock: update_boot_profile && !persist_boot,
+    }
+}
+
+pub(crate) fn merge_disk_profile_for_save(
+    prof: &GpuProfile,
+    existing: Option<&GpuProfile>,
+    three_d_target: Option<&GpuProfile>,
+    need_three_d: bool,
+) -> (GpuProfile, bool) {
+    let mut disk_prof = prof.clone();
+    if let Some(ex) = existing {
+        disk_prof.process_name = ex.process_name.clone();
+        disk_prof.auto_switch = ex.auto_switch;
+        disk_prof.has_vibrance_override = ex.has_vibrance_override;
+        disk_prof.vibrance_override = ex.vibrance_override;
+        disk_prof.gamescope = ex.gamescope.clone();
+        disk_prof.env_3d = ex.env_3d.clone();
+    }
+    let merged_three_d = match three_d_target {
+        Some(td) if need_three_d && td.name == prof.name => {
+            disk_prof.env_3d = td.env_3d.clone();
+            true
+        }
+        _ => false,
+    };
+    (disk_prof, merged_three_d)
+}
+
+pub(crate) fn merge_three_d_only(target: &GpuProfile, existing: Option<GpuProfile>) -> GpuProfile {
+    let mut disk_prof = existing.unwrap_or_else(|| target.clone());
+    disk_prof.env_3d = target.env_3d.clone();
+    disk_prof
+}
+
 fn revert_foreign_failed_domains(
     staged: &AppSettingsSnapshot,
     applied: &AppSettingsSnapshot,
@@ -115,7 +171,14 @@ fn revert_foreign_failed_domains(
     }
     for &dom in failed_domains {
         if !owned.contains(&dom) {
+            let keep_zeroed_core_offset = dom == ChangeDomain::Tuning
+                && owned.contains(&ChangeDomain::VfCurve)
+                && applied.tuning.core_offset_mhz != 0
+                && effective.tuning.core_offset_mhz == 0;
             apply_domain_snapshot(&mut effective, applied, dom);
+            if keep_zeroed_core_offset {
+                effective.tuning.core_offset_mhz = 0;
+            }
         }
     }
     effective
@@ -364,6 +427,16 @@ impl NvPanelApp {
                     self.last_apply_error = None;
                 }
 
+                if submitted_plan
+                    .as_ref()
+                    .is_none_or(|p| p.need_tuning || p.need_vf)
+                {
+                    self.awaiting_post_apply_snapshot = true;
+                    if let Some(ref mut t) = self.telemetry {
+                        t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
+                    }
+                }
+
                 if let Some(chg) = outcome.pending_display_change {
                     self.pending_change = chg;
                 }
@@ -387,20 +460,8 @@ impl NvPanelApp {
             }
             Err(err) => {
                 if let Some(ref plan) = submitted_plan {
-                    let owned = screen_owned_domains(self.active_screen);
-                    let mut recorded = false;
-                    if !owned.is_empty() {
-                        for &dom in owned {
-                            if plan.attempted_domains.contains(&dom) {
-                                self.failed_domains.insert(dom);
-                                recorded = true;
-                            }
-                        }
-                    }
-                    if !recorded {
-                        self.failed_domains
-                            .extend(plan.attempted_domains.iter().copied());
-                    }
+                    self.failed_domains
+                        .extend(plan.attempted_domains.iter().copied());
                 }
                 self.last_apply_error = Some(err.clone());
                 self.show_toast(ToastLevel::Error, err);
@@ -435,26 +496,38 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
         done.push(String::from("Curva V/F"));
     }
 
+    let mut three_d_already_saved = false;
+
     if let Some(ref prof) = plan.profile_opt {
-        if plan.save_profile_to_disk || (plan.update_boot_profile && plan.persist_boot) {
-            let mut disk_prof = prof.clone();
-            if let Ok(existing) = ipc::fetch_profile(prof.name.clone()).await {
-                disk_prof.process_name = existing.process_name;
-                disk_prof.auto_switch = existing.auto_switch;
-                disk_prof.has_vibrance_override = existing.has_vibrance_override;
-                disk_prof.vibrance_override = existing.vibrance_override;
-                disk_prof.gamescope = existing.gamescope;
-                disk_prof.env_3d = existing.env_3d;
-            }
-            if plan.save_profile_to_disk {
+        let actions = boot_profile_persistence_actions(
+            plan.save_profile_to_disk,
+            plan.update_boot_profile,
+            plan.persist_boot,
+        );
+        if actions.need_disk_profile() {
+            let existing = ipc::fetch_profile(prof.name.clone()).await.ok();
+            let (disk_prof, merged_three_d) = merge_disk_profile_for_save(
+                prof,
+                existing.as_ref(),
+                plan.three_d_target.as_ref(),
+                plan.need_three_d,
+            );
+            if actions.save_profile || merged_three_d {
                 ipc::save_profile(disk_prof.clone()).await?;
-                done.push(String::from("Perfil Salvo"));
+                if actions.save_profile {
+                    done.push(String::from("Perfil Salvo"));
+                }
+                if merged_three_d {
+                    done.push(String::from("Configuracoes 3D"));
+                    three_d_already_saved = true;
+                }
             }
-            if plan.update_boot_profile && plan.persist_boot {
+            if actions.set_boot_to_profile {
                 ipc::set_boot_profile(disk_prof).await?;
                 done.push(String::from("Boot"));
             }
-        } else if plan.update_boot_profile && !plan.persist_boot {
+        }
+        if actions.reset_boot_to_stock {
             ipc::set_boot_profile(GpuProfile::stock_default()).await?;
             done.push(String::from("Boot"));
         }
@@ -510,11 +583,13 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
         done.push(String::from("Saida de Cor"));
     }
 
-    if plan.need_three_d {
+    if plan.need_three_d && !three_d_already_saved {
         let Some(prof) = plan.three_d_target else {
             return Err(String::from(THREE_D_GLOBAL_ERROR));
         };
-        ipc::save_profile(prof).await?;
+        let existing = ipc::fetch_profile(prof.name.clone()).await.ok();
+        let disk_prof = merge_three_d_only(&prof, existing);
+        ipc::save_profile(disk_prof).await?;
         done.push(String::from("Configuracoes 3D"));
     }
 

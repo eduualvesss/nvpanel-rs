@@ -84,6 +84,78 @@ struct ActiveFanCurve {
     double_fail_wait_ticks: u32,
 }
 
+fn normalize_fan_interval_ms(interval_ms: u32) -> u32 {
+    if interval_ms == 0 {
+        nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS
+    } else {
+        interval_ms.clamp(250, 10_000)
+    }
+}
+
+fn compute_fan_tick_interval(mode: FanMode, interval_ms: u32, tick_interval: Duration) -> Duration {
+    match mode {
+        FanMode::Curve => {
+            let normalized_ms = normalize_fan_interval_ms(interval_ms);
+            if tick_interval >= Duration::from_millis(250) {
+                Duration::from_millis(u64::from(normalized_ms))
+            } else {
+                tick_interval
+            }
+        }
+        FanMode::Manual | FanMode::Auto => tick_interval,
+    }
+}
+
+struct WorkerFanState {
+    base_tick_interval: Duration,
+    last_configured_fan_curve: FanCurveConfig,
+    last_fan_interval_ms: u32,
+    last_manual_fan_speed: Option<u8>,
+    active_tick_interval: Duration,
+    next_tick: Instant,
+}
+
+impl WorkerFanState {
+    fn new(base_tick_interval: Duration) -> Self {
+        Self {
+            base_tick_interval,
+            last_configured_fan_curve: FanCurveConfig::default(),
+            last_fan_interval_ms: nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS,
+            last_manual_fan_speed: None,
+            active_tick_interval: base_tick_interval,
+            next_tick: Instant::now() + base_tick_interval,
+        }
+    }
+
+    fn apply_profile(&mut self, profile: &GpuProfile) {
+        let interval_ms = normalize_fan_interval_ms(profile.fan_update_interval_ms);
+        match profile.fan.mode {
+            FanMode::Curve => {
+                self.last_configured_fan_curve = profile.fan_curve.clone();
+                self.last_fan_interval_ms = interval_ms;
+                self.last_manual_fan_speed = None;
+            }
+            FanMode::Manual => {
+                self.last_manual_fan_speed = Some(profile.fan.speed_percent.min(100));
+            }
+            FanMode::Auto => {
+                self.last_manual_fan_speed = None;
+            }
+        }
+        self.active_tick_interval =
+            compute_fan_tick_interval(profile.fan.mode, interval_ms, self.base_tick_interval);
+        self.next_tick = Instant::now() + self.active_tick_interval;
+    }
+
+    fn reset_to_stock(&mut self) {
+        self.last_configured_fan_curve = FanCurveConfig::default();
+        self.last_fan_interval_ms = nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS;
+        self.last_manual_fan_speed = None;
+        self.active_tick_interval = self.base_tick_interval;
+        self.next_tick = Instant::now() + self.active_tick_interval;
+    }
+}
+
 /// Handle clonavel e `Send + Sync` para conversar com a thread dedicada de hardware
 /// sem bloquear o runtime Tokio.
 #[derive(Clone)]
@@ -245,26 +317,24 @@ fn run_worker_loop_inner<B: GpuBackend>(
 ) {
     let mut active_profile_name = String::from("stock");
     let mut active_fan_curve: Option<ActiveFanCurve> = None;
-    let mut last_configured_fan_curve = FanCurveConfig::default();
-    let mut last_fan_interval_ms = nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS;
-    let mut last_manual_fan_speed: Option<u8> = None;
+    let mut fan_state = WorkerFanState::new(tick_interval);
     let mut stock_vf_baseline: Option<Vec<VfPoint>> = None;
     let mut active_core_offset_mhz: Option<i32> = None;
-    let mut active_tick_interval = tick_interval;
-    let mut next_tick = Instant::now() + active_tick_interval;
 
     loop {
         // Prioriza o tick termico ANTES de drenar o proximo comando da fila para impedir
         // starvation de `step_fan_curve` sob rajadas continuas de leitura D-Bus.
         let now = Instant::now();
-        if now >= next_tick {
-            next_tick = now + active_tick_interval;
+        if now >= fan_state.next_tick {
+            fan_state.next_tick = now + fan_state.active_tick_interval;
             if let Some(ref mut curve) = active_fan_curve {
                 step_fan_curve(backend, &active_profile_name, curve);
             }
         }
 
-        let wait = next_tick.saturating_duration_since(Instant::now());
+        let wait = fan_state
+            .next_tick
+            .saturating_duration_since(Instant::now());
 
         match rx.recv_timeout(wait) {
             Ok(WorkerCommand::ReadTelemetry {
@@ -279,13 +349,14 @@ fn run_worker_loop_inner<B: GpuBackend>(
                             telemetry.fan_control_policy = FanMode::Curve;
                             telemetry.active_fan_curve = curve.config.clone();
                         } else {
-                            telemetry.active_fan_curve = last_configured_fan_curve.clone();
+                            telemetry.active_fan_curve =
+                                fan_state.last_configured_fan_curve.clone();
                         }
-                        if let Some(target_speed) = last_manual_fan_speed {
+                        if let Some(target_speed) = fan_state.last_manual_fan_speed {
                             telemetry.fan_control_policy = FanMode::Manual;
                             telemetry.fan_target_speed_percent = target_speed;
                         }
-                        telemetry.fan_update_interval_ms = last_fan_interval_ms;
+                        telemetry.fan_update_interval_ms = fan_state.last_fan_interval_ms;
                         telemetry
                     });
                 let _ = reply.send(res);
@@ -316,32 +387,7 @@ fn run_worker_loop_inner<B: GpuBackend>(
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
                     active_core_offset_mhz = Some(profile.core.offset_mhz);
-                    let interval_ms = if profile.fan_update_interval_ms == 0 {
-                        nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS
-                    } else {
-                        profile.fan_update_interval_ms.clamp(250, 10_000)
-                    };
-                    match profile.fan.mode {
-                        FanMode::Curve => {
-                            last_configured_fan_curve = profile.fan_curve.clone();
-                            last_fan_interval_ms = interval_ms;
-                            last_manual_fan_speed = None;
-                            active_tick_interval = if tick_interval >= Duration::from_millis(250) {
-                                Duration::from_millis(u64::from(interval_ms))
-                            } else {
-                                tick_interval
-                            };
-                            next_tick = Instant::now() + active_tick_interval;
-                        }
-                        FanMode::Manual => {
-                            last_manual_fan_speed = Some(profile.fan.speed_percent.min(100));
-                            active_tick_interval = tick_interval;
-                        }
-                        FanMode::Auto => {
-                            last_manual_fan_speed = None;
-                            active_tick_interval = tick_interval;
-                        }
-                    }
+                    fan_state.apply_profile(&profile);
                 });
                 let _ = reply.send(res);
             }
@@ -361,24 +407,7 @@ fn run_worker_loop_inner<B: GpuBackend>(
                     active_profile_name = profile.name.clone();
                     active_fan_curve = fan_curve;
                     active_core_offset_mhz = Some(profile.core.offset_mhz);
-                    let interval_ms = if profile.fan_update_interval_ms == 0 {
-                        nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS
-                    } else {
-                        profile.fan_update_interval_ms.clamp(250, 10_000)
-                    };
-                    match profile.fan.mode {
-                        FanMode::Curve => {
-                            last_configured_fan_curve = profile.fan_curve.clone();
-                            last_fan_interval_ms = interval_ms;
-                            last_manual_fan_speed = None;
-                        }
-                        FanMode::Manual => {
-                            last_manual_fan_speed = Some(profile.fan.speed_percent.min(100));
-                        }
-                        FanMode::Auto => {
-                            last_manual_fan_speed = None;
-                        }
-                    }
+                    fan_state.apply_profile(&profile);
                 });
                 let _ = reply.send(res);
             }
@@ -399,10 +428,7 @@ fn run_worker_loop_inner<B: GpuBackend>(
                 active_fan_curve = None;
                 active_profile_name = String::from("stock");
                 active_core_offset_mhz = Some(0);
-                last_configured_fan_curve = FanCurveConfig::default();
-                last_fan_interval_ms = nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS;
-                last_manual_fan_speed = None;
-                active_tick_interval = tick_interval;
+                fan_state.reset_to_stock();
                 let res = backend.reset_to_stock();
                 let _ = reply.send(res);
             }
@@ -412,7 +438,7 @@ fn run_worker_loop_inner<B: GpuBackend>(
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                next_tick = Instant::now() + active_tick_interval;
+                fan_state.next_tick = Instant::now() + fan_state.active_tick_interval;
                 if let Some(ref mut curve) = active_fan_curve {
                     step_fan_curve(backend, &active_profile_name, curve);
                 }
@@ -901,6 +927,25 @@ fn apply_profile_atomic<B: GpuBackend>(
                 return Err(err);
             }
         }
+    } else if VF_WRITE_VALIDATED && snap.core_offset_mhz == 0 {
+        // Captura a curva V/F previa tambem em transicoes NvApiVfCurve -> NvmlOffset
+        // (onde `snap.core_offset_mhz == 0`) antes de qualquer mutacao no hardware.
+        // Quando NvAPI nao esta disponivel, prossegue normalmente no caminho NVML.
+        match backend.read_vf_curve() {
+            Ok(current_vf) => {
+                let prior_offsets = current_vf
+                    .points
+                    .iter()
+                    .map(|p| (p.index, p.offset_khz))
+                    .collect();
+                (Some(prior_offsets), BTreeMap::new())
+            }
+            Err(HwError::NvApiUnavailable) => (None, BTreeMap::new()),
+            Err(err) => {
+                warn!("falha ao ler curva V/F previa antes de aplicar perfil NvmlOffset: {err}");
+                (None, BTreeMap::new())
+            }
+        }
     } else {
         (None, BTreeMap::new())
     };
@@ -914,9 +959,13 @@ fn apply_profile_atomic<B: GpuBackend>(
         }
         if profile.core.mode == CoreMode::NvmlOffset {
             if VF_WRITE_VALIDATED {
+                vf_mutated = true;
                 backend.reset_vf_point_offsets()?;
             }
             backend.set_core_offset_mhz(profile.core.offset_mhz)?;
+        }
+        if prior_vf_offsets.is_some() {
+            vf_mutated = true;
         }
         backend.set_mem_offset_mhz(profile.mem_offset_mhz)?;
 
@@ -977,38 +1026,56 @@ fn apply_profile_atomic<B: GpuBackend>(
     })();
 
     if let Err(err) = apply_result {
-        // Restaura NvAPI V/F PRIMEIRO para que restore_snapshot(&snap) reaplique
-        // core_offset_mhz (ex.: +50 MHz NVML) sem ser apagado por reset/apply NvAPI.
-        if vf_mutated {
+        let mut rollback_errors: Vec<String> = Vec::new();
+        let has_nonzero_prior_vf = prior_vf_offsets
+            .as_ref()
+            .is_some_and(|offsets| offsets.values().any(|&v| v != 0));
+
+        // Sem curva V/F nao-zero previa: limpa eventuais offsets V/F ANTES de
+        // `restore_snapshot` para que `core_offset_mhz` NVML restaurado no snapshot
+        // nao seja sobrescrito por um reset V/F posterior.
+        if vf_mutated && !has_nonzero_prior_vf && VF_WRITE_VALIDATED {
+            if let Err(vf_rb_err) = backend.reset_vf_point_offsets() {
+                error!(
+                    "falha ao limpar curva V/F no rollback atomico apos erro ({err}): {vf_rb_err}"
+                );
+                rollback_errors.push(format!("reset V/F: {vf_rb_err}"));
+            }
+        }
+
+        if let Err(rollback_err) = backend.restore_snapshot(&snap) {
+            error!("falha no rollback atomico apos erro de aplicacao ({err}): {rollback_err}");
+            rollback_errors.push(format!("restore_snapshot: {rollback_err}"));
+        }
+
+        // Com curva V/F nao-zero previa: reaplica APOS `restore_snapshot` porque
+        // `restore_snapshot` chama `set_mem_offset_mhz`, que no driver 580xx Pascal
+        // zera `CLK_VF_POINTS_CONTROL`.
+        if has_nonzero_prior_vf {
             if let Some(ref offsets) = prior_vf_offsets {
-                if let Err(vf_rb_err) = backend.reset_vf_point_offsets() {
-                    error!(
-                        "falha ao limpar curva V/F no rollback atomico apos erro ({err}): {vf_rb_err}"
-                    );
-                    return Err(HwError::RollbackFailed {
-                        apply_error: err.to_string(),
-                        rollback_error: vf_rb_err.to_string(),
-                    });
-                }
-                let has_nonzero = offsets.values().any(|&v| v != 0);
-                if has_nonzero {
-                    if let Err(vf_rb_err) = backend.apply_vf_point_offsets(offsets) {
+                match backend.reset_vf_point_offsets() {
+                    Ok(()) => {
+                        if let Err(vf_rb_err) = backend.apply_vf_point_offsets(offsets) {
+                            error!(
+                                "falha ao restaurar curva V/F no rollback atomico apos erro ({err}): {vf_rb_err}"
+                            );
+                            rollback_errors.push(format!("apply V/F: {vf_rb_err}"));
+                        }
+                    }
+                    Err(vf_rb_err) => {
                         error!(
-                            "falha ao restaurar curva V/F no rollback atomico apos erro ({err}): {vf_rb_err}"
+                            "falha ao limpar curva V/F antes da restauracao no rollback atomico apos erro ({err}): {vf_rb_err}"
                         );
-                        return Err(HwError::RollbackFailed {
-                            apply_error: err.to_string(),
-                            rollback_error: vf_rb_err.to_string(),
-                        });
+                        rollback_errors.push(format!("reset V/F: {vf_rb_err}"));
                     }
                 }
             }
         }
-        if let Err(rollback_err) = backend.restore_snapshot(&snap) {
-            error!("falha no rollback atomico apos erro de aplicacao ({err}): {rollback_err}");
+
+        if !rollback_errors.is_empty() {
             return Err(HwError::RollbackFailed {
                 apply_error: err.to_string(),
-                rollback_error: rollback_err.to_string(),
+                rollback_error: rollback_errors.join("; "),
             });
         }
         return Err(err);
@@ -1139,6 +1206,10 @@ mod tests {
         fail_fan_manual: bool,
         fail_fan_auto: bool,
         fail_vf_rollback: bool,
+        vf_reset_calls: usize,
+        vf_apply_calls: usize,
+        fail_vf_reset_on_call: Option<usize>,
+        fail_vf_apply_on_call: Option<usize>,
         fan_auto_calls: usize,
         applied_fan_speeds: Vec<u8>,
         applied_vf_offsets: BTreeMap<u8, i32>,
@@ -1180,6 +1251,10 @@ mod tests {
                 fail_fan_manual: false,
                 fail_fan_auto: false,
                 fail_vf_rollback: false,
+                vf_reset_calls: 0,
+                vf_apply_calls: 0,
+                fail_vf_reset_on_call: None,
+                fail_vf_apply_on_call: None,
                 fan_auto_calls: 0,
                 applied_fan_speeds: Vec::new(),
                 applied_vf_offsets: BTreeMap::new(),
@@ -1369,7 +1444,11 @@ mod tests {
         ) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
+            st.vf_apply_calls += 1;
             st.call_order.push("apply_vf_point_offsets");
+            if st.fail_vf_apply_on_call == Some(st.vf_apply_calls) {
+                return Err(HwError::Nvml(String::from("simulated vf apply failure")));
+            }
             if st.fail_vf_rollback {
                 return Err(HwError::NvApi(NvApiError::RollbackFailed {
                     apply_status: String::from("simulated vf write error"),
@@ -1384,19 +1463,27 @@ mod tests {
 
         fn reset_vf_point_offsets(&mut self) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
+            st.vf_reset_calls += 1;
             st.call_order.push("reset_vf_point_offsets");
+            if st.fail_vf_reset_on_call == Some(st.vf_reset_calls) {
+                return Err(HwError::Nvml(String::from("simulated vf reset failure")));
+            }
             st.applied_vf_offsets.clear();
             Ok(())
         }
 
         fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
+            st.call_order.push("restore_snapshot");
             st.power_limit_mw = snap.power_limit_mw;
             if snap.temp_limit_c > 0 {
                 st.temp_limit_c = snap.temp_limit_c;
             }
             st.core_offset_mhz = snap.core_offset_mhz;
             st.mem_offset_mhz = snap.mem_offset_mhz;
+            if st.mem_offset_wipes_vf {
+                st.applied_vf_offsets.clear();
+            }
             if let Some(fan) = snap.fans.first() {
                 st.fan_manual = fan.manual;
                 st.fan_speed_percent = fan.speed_percent;
@@ -2735,6 +2822,365 @@ mod tests {
             ),
             "ponto intermediario omitido deve impedir estabilizacao do dip anterior, obtido: {err:?}"
         );
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn compute_fan_tick_interval_handles_short_long_clamped_and_non_curve_modes() {
+        let short = Duration::from_millis(20);
+        let boundary = Duration::from_millis(250);
+        let normal = Duration::from_secs(1);
+
+        // Intervalo curto (< 250ms) e sempre preservado em testes rapidos
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 2000, short),
+            short
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Manual, 500, short),
+            short
+        );
+        assert_eq!(compute_fan_tick_interval(FanMode::Auto, 500, short), short);
+
+        // Em tick_interval >= 250ms, Curve usa interval_ms normalizado/clampado
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 500, normal),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 750, boundary),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 0, normal),
+            Duration::from_millis(u64::from(nvpanel_core::DEFAULT_FAN_UPDATE_INTERVAL_MS))
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 100, normal),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Curve, 50_000, normal),
+            Duration::from_millis(10_000)
+        );
+
+        // Manual e Auto retornam sempre ao tick_interval base
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Manual, 2500, normal),
+            normal
+        );
+        assert_eq!(
+            compute_fan_tick_interval(FanMode::Auto, 2500, normal),
+            normal
+        );
+
+        // WorkerFanState unifica atualizacao de active_tick_interval e next_tick
+        let mut fan_state = WorkerFanState::new(normal);
+        let mut curve_prof = test_curve_profile(4);
+        curve_prof.fan_update_interval_ms = 500;
+        fan_state.apply_profile(&curve_prof);
+        assert_eq!(fan_state.active_tick_interval, Duration::from_millis(500));
+        assert_eq!(fan_state.last_fan_interval_ms, 500);
+
+        let mut auto_prof = GpuProfile::stock_default();
+        auto_prof.fan.mode = FanMode::Auto;
+        fan_state.apply_profile(&auto_prof);
+        assert_eq!(fan_state.active_tick_interval, normal);
+
+        let mut manual_prof = GpuProfile::stock_default();
+        manual_prof.fan.mode = FanMode::Manual;
+        manual_prof.fan.speed_percent = 65;
+        fan_state.apply_profile(&manual_prof);
+        assert_eq!(fan_state.active_tick_interval, normal);
+        assert_eq!(fan_state.last_manual_fan_speed, Some(65));
+    }
+
+    #[tokio::test]
+    async fn reapply_after_resume_unifies_fan_tick_interval_and_next_tick_scheduling() {
+        // (a) Intervalo curto (< 250ms) preservado apos reapply_after_resume
+        {
+            let (mock, state) = MockGpuBackend::new();
+            state.lock().unwrap().temp_sequence = VecDeque::from([Ok(50), Ok(70)]);
+            let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_millis(15));
+
+            let mut curve = test_curve_profile(4);
+            curve.fan_update_interval_ms = 5000;
+            worker.reapply_after_resume(curve).await.unwrap();
+
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if state.lock().unwrap().applied_fan_speeds == vec![40, 70] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state.lock().unwrap().applied_fan_speeds,
+                vec![40, 70],
+                "intervalo curto de 15ms deve ser preservado apos reapply_after_resume"
+            );
+            worker.shutdown().await.unwrap();
+        }
+
+        // (b) Atualizacao de active_tick_interval e next_tick em Curve quando tick_interval >= 250ms
+        // e (c) retorno a tick_interval ao reaplicar Auto/Manual apos reapply_after_resume
+        {
+            let (mock, state) = MockGpuBackend::new();
+            state.lock().unwrap().temp_sequence = VecDeque::from([Ok(50), Ok(70)]);
+            let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(5));
+
+            let mut curve = test_curve_profile(4);
+            curve.fan_update_interval_ms = 250;
+            worker.reapply_after_resume(curve).await.unwrap();
+
+            // Se active_tick_interval/next_tick nao tivessem sido atualizados de 5s para 250ms,
+            // o segundo tick (70 C -> 70%) jamais dispararia em menos de 1.5s.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if state.lock().unwrap().applied_fan_speeds == vec![40, 70] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                state.lock().unwrap().applied_fan_speeds,
+                vec![40, 70],
+                "reapply_after_resume deve atualizar active_tick_interval/next_tick para 250ms"
+            );
+            let tel_curve = worker.read_telemetry("curve", 0).await.unwrap();
+            assert_eq!(tel_curve.fan_control_policy, FanMode::Curve);
+            assert_eq!(tel_curve.fan_update_interval_ms, 250);
+
+            // Reaplicar Manual e depois Auto apos resume deve encerrar ticks da curva e restaurar policy
+            let mut manual = GpuProfile::stock_default();
+            manual.fan.mode = FanMode::Manual;
+            manual.fan.speed_percent = 55;
+            worker.reapply_after_resume(manual).await.unwrap();
+            let tel_manual = worker.read_telemetry("manual", 0).await.unwrap();
+            assert_eq!(tel_manual.fan_control_policy, FanMode::Manual);
+            assert_eq!(tel_manual.fan_target_speed_percent, 55);
+
+            let mut auto = GpuProfile::stock_default();
+            auto.fan.mode = FanMode::Auto;
+            worker.reapply_after_resume(auto).await.unwrap();
+            let tel_auto = worker.read_telemetry("auto", 0).await.unwrap();
+            assert_eq!(tel_auto.fan_control_policy, FanMode::Auto);
+
+            worker.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_profile_rollback_restores_vf_after_mem_wipe_when_fan_setter_fails() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.core_offset_mhz = 0;
+            st.mem_offset_mhz = 20;
+            st.power_limit_mw = 120_000;
+            st.mem_offset_wipes_vf = true;
+            st.applied_vf_offsets =
+                BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -50_000i32)]);
+            st.fail_fan_manual = true;
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut candidate = GpuProfile::stock_default();
+        candidate.name = String::from("vf-fan-fail");
+        candidate.power_limit_mw = 135_000;
+        candidate.mem_offset_mhz = 200;
+        candidate.core.mode = CoreMode::NvApiVfCurve;
+        candidate.core.offset_mhz = 0;
+        candidate.core.point_offsets_khz =
+            BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -100_000i32)]);
+        candidate.fan.mode = FanMode::Manual;
+        candidate.fan.speed_percent = 75;
+
+        let err = worker.apply_profile(candidate).await.unwrap_err();
+        assert!(matches!(err, HwError::Nvml(_)), "erro inesperado: {err:?}");
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 120_000);
+            assert_eq!(st.mem_offset_mhz, 20);
+            assert!(!st.fan_manual);
+            assert_eq!(
+                st.applied_vf_offsets,
+                BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -50_000i32)]),
+                "rollback deve restaurar applied_vf_offsets mesmo com mem_offset_wipes_vf = true"
+            );
+            let restore_pos = st
+                .call_order
+                .iter()
+                .position(|&c| c == "restore_snapshot")
+                .expect("restore_snapshot deve ser chamado");
+            let apply_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "apply_vf_point_offsets")
+                .expect("apply_vf_point_offsets deve ser chamado no rollback");
+            assert!(
+                apply_pos > restore_pos,
+                "apply_vf_point_offsets ({apply_pos}) deve ocorrer apos restore_snapshot ({restore_pos}): {:?}",
+                st.call_order
+            );
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_rollback_still_restores_snapshot_when_vf_reset_fails() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.power_limit_mw = 120_000;
+            st.core_offset_mhz = 50;
+            st.mem_offset_mhz = 20;
+            st.fan_manual = false;
+            st.applied_vf_offsets.clear();
+            st.fail_fan_manual = true;
+            st.fail_vf_reset_on_call = Some(1);
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut candidate = GpuProfile::stock_default();
+        candidate.name = String::from("vf-reset-rb-fail");
+        candidate.power_limit_mw = 135_000;
+        candidate.mem_offset_mhz = 200;
+        candidate.core.mode = CoreMode::NvApiVfCurve;
+        candidate.core.offset_mhz = 0;
+        candidate.core.point_offsets_khz = BTreeMap::from([(2u8, 0i32), (3u8, -100_000i32)]);
+        candidate.fan.mode = FanMode::Manual;
+        candidate.fan.speed_percent = 80;
+
+        let err = worker.apply_profile(candidate).await.unwrap_err();
+        match err {
+            HwError::RollbackFailed {
+                apply_error,
+                rollback_error,
+            } => {
+                assert!(apply_error.contains("simulated fan manual failure"));
+                assert!(rollback_error.contains("simulated vf reset failure"));
+            }
+            other => panic!("esperado HwError::RollbackFailed, obtido: {other:?}"),
+        }
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 120_000);
+            assert_eq!(st.core_offset_mhz, 50);
+            assert_eq!(st.mem_offset_mhz, 20);
+            assert!(!st.fan_manual);
+            assert!(st.call_order.contains(&"restore_snapshot"));
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_rollback_still_restores_snapshot_when_vf_reapply_fails() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.power_limit_mw = 120_000;
+            st.core_offset_mhz = 0;
+            st.mem_offset_mhz = 20;
+            st.fan_manual = false;
+            st.applied_vf_offsets =
+                BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -50_000i32)]);
+            st.fail_fan_manual = true;
+            st.fail_vf_apply_on_call = Some(1);
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut candidate = GpuProfile::stock_default();
+        candidate.name = String::from("vf-apply-rb-fail");
+        candidate.power_limit_mw = 135_000;
+        candidate.mem_offset_mhz = 200;
+        candidate.core.mode = CoreMode::NvApiVfCurve;
+        candidate.core.offset_mhz = 0;
+        candidate.core.point_offsets_khz =
+            BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -100_000i32)]);
+        candidate.fan.mode = FanMode::Manual;
+        candidate.fan.speed_percent = 80;
+
+        let err = worker.apply_profile(candidate).await.unwrap_err();
+        match err {
+            HwError::RollbackFailed {
+                apply_error,
+                rollback_error,
+            } => {
+                assert!(apply_error.contains("simulated fan manual failure"));
+                assert!(rollback_error.contains("simulated vf apply failure"));
+            }
+            other => panic!("esperado HwError::RollbackFailed, obtido: {other:?}"),
+        }
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 120_000);
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.mem_offset_mhz, 20);
+            assert!(!st.fan_manual);
+            assert!(st.call_order.contains(&"restore_snapshot"));
+        }
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_rollback_restores_prior_vf_on_nvapi_to_nvml_late_failure() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.power_limit_mw = 120_000;
+            st.core_offset_mhz = 0;
+            st.mem_offset_mhz = 20;
+            st.fan_manual = false;
+            st.mem_offset_wipes_vf = true;
+            st.applied_vf_offsets =
+                BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -100_000i32)]);
+            st.fail_fan_manual = true;
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+
+        let mut nvml_profile = GpuProfile::stock_default();
+        nvml_profile.name = String::from("nvml-late-fail");
+        nvml_profile.power_limit_mw = 135_000;
+        nvml_profile.mem_offset_mhz = 200;
+        nvml_profile.core.mode = CoreMode::NvmlOffset;
+        nvml_profile.core.offset_mhz = 60;
+        nvml_profile.fan.mode = FanMode::Manual;
+        nvml_profile.fan.speed_percent = 80;
+
+        let err = worker.apply_profile(nvml_profile).await.unwrap_err();
+        assert!(matches!(err, HwError::Nvml(_)), "erro inesperado: {err:?}");
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.power_limit_mw, 120_000);
+            assert_eq!(st.core_offset_mhz, 0);
+            assert_eq!(st.mem_offset_mhz, 20);
+            assert!(!st.fan_manual);
+            assert_eq!(
+                st.applied_vf_offsets,
+                BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, -100_000i32)]),
+                "rollback de NvApiVfCurve -> NvmlOffset deve restaurar curva V/F anterior"
+            );
+            let restore_pos = st
+                .call_order
+                .iter()
+                .position(|&c| c == "restore_snapshot")
+                .expect("restore_snapshot deve ser chamado");
+            let apply_pos = st
+                .call_order
+                .iter()
+                .rposition(|&c| c == "apply_vf_point_offsets")
+                .expect("apply_vf_point_offsets deve ser chamado no rollback");
+            assert!(apply_pos > restore_pos);
+        }
 
         worker.shutdown().await.unwrap();
     }

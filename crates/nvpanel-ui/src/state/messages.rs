@@ -127,7 +127,7 @@ pub enum Message {
     // --- Tela 9: Perfis por Aplicativo ---
     QuickProfileLoaded(u64, u64, Result<Box<GpuProfile>, String>),
     SelectProfile(String),
-    ProfileDetailLoaded(u64, u64, Result<Box<GpuProfile>, String>),
+    ProfileDetailLoaded(u64, u64, Option<u64>, Result<Box<GpuProfile>, String>),
     OpenNewProfileModal,
     CloseNewProfileModal,
     ModalProfileNameChanged(String),
@@ -161,7 +161,13 @@ pub enum Message {
     ReleaseLease(String),
     CopyLaunchCommand(String),
     ProfileAppliedFinished(u64, String, Result<(), String>),
-    ProfileMutationFinished(u64, String, Result<(), String>),
+    ProfileMutationFinished {
+        epoch: u64,
+        ok_msg: String,
+        refresh_selected: bool,
+        expected_inspector_rev: Option<u64>,
+        res: Result<(), String>,
+    },
     LeaseReleased(u64, Result<(), String>),
 
     // --- Tela 10: Servico nvpaneld & Logs ---

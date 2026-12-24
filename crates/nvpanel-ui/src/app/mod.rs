@@ -8,7 +8,10 @@ mod update_display;
 mod update_profiles;
 
 #[cfg(test)]
-pub(crate) use apply::{combine_log_results, validate_batch_apply_plan};
+pub(crate) use apply::{
+    boot_profile_persistence_actions, combine_log_results, merge_disk_profile_for_save,
+    merge_three_d_only, validate_batch_apply_plan,
+};
 
 use crate::shell;
 use crate::staged::{AppSettingsSnapshot, ChangeDomain};
@@ -28,6 +31,13 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOAST_AUTO_DISMISS_TICKS: u8 = 5;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingProfileApply {
+    pub(crate) submitted_tuning: crate::staged::TuningState,
+    pub(crate) inspector_rev: u64,
+    pub(crate) applied_core_offset: i32,
+}
 
 pub struct NvPanelApp {
     // Navegacao e chrome
@@ -99,7 +109,10 @@ pub struct NvPanelApp {
     pub profile_detail_request_id: u64,
     pub quick_profile_request_id: u64,
     pub three_d_detail_request_id: u64,
+    pub inspector_edit_revision: u64,
     pub clear_tuning_dirty_on_snapshot: bool,
+    pub awaiting_post_apply_snapshot: bool,
+    pub(crate) pending_profile_apply: Option<PendingProfileApply>,
 
     // Cache de geometria dos widgets Canvas
     pub chart_caches: ChartCaches,
@@ -177,7 +190,10 @@ impl NvPanelApp {
             profile_detail_request_id: 0,
             quick_profile_request_id: 0,
             three_d_detail_request_id: 0,
+            inspector_edit_revision: 0,
             clear_tuning_dirty_on_snapshot: false,
+            awaiting_post_apply_snapshot: false,
+            pending_profile_apply: None,
             applied,
             staged,
             apply_in_flight: false,
@@ -1082,6 +1098,7 @@ mod tests {
         let _ = app.update(Message::ProfileDetailLoaded(
             app.daemon_epoch,
             app.profile_detail_request_id,
+            None,
             Ok(Box::new(prof_a)),
         ));
         assert_eq!(app.inspector_gs_width, "1600");
@@ -1100,6 +1117,7 @@ mod tests {
         let _ = app.update(Message::ProfileDetailLoaded(
             app.daemon_epoch,
             app.profile_detail_request_id,
+            None,
             Ok(Box::new(prof_b.clone())),
         ));
         assert_eq!(app.inspector_gs_width, "1280");
@@ -1302,5 +1320,395 @@ mod tests {
         let _ = app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_50mhz)));
         assert_eq!(app.vf_curve[0].offset_khz, 50_000);
         assert_eq!(app.vf_curve[0].effective_freq_khz, 1_708_500);
+    }
+
+    #[test]
+    fn u1_batch_apply_failure_on_vf_curve_records_all_attempted_domains_and_discards_cleanly() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 50;
+        }
+        app.applied.tuning.core_offset_mhz = 50;
+        app.staged.tuning.core_offset_mhz = 50;
+        app.core_offset_input = String::from("50");
+
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::VfPointDragged(1, -25_000));
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err(String::from("falha simulada na curva V/F")),
+        ));
+        assert!(!app.apply_in_flight);
+        assert!(app.failed_domains.contains(&ChangeDomain::Tuning));
+        assert!(app.failed_domains.contains(&ChangeDomain::VfCurve));
+
+        let _ = app.update(Message::DiscardFailedDomains);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 50);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        assert!(app.failed_domains.is_empty());
+    }
+
+    #[test]
+    fn u2_boot_persistence_actions_and_three_d_disk_merge_rules() {
+        // (a) save_profile_to_disk=true + update_boot_profile=true + persist_boot=false
+        // deve salvar o perfil E resetar boot profile para stock.
+        let reset_actions = boot_profile_persistence_actions(true, true, false);
+        assert!(reset_actions.need_disk_profile());
+        assert!(reset_actions.save_profile);
+        assert!(!reset_actions.set_boot_to_profile);
+        assert!(reset_actions.reset_boot_to_stock);
+
+        let persist_actions = boot_profile_persistence_actions(true, true, true);
+        assert!(persist_actions.need_disk_profile());
+        assert!(persist_actions.save_profile);
+        assert!(persist_actions.set_boot_to_profile);
+        assert!(!persist_actions.reset_boot_to_stock);
+
+        // (b) Tuning + env_3d para o mesmo perfil X mescla em um unico disk_prof e pula segundo save.
+        let mut prof_x = GpuProfile::stock_default();
+        prof_x.name = String::from("jogo_x");
+        prof_x.core.offset_mhz = 120;
+
+        let mut existing_x = GpuProfile::stock_default();
+        existing_x.name = String::from("jogo_x");
+        existing_x.process_name = String::from("game_x.exe");
+        existing_x.auto_switch = true;
+        existing_x
+            .env_3d
+            .insert(String::from("OLD_VAR"), String::from("1"));
+
+        let mut three_d_x = GpuProfile::stock_default();
+        three_d_x.name = String::from("jogo_x");
+        three_d_x
+            .env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("144"));
+
+        let (merged_x, skip_second_save) =
+            merge_disk_profile_for_save(&prof_x, Some(&existing_x), Some(&three_d_x), true);
+        assert!(skip_second_save);
+        assert_eq!(merged_x.core.offset_mhz, 120);
+        assert_eq!(merged_x.process_name, "game_x.exe");
+        assert!(merged_x.auto_switch);
+        assert_eq!(merged_x.env_3d, three_d_x.env_3d);
+
+        // (c) 3D para perfil Y diferente de X mantem ambos separados e recarga 3D preserva tuning de Y.
+        let mut three_d_y = GpuProfile::stock_default();
+        three_d_y.name = String::from("jogo_y");
+        three_d_y
+            .env_3d
+            .insert(String::from("__GL_SYNC_TO_VBLANK"), String::from("0"));
+
+        let (unmerged_x, skip_y) =
+            merge_disk_profile_for_save(&prof_x, Some(&existing_x), Some(&three_d_y), true);
+        assert!(!skip_y);
+        assert_eq!(unmerged_x.env_3d, existing_x.env_3d);
+
+        let mut existing_y = GpuProfile::stock_default();
+        existing_y.name = String::from("jogo_y");
+        existing_y.core.offset_mhz = 165;
+        existing_y.mem_offset_mhz = 400;
+        let merged_y = merge_three_d_only(&three_d_y, Some(existing_y));
+        assert_eq!(merged_y.core.offset_mhz, 165);
+        assert_eq!(merged_y.mem_offset_mhz, 400);
+        assert_eq!(merged_y.env_3d, three_d_y.env_3d);
+
+        let fallback_y = merge_three_d_only(&three_d_y, None);
+        assert_eq!(fallback_y.env_3d, three_d_y.env_3d);
+    }
+
+    #[test]
+    fn u3_vf_curve_loaded_before_post_apply_daemon_snapshot_preserves_vf_offsets_and_curve() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 50;
+        }
+        app.applied.tuning.core_offset_mhz = 50;
+        app.staged.tuning.core_offset_mhz = 50;
+        app.core_offset_input = String::from("50");
+
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::VfPointDragged(1, -25_000));
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Ok(BatchApplyOutcome {
+                done: vec![String::from("Tuning"), String::from("Curva V/F")],
+                pending_display_change: None,
+            }),
+        ));
+        assert!(!app.apply_in_flight);
+        assert!(app.awaiting_post_apply_snapshot);
+        assert_eq!(app.applied.tuning.core_offset_mhz, 0);
+
+        // VfCurveLoaded chega ANTES de DaemonSnapshotLoaded
+        let new_hw_curve = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 650_000,
+                base_freq_khz: 1_200_000,
+                effective_freq_khz: 1_200_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 950_000,
+                base_freq_khz: 1_850_000,
+                effective_freq_khz: 1_825_000,
+                offset_khz: -25_000,
+            },
+        ];
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(new_hw_curve)));
+        assert_eq!(app.vf_curve[1].offset_khz, -25_000);
+        assert_eq!(app.vf_curve[1].effective_freq_khz, 1_825_000);
+        assert_eq!(app.applied.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+
+        // DaemonSnapshotLoaded chega depois com core_offset_mhz = 0
+        let mut tel = sample_telemetry();
+        tel.core_offset_mhz = 0;
+        let snap = crate::ipc::DaemonSnapshot {
+            telemetry: tel,
+            diagnostics: app.daemon_diagnostics.clone().unwrap(),
+            profiles: Vec::new(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = app.update(Message::DaemonSnapshotLoaded(epoch, Ok(Box::new(snap))));
+        assert!(!app.awaiting_post_apply_snapshot);
+        assert_eq!(app.vf_curve[1].offset_khz, -25_000);
+        assert_eq!(app.applied.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+    }
+
+    #[test]
+    fn u4_stale_three_d_program_loaded_after_switching_to_global_is_ignored() {
+        let mut app = sample_app_with_data();
+        let epoch = app.daemon_epoch;
+
+        let _ = app.update(Message::SelectThreeDScope(ThreeDScope::Program));
+        let _ = app.update(Message::SelectThreeDProgram(String::from("A")));
+        let stale_req_id = app.three_d_detail_request_id;
+
+        let _ = app.update(Message::SelectThreeDScope(ThreeDScope::Global));
+        let _ = app.update(Message::SetThreeDOption(
+            String::from("DXVK_FRAME_RATE"),
+            String::from("144"),
+        ));
+
+        let mut prof_a = GpuProfile::stock_default();
+        prof_a.name = String::from("A");
+        prof_a
+            .env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("60"));
+
+        let _ = app.update(Message::ThreeDProgramLoaded(
+            epoch,
+            stale_req_id,
+            Ok(Box::new(prof_a)),
+        ));
+
+        assert!(app.applied.three_d.env_3d.is_empty());
+        assert_eq!(
+            app.staged.three_d.env_3d.get("DXVK_FRAME_RATE"),
+            Some(&String::from("144"))
+        );
+        assert!(app.three_d_program_detail.is_none());
+    }
+
+    #[test]
+    fn u4_apply_selected_profile_now_preserves_concurrent_vf_staging_edits() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("jogo_a");
+        prof.core.offset_mhz = 100;
+        app.selected_profile_name = Some(String::from("jogo_a"));
+        app.selected_profile_baseline = Some(prof.clone());
+        app.selected_profile_detail = Some(prof);
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplySelectedProfileNow);
+        let _ = app.update(Message::VfPointDragged(1, -25_000));
+
+        let _ = app.update(Message::ProfileAppliedFinished(
+            epoch,
+            String::from("Perfil 'jogo_a' aplicado."),
+            Ok(()),
+        ));
+
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&1), Some(&-25_000));
+        assert!(!app.clear_tuning_dirty_on_snapshot);
+    }
+
+    #[test]
+    fn u4_profile_detail_refresh_after_save_preserves_newer_inspector_edits() {
+        let mut app = sample_app_with_data();
+        let epoch = app.daemon_epoch;
+
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("jogo_a");
+        prof.mem_offset_mhz = 0;
+
+        let _ = app.update(Message::SelectProfile(String::from("jogo_a")));
+        let _ = app.update(Message::ProfileDetailLoaded(
+            epoch,
+            app.profile_detail_request_id,
+            None,
+            Ok(Box::new(prof.clone())),
+        ));
+
+        let submitted_rev = app.inspector_edit_revision;
+        let _ = app.update(Message::SaveSelectedProfileChanges);
+        let _ = app.update(Message::InspectorMemOffsetChanged(200));
+        assert_ne!(app.inspector_edit_revision, submitted_rev);
+
+        let _ = app.update(Message::ProfileMutationFinished {
+            epoch,
+            ok_msg: String::from("Perfil 'jogo_a' salvo."),
+            refresh_selected: true,
+            expected_inspector_rev: Some(submitted_rev),
+            res: Ok(()),
+        });
+        let _ = app.update(Message::ProfileDetailLoaded(
+            epoch,
+            app.profile_detail_request_id,
+            Some(submitted_rev),
+            Ok(Box::new(prof)),
+        ));
+
+        assert_eq!(
+            app.selected_profile_baseline
+                .as_ref()
+                .map(|p| p.mem_offset_mhz),
+            Some(0)
+        );
+        assert_eq!(
+            app.selected_profile_detail
+                .as_ref()
+                .map(|p| p.mem_offset_mhz),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn u4_profile_mutation_finished_uses_explicit_refresh_selected_flag() {
+        let mut app = sample_app_with_data();
+        let epoch = app.daemon_epoch;
+        app.selected_profile_name = Some(String::from("removido"));
+
+        let req_before = app.profile_detail_request_id;
+        let _ = app.update(Message::ProfileMutationFinished {
+            epoch,
+            ok_msg: String::from("Perfil 'removido' salvo."),
+            refresh_selected: true,
+            expected_inspector_rev: Some(app.inspector_edit_revision),
+            res: Ok(()),
+        });
+        assert_eq!(app.profile_detail_request_id, req_before + 1);
+
+        let req_after_save = app.profile_detail_request_id;
+        let _ = app.update(Message::ProfileMutationFinished {
+            epoch,
+            ok_msg: String::from("Perfil 'removido' removido."),
+            refresh_selected: false,
+            expected_inspector_rev: None,
+            res: Ok(()),
+        });
+        assert_eq!(app.profile_detail_request_id, req_after_save);
+    }
+
+    #[test]
+    fn u5_vf_reset_curve_clears_global_core_offset_and_plans_zero_offset_profile() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 50;
+        }
+        app.applied.tuning.core_offset_mhz = 50;
+        app.staged.tuning.core_offset_mhz = 50;
+        app.core_offset_input = String::from("50");
+        for pt in &mut app.vf_curve {
+            pt.offset_khz = 50_000;
+            pt.effective_freq_khz = pt.base_freq_khz + 50_000;
+        }
+
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::VfResetCurve);
+
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(plan.need_tuning);
+        let prof = plan.profile_opt.unwrap();
+        assert_eq!(prof.core.offset_mhz, 0);
+    }
+
+    #[test]
+    fn u5_failed_tuning_domain_does_not_restore_global_offset_when_applying_vf_curve() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.core_offset_mhz = 50;
+        }
+        app.applied.tuning.core_offset_mhz = 50;
+        app.staged.tuning.core_offset_mhz = 50;
+        app.staged.tuning.mem_offset_mhz = 200;
+        app.failed_domains.insert(ChangeDomain::Tuning);
+
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+        let _ = app.update(Message::VfPointDragged(1, -25_000));
+
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(plan.need_tuning);
+        assert!(plan.need_vf);
+        assert_eq!(plan.snapshot_for_apply.tuning.core_offset_mhz, 0);
+        assert_eq!(plan.snapshot_for_apply.tuning.mem_offset_mhz, 0);
+        let prof = plan.profile_opt.unwrap();
+        assert_eq!(prof.core.offset_mhz, 0);
+        assert_eq!(prof.mem_offset_mhz, 0);
+    }
+
+    #[test]
+    fn u5_restore_defaults_staged_respects_default_temp_limit_and_global_three_d() {
+        let mut app = sample_app_with_data();
+        if let Some(tel) = app.telemetry.as_mut() {
+            tel.temp_min_limit_c = 65;
+            tel.temp_max_limit_c = 92;
+            tel.default_temp_limit_c = 79;
+        }
+        app.three_d_scope = ThreeDScope::Global;
+        app.applied
+            .three_d
+            .env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("144"));
+        app.staged.three_d.env_3d = app.applied.three_d.env_3d.clone();
+
+        let _ = app.update(Message::RestoreDefaultsStaged);
+
+        assert_eq!(app.staged.tuning.temp_limit_c, 79);
+        assert_eq!(app.staged.three_d.env_3d, app.applied.three_d.env_3d);
     }
 }

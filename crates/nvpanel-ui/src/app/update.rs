@@ -4,7 +4,7 @@ use crate::app::apply::apply_domain_snapshot;
 use crate::app::{current_unix_secs, NvPanelApp};
 use crate::ipc;
 use crate::staged::{AppSettingsSnapshot, ChangeDomain, TuningState};
-use crate::state::{parse_watts_to_mw, Message, Screen, ServiceStatus, ToastLevel};
+use crate::state::{parse_watts_to_mw, Message, Screen, ServiceStatus, ThreeDScope, ToastLevel};
 use crate::widgets::effective_vf_khz;
 use iced::{window, Task};
 use nvpanel_core::{
@@ -80,8 +80,19 @@ impl NvPanelApp {
                     .map(|t| t.power_default_mw)
                     .unwrap_or(120_000);
                 let mut defaults = AppSettingsSnapshot::stock_defaults(def_pw);
+                if let (Some((min_c, max_c)), Some(def_temp)) = (
+                    self.temp_limit_range_c(),
+                    self.telemetry.as_ref().map(|t| t.default_temp_limit_c),
+                ) {
+                    if (min_c..=max_c).contains(&def_temp) {
+                        defaults.tuning.temp_limit_c = def_temp;
+                    }
+                }
                 defaults.display.selected_mode_id = self.applied.display.selected_mode_id.clone();
                 defaults.color.target = self.staged.color.target;
+                if self.three_d_scope == ThreeDScope::Global {
+                    defaults.three_d.env_3d = self.applied.three_d.env_3d.clone();
+                }
                 self.staged = defaults;
                 self.failed_domains.clear();
                 self.last_apply_error = None;
@@ -307,6 +318,7 @@ impl NvPanelApp {
                 Task::none()
             }
             Message::VfResetCurve => {
+                self.clear_global_core_offset_for_vf();
                 self.staged.tuning.vf_offsets_khz.clear();
                 for p in &self.vf_curve {
                     if p.offset_khz != 0

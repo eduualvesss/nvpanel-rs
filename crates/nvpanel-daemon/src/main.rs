@@ -8,12 +8,14 @@ use nvpanel_daemon::dbus_service::{
     DaemonService, DaemonState, DaemonStateConfig,
 };
 use nvpanel_daemon::hw::backend::GpuBackend;
-use nvpanel_daemon::hw::nvml::RealGpuBackend;
+use nvpanel_daemon::hw::nvml::{RealGpuBackend, STOCK_TEMP_LIMIT_MAX_C, STOCK_TEMP_LIMIT_MIN_C};
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::polkit::RealPolkitAuthorizer;
 use nvpanel_daemon::profiles::ProfileStore;
 use nvpanel_daemon::watchdog::{self, WatchdogConfig};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
@@ -78,6 +80,105 @@ fn should_skip_hw_reset_for_test(is_root: bool, env_skip: Option<&str>) -> bool 
     !is_root && env_skip == Some("1")
 }
 
+/// Le o baseline persistido de `stock_temp_limit_c`, aceitando apenas valores
+/// inteiros dentro da faixa sanitaria absoluta `40..=110` C.
+fn read_persisted_stock_temp_limit(path: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed = raw.trim().parse::<u32>().ok()?;
+    (STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C)
+        .contains(&parsed)
+        .then_some(parsed)
+}
+
+/// Le e valida o baseline persistido contra a faixa sanitaria e a faixa suportada
+/// pela VBIOS (`min_c..=max_c`).
+fn read_validated_stock_temp_limit(path: &Path, min_c: u32, max_c: u32) -> Option<u32> {
+    if min_c == 0 || max_c == 0 || min_c > max_c {
+        return None;
+    }
+    let val = read_persisted_stock_temp_limit(path)?;
+    (min_c..=max_c).contains(&val).then_some(val)
+}
+
+/// Garante que `stock_temp_limit_c` contenha um baseline valido persistido
+/// atomicamente. Retorna `Ok(true)` quando o arquivo foi criado/substituido,
+/// `Ok(false)` quando um baseline valido ja existia ou o limite nao e suportado,
+/// e `Err` em caso de falha de E/S (removendo o temporario `.tmp`).
+fn ensure_stock_temp_limit_persisted(
+    path: &Path,
+    stock_temp_c: u32,
+    min_c: u32,
+    max_c: u32,
+) -> std::io::Result<bool> {
+    if min_c == 0 || max_c == 0 || min_c > max_c {
+        return Ok(false);
+    }
+    if read_validated_stock_temp_limit(path, min_c, max_c).is_some() {
+        return Ok(false);
+    }
+    if !(STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&stock_temp_c)
+        || !(min_c..=max_c).contains(&stock_temp_c)
+    {
+        return Ok(false);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("stock_temp_limit_c");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(stock_temp_c.to_string().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    tmp_path = %tmp_path.display(),
+                    "falha ao limpar arquivo temporario de stock_temp_limit_c: {rm_err}"
+                );
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(true)
+}
+
+fn using_fake_test_backend() -> bool {
+    #[cfg(feature = "test-backend")]
+    {
+        use nvpanel_daemon::hw::test_backend::{ENV_TEST_BACKEND_CONFIG, ENV_TEST_USE_FAKE_HW};
+        let use_fake_flag = std::env::var(ENV_TEST_USE_FAKE_HW).ok().as_deref() == Some("1");
+        let has_config = std::env::var(ENV_TEST_BACKEND_CONFIG)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        use_fake_flag || has_config
+    }
+    #[cfg(not(feature = "test-backend"))]
+    {
+        false
+    }
+}
+
 /// Modo `ExecStopPost` (`--reset`): restaura a GPU para stock e remove
 /// `/var/lib/nvpanel/applying.lock` sem subir o servidor D-Bus.
 fn run_reset_mode() {
@@ -94,22 +195,14 @@ fn run_reset_mode() {
             "reset de hardware ignorado em modo de teste nao-root (NVPANEL_TEST_SKIP_HW_RESET=1)"
         );
     } else {
-        match RealGpuBackend::new(0) {
+        let stock_temp_path = lock_path.with_file_name("stock_temp_limit_c");
+        let persisted_stock_temp = read_persisted_stock_temp_limit(&stock_temp_path);
+        match RealGpuBackend::new(0, persisted_stock_temp) {
             Ok(mut backend) => {
                 if let Err(err) = backend.reset_to_stock() {
                     error!("falha ao restaurar GPU para stock em --reset: {err}");
                 } else {
                     info!("GPU restaurada para stock via nvpanel-daemon --reset");
-                }
-                let stock_temp_path = lock_path.with_file_name("stock_temp_limit_c");
-                if let Ok(raw) = std::fs::read_to_string(&stock_temp_path) {
-                    if let Ok(stock_c) = raw.trim().parse::<u32>() {
-                        if (40..=110).contains(&stock_c) {
-                            if let Err(err) = backend.set_temp_limit_c(stock_c) {
-                                warn!("falha ao restaurar Temp Limit padrao ({stock_c} C) em --reset: {err}");
-                            }
-                        }
-                    }
                 }
             }
             Err(err) => {
@@ -206,16 +299,42 @@ async fn run_daemon() -> Result<()> {
     let (safe_mode_active, safe_mode_reason) =
         (boot_plan.safe_mode_active, boot_plan.safe_mode_reason);
 
-    let worker = spawn_hw_worker()?;
+    let stock_temp_path = watchdog_cfg
+        .lock_path
+        .parent()
+        .map(|parent| parent.join("stock_temp_limit_c"));
+    let persisted_stock_temp = stock_temp_path
+        .as_deref()
+        .and_then(read_persisted_stock_temp_limit);
 
-    #[cfg(not(feature = "test-backend"))]
-    if let Some(parent) = watchdog_cfg.lock_path.parent() {
-        let stock_temp_path = parent.join("stock_temp_limit_c");
-        if !stock_temp_path.exists() {
-            if let Ok(limits) = worker.read_limits().await {
-                if (40..=110).contains(&limits.temp_default_c) && limits.temp_max_c > 0 {
-                    let _ = std::fs::create_dir_all(parent);
-                    let _ = std::fs::write(&stock_temp_path, limits.temp_default_c.to_string());
+    let worker = spawn_hw_worker(persisted_stock_temp)?;
+
+    if !using_fake_test_backend() {
+        if let Some(ref stock_temp_path) = stock_temp_path {
+            match worker.read_limits().await {
+                Ok(limits) => match ensure_stock_temp_limit_persisted(
+                    stock_temp_path,
+                    limits.temp_default_c,
+                    limits.temp_min_c,
+                    limits.temp_max_c,
+                ) {
+                    Ok(true) => {
+                        info!(
+                            path = %stock_temp_path.display(),
+                            temp_c = limits.temp_default_c,
+                            "baseline stock_temp_limit_c persistido atomicamente"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        warn!(
+                            path = %stock_temp_path.display(),
+                            "falha ao persistir stock_temp_limit_c: {err}"
+                        );
+                    }
+                },
+                Err(err) => {
+                    warn!("falha ao ler limites da GPU para persistir stock_temp_limit_c: {err}");
                 }
             }
         }
@@ -324,25 +443,18 @@ async fn run_daemon() -> Result<()> {
     Ok(())
 }
 
-fn spawn_hw_worker() -> Result<HardwareWorkerHandle> {
+fn spawn_hw_worker(persisted_stock_temp_limit_c: Option<u32>) -> Result<HardwareWorkerHandle> {
     #[cfg(feature = "test-backend")]
-    {
-        use nvpanel_daemon::hw::test_backend::{
-            FaultInjectingBackend, ENV_TEST_BACKEND_CONFIG, ENV_TEST_USE_FAKE_HW,
-        };
-        let use_fake_flag = std::env::var(ENV_TEST_USE_FAKE_HW).ok().as_deref() == Some("1");
-        let has_config = std::env::var(ENV_TEST_BACKEND_CONFIG)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        if use_fake_flag || has_config {
-            info!("iniciando FaultInjectingBackend (feature = test-backend)");
-            let backend = FaultInjectingBackend::from_env();
-            return HardwareWorkerHandle::try_spawn(backend)
-                .context("falha ao iniciar thread dedicada nvpanel-hw-worker (test-backend)");
-        }
+    if using_fake_test_backend() {
+        use nvpanel_daemon::hw::test_backend::FaultInjectingBackend;
+        info!("iniciando FaultInjectingBackend (feature = test-backend)");
+        let backend = FaultInjectingBackend::from_env();
+        return HardwareWorkerHandle::try_spawn(backend)
+            .context("falha ao iniciar thread dedicada nvpanel-hw-worker (test-backend)");
     }
 
-    let backend = RealGpuBackend::new(0).context("falha ao inicializar RealGpuBackend na GPU 0")?;
+    let backend = RealGpuBackend::new(0, persisted_stock_temp_limit_c)
+        .context("falha ao inicializar RealGpuBackend na GPU 0")?;
     HardwareWorkerHandle::try_spawn(backend)
         .context("falha ao iniciar thread dedicada nvpanel-hw-worker")
 }
@@ -413,5 +525,87 @@ mod tests {
         assert!(!should_skip_hw_reset_for_test(false, Some("0")));
         assert!(!should_skip_hw_reset_for_test(false, Some("true")));
         assert!(should_skip_hw_reset_for_test(false, Some("1")));
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("nvpanel_main_{label}_{}_{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn has_tmp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".tmp"))
+            })
+    }
+
+    #[test]
+    fn ensure_stock_temp_limit_persisted_creates_preserves_replaces_and_handles_errors_atomically()
+    {
+        let root = TempTestDir::new("stock_temp");
+        let path = root.0.join("nested").join("stock_temp_limit_c");
+
+        // 1. Arquivo ausente: cria diretorio pai e persiste atomicamente
+        assert!(ensure_stock_temp_limit_persisted(&path, 83, 60, 92).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
+        assert_eq!(read_validated_stock_temp_limit(&path, 60, 92), Some(83));
+        assert!(!has_tmp_files(path.parent().unwrap()));
+
+        // 2. Arquivo valido existente: preserva sem sobrescrever mesmo com outro stock_temp_c
+        assert!(!ensure_stock_temp_limit_persisted(&path, 87, 60, 92).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
+        assert!(!has_tmp_files(path.parent().unwrap()));
+
+        // 3. Arquivo vazio, corrompido ou fora da faixa: substitui atomicamente
+        for bad_content in ["", "   \n", "not-a-number", "39", "111", "55", "95"] {
+            std::fs::write(&path, bad_content).unwrap();
+            assert!(
+                ensure_stock_temp_limit_persisted(&path, 83, 60, 92).unwrap(),
+                "esperado substituir conteudo invalido {bad_content:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "83");
+            assert!(!has_tmp_files(path.parent().unwrap()));
+        }
+
+        // 4. Faixa VBIOS ausente ou stock_temp_c fora da faixa nao grava
+        let unsupported_path = root.0.join("unsupported_temp");
+        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, 83, 0, 0).unwrap());
+        assert!(!unsupported_path.exists());
+        assert!(!ensure_stock_temp_limit_persisted(&unsupported_path, 95, 60, 92).unwrap());
+        assert!(!unsupported_path.exists());
+
+        // 5. Erro no rename (destino e diretorio existente): retorna Err e remove arquivo .tmp
+        let dir_as_target = root.0.join("target_is_dir");
+        std::fs::create_dir_all(&dir_as_target).unwrap();
+        let rename_err = ensure_stock_temp_limit_persisted(&dir_as_target, 83, 60, 92);
+        assert!(rename_err.is_err());
+        assert!(!has_tmp_files(&root.0));
+
+        // 6. Erro de diretorio pai (pai e arquivo regular): retorna Err sem lixo .tmp
+        let file_as_parent = root.0.join("file_parent");
+        std::fs::write(&file_as_parent, "blocker").unwrap();
+        let blocked_target = file_as_parent.join("stock_temp_limit_c");
+        let dir_err = ensure_stock_temp_limit_persisted(&blocked_target, 83, 60, 92);
+        assert!(dir_err.is_err());
+        assert!(!has_tmp_files(&root.0));
     }
 }

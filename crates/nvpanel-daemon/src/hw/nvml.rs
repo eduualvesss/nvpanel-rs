@@ -29,6 +29,31 @@ fn log_nvml_read<T: Default>(field: &str, res: Result<T, NvmlError>) -> T {
     }
 }
 
+/// Faixa sanitaria absoluta (em C) aceita para o baseline persistido de `stock_temp_limit_c`.
+pub const STOCK_TEMP_LIMIT_MIN_C: u32 = 40;
+pub const STOCK_TEMP_LIMIT_MAX_C: u32 = 110;
+
+/// Resolve o `default_temp_limit_c` do backend combinando o baseline persistido
+/// em disco com o valor atual e a faixa reportada pela VBIOS (`AcousticMin..=AcousticMax`).
+pub fn resolve_default_temp_limit_c(
+    persisted: Option<u32>,
+    acoustic_curr: u32,
+    min_c: u32,
+    max_c: u32,
+) -> u32 {
+    if min_c == 0 || max_c == 0 || min_c > max_c {
+        return 0;
+    }
+    if let Some(v) = persisted {
+        if (STOCK_TEMP_LIMIT_MIN_C..=STOCK_TEMP_LIMIT_MAX_C).contains(&v)
+            && (min_c..=max_c).contains(&v)
+        {
+            return v;
+        }
+    }
+    acoustic_curr
+}
+
 /// Backend real da GPU integrando NVML (obrigatorio) e NvAPI (best-effort).
 pub struct RealGpuBackend {
     nvml: Nvml,
@@ -38,16 +63,19 @@ pub struct RealGpuBackend {
 }
 
 impl RealGpuBackend {
-    pub fn new(gpu_index: u32) -> Result<Self, HwError> {
+    pub fn new(gpu_index: u32, persisted_stock_temp_limit_c: Option<u32>) -> Result<Self, HwError> {
         let nvml = Nvml::init().map_err(|err| HwError::Nvml(err.to_string()))?;
         // Valida que o indice existe antes de aceitar o backend.
         let dev = nvml
             .device_by_index(gpu_index)
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let default_temp_limit_c = log_nvml_read(
+        let acoustic_curr = log_nvml_read(
             "temperature_threshold(AcousticCurr)",
             dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
         );
+        let (min_c, max_c) = Self::read_temp_limit_range(&dev);
+        let default_temp_limit_c =
+            resolve_default_temp_limit_c(persisted_stock_temp_limit_c, acoustic_curr, min_c, max_c);
 
         let nvapi = match NvApi::new() {
             Ok(api) => Some(api),
@@ -603,5 +631,30 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         assert!(!read_sysfs_bool(&path));
+    }
+
+    #[test]
+    fn resolve_default_temp_limit_c_validates_persisted_range_and_fallbacks() {
+        // Baseline persistido valido dentro de 40..=110 e min..=max prevalece sobre acoustic_curr
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 87, 60, 92), 83);
+        assert_eq!(resolve_default_temp_limit_c(Some(60), 87, 60, 92), 60);
+        assert_eq!(resolve_default_temp_limit_c(Some(92), 87, 60, 92), 92);
+
+        // Persistido fora da faixa da VBIOS (< min ou > max) faz fallback para acoustic_curr
+        assert_eq!(resolve_default_temp_limit_c(Some(59), 85, 60, 92), 85);
+        assert_eq!(resolve_default_temp_limit_c(Some(93), 85, 60, 92), 85);
+
+        // Persistido fora da faixa sanitaria absoluta (< 40 ou > 110) faz fallback para acoustic_curr
+        assert_eq!(resolve_default_temp_limit_c(Some(39), 83, 30, 92), 83);
+        assert_eq!(resolve_default_temp_limit_c(Some(111), 83, 60, 120), 83);
+
+        // Persistido ausente faz fallback para acoustic_curr
+        assert_eq!(resolve_default_temp_limit_c(None, 83, 60, 92), 83);
+
+        // GPU sem suporte ou faixa invalida (min == 0, max == 0 ou min > max) retorna 0
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 0, 92), 0);
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 60, 0), 0);
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 0, 0), 0);
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 95, 60), 0);
     }
 }
