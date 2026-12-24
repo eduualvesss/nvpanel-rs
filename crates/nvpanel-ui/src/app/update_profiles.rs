@@ -333,11 +333,15 @@ impl NvPanelApp {
                         ok_msg: msg.clone(),
                         refresh_selected: true,
                         expected_inspector_rev: Some(inspector_rev),
+                        deleted_profile: None,
                         res,
                     }
                 })
             }
             Message::ApplySelectedProfileNow => {
+                if self.pending_profile_apply.is_some() {
+                    return Task::none();
+                }
                 let Some(prof) = self.selected_profile_detail.clone() else {
                     return Task::none();
                 };
@@ -354,6 +358,7 @@ impl NvPanelApp {
                     inspector_rev: self.inspector_edit_revision,
                     applied_core_offset,
                 });
+                self.invalidate_vf_curve_request();
                 let epoch = self.daemon_epoch;
                 let msg = format!("Perfil '{name}' aplicado.");
                 Task::perform(
@@ -386,6 +391,7 @@ impl NvPanelApp {
                         ok_msg: msg.clone(),
                         refresh_selected: true,
                         expected_inspector_rev: Some(inspector_rev),
+                        deleted_profile: None,
                         res,
                     },
                 )
@@ -400,26 +406,15 @@ impl NvPanelApp {
             }
             Message::ConfirmDeleteProfile(name) => {
                 self.pending_delete_profile = None;
-                if self.selected_profile_name.as_deref() == Some(name.as_str()) {
-                    self.selected_profile_name = None;
-                    self.selected_profile_detail = None;
-                    self.selected_profile_baseline = None;
-                }
-                if self.selected_three_d_program.as_deref() == Some(name.as_str()) {
-                    self.selected_three_d_program = None;
-                    self.three_d_program_detail = None;
-                }
-                if self.staged.tuning.profile_name == name {
-                    self.staged.tuning.profile_name = String::from("custom");
-                }
                 let epoch = self.daemon_epoch;
                 let msg = format!("Perfil '{name}' removido.");
-                Task::perform(ipc::delete_profile(name), move |res| {
+                Task::perform(ipc::delete_profile(name.clone()), move |res| {
                     Message::ProfileMutationFinished {
                         epoch,
                         ok_msg: msg.clone(),
                         refresh_selected: false,
                         expected_inspector_rev: None,
+                        deleted_profile: Some(name.clone()),
                         res,
                     }
                 })
@@ -476,7 +471,11 @@ impl NvPanelApp {
                     }
                     Err(err) => {
                         self.show_toast(ToastLevel::Error, err);
-                        Task::batch([self.fetch_daemon_snapshot_task(), self.fetch_logs_task()])
+                        Task::batch([
+                            self.fetch_daemon_snapshot_task(),
+                            self.fetch_vf_curve_task(),
+                            self.fetch_logs_task(),
+                        ])
                     }
                 }
             }
@@ -485,6 +484,7 @@ impl NvPanelApp {
                 ok_msg,
                 refresh_selected,
                 expected_inspector_rev,
+                deleted_profile,
                 res,
             } => {
                 if epoch != self.daemon_epoch {
@@ -492,6 +492,20 @@ impl NvPanelApp {
                 }
                 match res {
                     Ok(()) => {
+                        if let Some(name) = deleted_profile {
+                            if self.selected_profile_name.as_deref() == Some(name.as_str()) {
+                                self.selected_profile_name = None;
+                                self.selected_profile_detail = None;
+                                self.selected_profile_baseline = None;
+                            }
+                            if self.selected_three_d_program.as_deref() == Some(name.as_str()) {
+                                self.selected_three_d_program = None;
+                                self.three_d_program_detail = None;
+                            }
+                            if self.staged.tuning.profile_name == name {
+                                self.staged.tuning.profile_name = String::from("custom");
+                            }
+                        }
                         self.show_toast(ToastLevel::Success, ok_msg);
                         let mut tasks = vec![self.fetch_daemon_snapshot_task()];
                         if refresh_selected {
@@ -664,6 +678,7 @@ impl NvPanelApp {
                 ok_msg: msg_ok.clone(),
                 refresh_selected: true,
                 expected_inspector_rev: None,
+                deleted_profile: None,
                 res,
             },
         )

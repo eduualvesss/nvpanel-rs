@@ -59,24 +59,16 @@ pub struct RealGpuBackend {
     nvml: Nvml,
     gpu_index: u32,
     nvapi: Option<NvApi>,
-    default_temp_limit_c: u32,
+    persisted_stock_temp_limit_c: Option<u32>,
 }
 
 impl RealGpuBackend {
     pub fn new(gpu_index: u32, persisted_stock_temp_limit_c: Option<u32>) -> Result<Self, HwError> {
         let nvml = Nvml::init().map_err(|err| HwError::Nvml(err.to_string()))?;
         // Valida que o indice existe antes de aceitar o backend.
-        let dev = nvml
+        let _dev = nvml
             .device_by_index(gpu_index)
             .map_err(|err| HwError::Nvml(err.to_string()))?;
-        let acoustic_curr = log_nvml_read(
-            "temperature_threshold(AcousticCurr)",
-            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
-        );
-        let (min_c, max_c) = Self::read_temp_limit_range(&dev);
-        let default_temp_limit_c =
-            resolve_default_temp_limit_c(persisted_stock_temp_limit_c, acoustic_curr, min_c, max_c);
-
         let nvapi = match NvApi::new() {
             Ok(api) => Some(api),
             Err(err) => {
@@ -89,7 +81,7 @@ impl RealGpuBackend {
             nvml,
             gpu_index,
             nvapi,
-            default_temp_limit_c,
+            persisted_stock_temp_limit_c,
         })
     }
 
@@ -246,12 +238,13 @@ impl GpuBackend for RealGpuBackend {
             "temperature_threshold(AcousticCurr)",
             dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
         );
-        let default_temp_limit_c = if self.default_temp_limit_c > 0 {
-            self.default_temp_limit_c
-        } else {
-            temp_limit_c
-        };
         let (temp_min_limit_c, temp_max_limit_c) = Self::read_temp_limit_range(&dev);
+        let default_temp_limit_c = resolve_default_temp_limit_c(
+            self.persisted_stock_temp_limit_c,
+            temp_limit_c,
+            temp_min_limit_c,
+            temp_max_limit_c,
+        );
 
         let num_fans = log_nvml_read("num_fans", dev.num_fans());
         let mut fan_speeds_percent = Vec::with_capacity(num_fans as usize);
@@ -349,14 +342,16 @@ impl GpuBackend for RealGpuBackend {
         };
 
         let (temp_min_c, temp_max_c) = Self::read_temp_limit_range(&dev);
-        let temp_default_c = if self.default_temp_limit_c > 0 {
-            self.default_temp_limit_c
-        } else {
-            log_nvml_read(
-                "temperature_threshold(AcousticCurr)",
-                dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
-            )
-        };
+        let acoustic_curr = log_nvml_read(
+            "temperature_threshold(AcousticCurr)",
+            dev.temperature_threshold(TemperatureThreshold::AcousticCurr),
+        );
+        let temp_default_c = resolve_default_temp_limit_c(
+            self.persisted_stock_temp_limit_c,
+            acoustic_curr,
+            temp_min_c,
+            temp_max_c,
+        );
 
         Ok(GpuLimits {
             power_min_mw: constraints.min_limit,
@@ -437,6 +432,17 @@ impl GpuBackend for RealGpuBackend {
         let target = i32::try_from(temp_c)
             .map_err(|_| HwError::Nvml(format!("temp_limit_c fora da faixa i32: {temp_c}")))?;
         let dev = self.device()?;
+        let (min_c, max_c) = Self::read_temp_limit_range(&dev);
+        if min_c == 0 || max_c == 0 {
+            return Err(HwError::TempLimitUnsupported);
+        }
+        if temp_c < min_c || temp_c > max_c {
+            return Err(HwError::TempLimitOutOfRange {
+                requested_c: temp_c,
+                min_c,
+                max_c,
+            });
+        }
         dev.set_temperature_threshold(TemperatureThreshold::AcousticCurr, target)
             .map_err(|err| match err {
                 NvmlError::NotSupported => HwError::TempLimitUnsupported,
@@ -567,7 +573,9 @@ impl GpuBackend for RealGpuBackend {
         }
         if limits.temp_default_c > 0 && limits.temp_max_c > 0 {
             if let Err(err) = self.set_temp_limit_c(limits.temp_default_c) {
-                first_err.get_or_insert(err);
+                if !matches!(err, HwError::TempLimitUnsupported) {
+                    first_err.get_or_insert(err);
+                }
             }
         }
         if let Err(err) = self.set_core_offset_mhz(0) {
@@ -656,5 +664,10 @@ mod tests {
         assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 60, 0), 0);
         assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 0, 0), 0);
         assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 95, 60), 0);
+
+        // A temporary range-read failure does not consume the persisted candidate;
+        // it is validated again once the range becomes available.
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 83, 0, 0), 0);
+        assert_eq!(resolve_default_temp_limit_c(Some(83), 87, 60, 92), 83);
     }
 }

@@ -60,7 +60,7 @@ fn headless_ui_navigation_staged_workflow_and_design_tokens() {
 
     let _ = app.update(Message::BatchApplyFinished(
         epoch,
-        Err(String::from("falha simulada IPC")),
+        Err((String::from("falha simulada IPC"), false)),
     ));
     assert!(!app.apply_in_flight);
     assert_eq!(

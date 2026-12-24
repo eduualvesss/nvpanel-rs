@@ -396,6 +396,11 @@ impl DaemonState {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             let prev = mgr.base_profile().clone();
             let next_base = next_base_for_vf_curve(&prev, &point_offsets_khz);
+            validate_profile_before_apply(&next_base)?;
+            if next_base.core.mode == CoreMode::NvApiVfCurve {
+                validate_vf_point_offsets(&next_base.core.point_offsets_khz)
+                    .map_err(hw_err_to_fdo)?;
+            }
             let apply_now = mgr.set_base_profile(next_base);
             (prev, apply_now)
         };
@@ -892,14 +897,27 @@ fn validate_vf_curve_write_input(
 
 fn next_base_for_vf_curve(prev: &GpuProfile, point_offsets_khz: &BTreeMap<u8, i32>) -> GpuProfile {
     let mut next_base = prev.clone();
-    if point_offsets_khz.is_empty() || point_offsets_khz.values().all(|&v| v == 0) {
+    if point_offsets_khz.is_empty() {
         next_base.core.mode = CoreMode::NvmlOffset;
         next_base.core.offset_mhz = 0;
         next_base.core.point_offsets_khz.clear();
     } else {
-        next_base.core.mode = CoreMode::NvApiVfCurve;
+        next_base.core.point_offsets_khz.extend(
+            point_offsets_khz
+                .iter()
+                .map(|(&idx, &offset)| (idx, offset)),
+        );
+        next_base.core.mode = if next_base
+            .core
+            .point_offsets_khz
+            .values()
+            .all(|&offset| offset == 0)
+        {
+            CoreMode::NvmlOffset
+        } else {
+            CoreMode::NvApiVfCurve
+        };
         next_base.core.offset_mhz = 0;
-        next_base.core.point_offsets_khz = point_offsets_khz.clone();
     }
     next_base
 }
@@ -2484,6 +2502,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_vf_curve_rejects_invalid_resulting_deferred_base_before_commit() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("vf_invalid_deferred_base", polkit);
+        let base = make_profile("base-keep", 115_000, 35, 70);
+        fixture
+            .state
+            .apply_profile_as(":1.10", base.clone())
+            .await
+            .unwrap();
+        let game = make_profile("game-lease", 135_000, 80, 180);
+        fixture.state.save_profile_as(":1.10", game).await.unwrap();
+        fixture
+            .state
+            .acquire_lease_as(":1.20", "game-lease", 6101)
+            .await
+            .unwrap();
+
+        let mut invalid_base = base.clone();
+        invalid_base.temp_limit_c = 120;
+        fixture
+            .state
+            .leases
+            .lock()
+            .unwrap()
+            .set_base_profile(invalid_base.clone());
+        let before = {
+            let hw = fixture.hw_state.lock().unwrap();
+            (
+                hw.power_limit_mw,
+                hw.core_offset_mhz,
+                hw.mem_offset_mhz,
+                hw.write_calls,
+            )
+        };
+
+        let err = fixture
+            .state
+            .apply_vf_curve_as(":1.10", BTreeMap::from([(1, -25_000)]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, fdo::Error::InvalidArgs(_)));
+        assert_eq!(
+            fixture.state.leases.lock().unwrap().base_profile(),
+            &invalid_base
+        );
+        {
+            let hw = fixture.hw_state.lock().unwrap();
+            assert_eq!(
+                (
+                    hw.power_limit_mw,
+                    hw.core_offset_mhz,
+                    hw.mem_offset_mhz,
+                    hw.write_calls
+                ),
+                before
+            );
+        }
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn apply_vf_curve_zero_reset_clears_previous_nvml_core_offset_in_base_profile() {
         let base_nvml = make_profile("nvml-50", 125_000, 50, 100);
         let all_zero = BTreeMap::from([(0u8, 0i32), (1u8, 0i32), (2u8, 0i32), (3u8, 0i32)]);
@@ -2491,12 +2571,25 @@ mod tests {
         let next_from_zeros = next_base_for_vf_curve(&base_nvml, &all_zero);
         assert_eq!(next_from_zeros.core.mode, CoreMode::NvmlOffset);
         assert_eq!(next_from_zeros.core.offset_mhz, 0);
-        assert!(next_from_zeros.core.point_offsets_khz.is_empty());
+        assert_eq!(next_from_zeros.core.point_offsets_khz, all_zero);
 
         let next_from_empty = next_base_for_vf_curve(&base_nvml, &BTreeMap::new());
         assert_eq!(next_from_empty.core.mode, CoreMode::NvmlOffset);
         assert_eq!(next_from_empty.core.offset_mhz, 0);
         assert!(next_from_empty.core.point_offsets_khz.is_empty());
+
+        let prior_curve = GpuProfile {
+            core: CoreTuning {
+                mode: CoreMode::NvApiVfCurve,
+                point_offsets_khz: BTreeMap::from([(4, -25_000), (5, -12_500)]),
+                ..base_nvml.core.clone()
+            },
+            ..base_nvml.clone()
+        };
+        let partial_zero = next_base_for_vf_curve(&prior_curve, &BTreeMap::from([(4, 0)]));
+        assert_eq!(partial_zero.core.mode, CoreMode::NvApiVfCurve);
+        assert_eq!(partial_zero.core.point_offsets_khz.get(&4), Some(&0));
+        assert_eq!(partial_zero.core.point_offsets_khz.get(&5), Some(&-12_500));
 
         // Caminho completo via apply_vf_curve_as e resume pos-suspensao
         let polkit = MockPolkitAuthorizer::allow_all();
@@ -2510,14 +2603,14 @@ mod tests {
 
         fixture
             .state
-            .apply_vf_curve_as(":1.10", all_zero)
+            .apply_vf_curve_as(":1.10", all_zero.clone())
             .await
             .unwrap();
         {
             let mgr = fixture.state.leases.lock().unwrap();
             assert_eq!(mgr.base_profile().core.mode, CoreMode::NvmlOffset);
             assert_eq!(mgr.base_profile().core.offset_mhz, 0);
-            assert!(mgr.base_profile().core.point_offsets_khz.is_empty());
+            assert_eq!(mgr.base_profile().core.point_offsets_khz, all_zero);
         }
         assert_eq!(fixture.hw_state.lock().unwrap().core_offset_mhz, 0);
 

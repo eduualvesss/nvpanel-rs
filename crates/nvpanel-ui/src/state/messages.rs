@@ -40,9 +40,15 @@ pub enum Message {
     // --- Ciclo de vida / Polling ---
     Tick,
     DaemonSnapshotLoaded(u64, Result<Box<DaemonSnapshot>, String>),
+    ForcedDaemonSnapshotLoaded(
+        u64,
+        crate::staged::TuningState,
+        Result<Box<DaemonSnapshot>, String>,
+    ),
     KdeSnapshotLoaded(u64, Result<KdeSnapshot, String>),
     TelemetryLoaded(u64, Result<GpuTelemetry, String>),
     VfCurveLoaded(u64, Result<Vec<VfPoint>, String>),
+    VfCurveLoadedRequest(u64, u64, Result<Vec<VfPoint>, String>),
     PendingChangeLoaded(u64, Result<PendingDisplayChange, String>),
     LogsLoaded(u64, Result<Vec<LogRecord>, String>),
     ReconnectAll,
@@ -53,7 +59,7 @@ pub enum Message {
     SelectPollingInterval(PollingInterval),
 
     // --- Resultados de mutacoes em lote ---
-    BatchApplyFinished(u64, Result<BatchApplyOutcome, String>),
+    BatchApplyFinished(u64, Result<BatchApplyOutcome, (String, bool)>),
 
     // --- Tela 3: Clocks & Limite de Energia ---
     SelectQuickPreset(String),
@@ -166,6 +172,7 @@ pub enum Message {
         ok_msg: String,
         refresh_selected: bool,
         expected_inspector_rev: Option<u64>,
+        deleted_profile: Option<String>,
         res: Result<(), String>,
     },
     LeaseReleased(u64, Result<(), String>),

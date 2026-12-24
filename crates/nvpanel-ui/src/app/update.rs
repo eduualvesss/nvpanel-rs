@@ -118,9 +118,15 @@ impl NvPanelApp {
             Message::DaemonSnapshotLoaded(epoch, res) => {
                 self.handle_daemon_snapshot_loaded(epoch, res)
             }
+            Message::ForcedDaemonSnapshotLoaded(epoch, capture, res) => {
+                self.handle_forced_daemon_snapshot_loaded(epoch, capture, res)
+            }
             Message::KdeSnapshotLoaded(epoch, res) => self.handle_kde_snapshot_loaded(epoch, res),
             Message::TelemetryLoaded(epoch, res) => self.handle_telemetry_loaded(epoch, res),
             Message::VfCurveLoaded(epoch, res) => self.handle_vf_curve_loaded(epoch, res),
+            Message::VfCurveLoadedRequest(epoch, request_id, res) => {
+                self.handle_vf_curve_loaded_request(epoch, request_id, res)
+            }
             Message::PendingChangeLoaded(epoch, res) => {
                 self.handle_pending_change_loaded(epoch, res)
             }
@@ -430,6 +436,7 @@ impl NvPanelApp {
 
     fn handle_quick_profile(&mut self, name: String) -> Task<Message> {
         self.open_menu = None;
+        self.quick_profile_request_id = self.quick_profile_request_id.wrapping_add(1);
         if name == "stock" {
             let def_pw = self
                 .telemetry

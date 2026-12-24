@@ -855,18 +855,26 @@ fn apply_profile_atomic<B: GpuBackend>(
         } else {
             profile.temp_limit_c
         };
-        if target_temp_c < limits.temp_min_c || target_temp_c > limits.temp_max_c {
-            return Err(HwError::TempLimitOutOfRange {
-                requested_c: target_temp_c,
-                min_c: limits.temp_min_c,
-                max_c: limits.temp_max_c,
-            });
+        if target_temp_c == 0 && profile.temp_limit_c == 0 {
+            None
+        } else {
+            if target_temp_c < limits.temp_min_c || target_temp_c > limits.temp_max_c {
+                return Err(HwError::TempLimitOutOfRange {
+                    requested_c: target_temp_c,
+                    min_c: limits.temp_min_c,
+                    max_c: limits.temp_max_c,
+                });
+            }
+            Some(target_temp_c)
         }
-        Some(target_temp_c)
     };
 
     // 5. Captura snapshot antes de qualquer mutacao.
     let snap = backend.snapshot()?;
+    if profile.temp_limit_c > 0 && snap.temp_limit_c == 0 {
+        return Err(HwError::TempLimitUnsupported);
+    }
+    let target_temp_opt = target_temp_opt.filter(|_| snap.temp_limit_c > 0);
 
     // 5b. Para NvApiVfCurve, garante o core_offset_mhz alvo (ex.: 0) ANTES de ler a curva V/F
     // e validar monotonia com `clear_unmentioned = true`, revertendo via snapshot em erro.
@@ -914,7 +922,9 @@ fn apply_profile_atomic<B: GpuBackend>(
             Ok(prep) => (Some(prep.prior_offsets), prep.normalized_offsets),
             Err(err) => {
                 if nvml_adjusted {
-                    if let Err(rb_err) = backend.restore_snapshot(&snap) {
+                    let mut rollback_snap = snap.clone();
+                    rollback_snap.temp_limit_c = 0;
+                    if let Err(rb_err) = backend.restore_snapshot(&rollback_snap) {
                         error!(
                             "falha no rollback atomico apos erro de preparacao V/F ({err}): {rb_err}"
                         );
@@ -952,10 +962,15 @@ fn apply_profile_atomic<B: GpuBackend>(
 
     // 6. Aplicacao ordenada com rollback atomico em caso de erro em qualquer etapa.
     let mut vf_mutated = false;
+    let mut temp_mutated = false;
     let apply_result: Result<Option<ActiveFanCurve>, HwError> = (|| {
         backend.set_power_limit_mw(target_power_mw)?;
         if let Some(temp_c) = target_temp_opt {
-            backend.set_temp_limit_c(temp_c)?;
+            match backend.set_temp_limit_c(temp_c) {
+                Err(HwError::TempLimitUnsupported) if profile.temp_limit_c == 0 => {}
+                Ok(()) => temp_mutated = true,
+                Err(err) => return Err(err),
+            }
         }
         if profile.core.mode == CoreMode::NvmlOffset {
             if VF_WRITE_VALIDATED {
@@ -1043,7 +1058,11 @@ fn apply_profile_atomic<B: GpuBackend>(
             }
         }
 
-        if let Err(rollback_err) = backend.restore_snapshot(&snap) {
+        let mut rollback_snap = snap.clone();
+        if !temp_mutated {
+            rollback_snap.temp_limit_c = 0;
+        }
+        if let Err(rollback_err) = backend.restore_snapshot(&rollback_snap) {
             error!("falha no rollback atomico apos erro de aplicacao ({err}): {rollback_err}");
             rollback_errors.push(format!("restore_snapshot: {rollback_err}"));
         }
@@ -1195,6 +1214,8 @@ mod tests {
         limits: GpuLimits,
         power_limit_mw: u32,
         temp_limit_c: u32,
+        temp_snapshot_unavailable: bool,
+        temp_limit_unsupported: bool,
         core_offset_mhz: i32,
         mem_offset_mhz: i32,
         fan_manual: bool,
@@ -1240,6 +1261,8 @@ mod tests {
                 },
                 power_limit_mw: 120_000,
                 temp_limit_c: 83,
+                temp_snapshot_unavailable: false,
+                temp_limit_unsupported: false,
                 core_offset_mhz: 10,
                 mem_offset_mhz: 20,
                 fan_manual: false,
@@ -1366,7 +1389,11 @@ mod tests {
             let st = self.state.lock().unwrap();
             Ok(HardwareSnapshot {
                 power_limit_mw: st.power_limit_mw,
-                temp_limit_c: st.temp_limit_c,
+                temp_limit_c: if st.temp_snapshot_unavailable {
+                    0
+                } else {
+                    st.temp_limit_c
+                },
                 core_offset_mhz: st.core_offset_mhz,
                 mem_offset_mhz: st.mem_offset_mhz,
                 fans: vec![FanSnapshot {
@@ -1389,6 +1416,9 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             st.write_calls += 1;
             st.call_order.push("set_temp_limit_c");
+            if st.temp_limit_unsupported {
+                return Err(HwError::TempLimitUnsupported);
+            }
             st.temp_limit_c = temp_c;
             Ok(())
         }
@@ -2223,6 +2253,59 @@ mod tests {
         worker.reset_to_stock().await.unwrap();
         assert_eq!(state.lock().unwrap().temp_limit_c, 83);
 
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_skips_temp_write_when_snapshot_is_unavailable() {
+        let (mock, state) = MockGpuBackend::new();
+        {
+            let mut st = state.lock().unwrap();
+            st.limits.temp_default_c = 85;
+            st.temp_snapshot_unavailable = true;
+            st.fail_mem_offset = true;
+        }
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+        let mut profile = GpuProfile::stock_default();
+        profile.mem_offset_mhz = 100;
+
+        assert!(worker.apply_profile(profile).await.is_err());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.temp_limit_c, 83);
+            assert!(!st.call_order.contains(&"set_temp_limit_c"));
+        }
+        worker.shutdown().await.unwrap();
+
+        let (mock, state) = MockGpuBackend::new();
+        state.lock().unwrap().temp_snapshot_unavailable = true;
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+        let mut explicit_temp = GpuProfile::stock_default();
+        explicit_temp.temp_limit_c = 84;
+
+        assert!(matches!(
+            worker.apply_profile(explicit_temp).await,
+            Err(HwError::TempLimitUnsupported)
+        ));
+        assert_eq!(state.lock().unwrap().write_calls, 0);
+
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_profile_ignores_unsupported_default_temp_write() {
+        let (mock, state) = MockGpuBackend::new();
+        state.lock().unwrap().temp_limit_unsupported = true;
+        let worker = HardwareWorkerHandle::spawn_with_interval(mock, Duration::from_secs(60));
+        let mut profile = GpuProfile::stock_default();
+        profile.core.offset_mhz = 25;
+
+        worker.apply_profile(profile).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.temp_limit_c, 83);
+            assert_eq!(st.core_offset_mhz, 25);
+        }
         worker.shutdown().await.unwrap();
     }
 

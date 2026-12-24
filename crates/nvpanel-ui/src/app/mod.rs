@@ -74,6 +74,7 @@ pub struct NvPanelApp {
     pub failed_domains: BTreeSet<ChangeDomain>,
     pub last_apply_error: Option<String>,
     pub(crate) pending_apply_plan: Option<apply::BatchApplyPlan>,
+    pub(crate) pending_profile_persistence: Option<apply::BatchApplyPlan>,
 
     // Buffers de texto / selecoes locais
     pub core_offset_input: String,
@@ -104,6 +105,7 @@ pub struct NvPanelApp {
     pub telemetry_in_flight: bool,
     pub pending_sync_in_flight: bool,
     pub vf_curve_in_flight: bool,
+    pub vf_curve_request_id: u64,
     pub logs_in_flight: bool,
     pub busy_action: bool,
     pub profile_detail_request_id: u64,
@@ -185,6 +187,7 @@ impl NvPanelApp {
             telemetry_in_flight: false,
             pending_sync_in_flight: false,
             vf_curve_in_flight: false,
+            vf_curve_request_id: 0,
             logs_in_flight: false,
             busy_action: false,
             profile_detail_request_id: 0,
@@ -200,6 +203,7 @@ impl NvPanelApp {
             failed_domains: BTreeSet::new(),
             last_apply_error: None,
             pending_apply_plan: None,
+            pending_profile_persistence: None,
             chart_caches: ChartCaches::default(),
         }
     }
@@ -480,7 +484,7 @@ mod tests {
         let epoch = app.daemon_epoch;
         let _ = app.update(Message::BatchApplyFinished(
             epoch,
-            Err(String::from("Polkit negado")),
+            Err((String::from("Polkit negado"), false)),
         ));
         assert!(!app.apply_in_flight);
         assert_eq!(app.applied.display.selected_mode_id, "1");
@@ -720,7 +724,7 @@ mod tests {
 
         let _ = app.update(Message::BatchApplyFinished(
             epoch,
-            Err(String::from("curva V/F nao monotonica")),
+            Err((String::from("curva V/F nao monotonica"), false)),
         ));
         assert!(!app.apply_in_flight);
         assert!(app.last_apply_error.is_some());
@@ -847,6 +851,7 @@ mod tests {
         if let Some(diag) = app.daemon_diagnostics.as_mut() {
             diag.vf_write_validated = true;
         }
+
         let _ = app.update(Message::SelectScreen(Screen::VfCurve));
         let _ = app.update(Message::CoreOffsetChanged(0));
         let _ = app.update(Message::FanModeSelected(FanMode::Manual));
@@ -859,6 +864,28 @@ mod tests {
             !plan.has_separate_vf_apply(),
             "quando ApplyProfile ja envia NvApiVfCurve, nao deve chamar ApplyVfCurve duplicado em seguida"
         );
+    }
+
+    #[test]
+    fn nvml_profile_with_empty_vf_map_does_not_schedule_a_second_reset() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.applied.tuning.core_offset_mhz = 100;
+        app.applied.tuning.vf_offsets_khz.insert(30, -25_000);
+        app.staged.tuning.core_offset_mhz = 50;
+        app.staged.tuning.vf_offsets_khz.clear();
+
+        let plan = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(plan.need_tuning);
+        assert!(plan.need_vf);
+        assert_eq!(
+            plan.profile_opt.as_ref().unwrap().core.mode,
+            CoreMode::NvmlOffset
+        );
+        assert!(plan.vf_offsets.is_empty());
+        assert!(!plan.has_separate_vf_apply());
     }
 
     #[test]
@@ -1153,6 +1180,28 @@ mod tests {
     }
 
     #[test]
+    fn selecting_stock_invalidates_pending_quick_profile_load() {
+        let mut app = sample_app_with_data();
+        let epoch = app.daemon_epoch;
+        let mut named = GpuProfile::stock_default();
+        named.name = String::from("gaming");
+        named.core.offset_mhz = 125;
+
+        let _ = app.update(Message::QuickProfileSelected(String::from("gaming")));
+        let stale_request_id = app.quick_profile_request_id;
+        let _ = app.update(Message::QuickProfileSelected(String::from("stock")));
+        assert_ne!(app.quick_profile_request_id, stale_request_id);
+
+        let _ = app.update(Message::QuickProfileLoaded(
+            epoch,
+            stale_request_id,
+            Ok(Box::new(named)),
+        ));
+        assert_eq!(app.staged.tuning.profile_name, "stock");
+        assert_eq!(app.staged.tuning.core_offset_mhz, 0);
+    }
+
+    #[test]
     fn profile_applied_finished_three_d_isolation_and_delete_cleanup() {
         let mut app = sample_app_with_data();
         app.saved_profiles = vec![String::from("jogo_a"), String::from("jogo_b")];
@@ -1188,8 +1237,10 @@ mod tests {
             Ok(()),
         ));
         assert!(app.failed_domains.is_empty());
-        assert!(app.clear_tuning_dirty_on_snapshot);
+        assert!(!app.clear_tuning_dirty_on_snapshot);
         assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+        let force_capture = app.staged.tuning.clone();
+        app.staged.tuning.core_offset_mhz = 77;
 
         let mut tel_b = sample_telemetry();
         tel_b.active_profile = String::from("jogo_b");
@@ -1202,19 +1253,52 @@ mod tests {
             boot_profile: GpuProfile::stock_default(),
             leases: Vec::new(),
         };
-        let _ = app.update(Message::DaemonSnapshotLoaded(
+        let force_profile_name = force_capture.profile_name.clone();
+        let force_temp_limit = force_capture.temp_limit_c;
+        let _ = app.update(Message::ForcedDaemonSnapshotLoaded(
             app.daemon_epoch,
+            force_capture,
             Ok(Box::new(snap_b)),
         ));
         assert_eq!(app.applied.tuning.profile_name, "jogo_b");
-        assert_eq!(app.staged.tuning.profile_name, "jogo_b");
-        assert_eq!(app.staged.tuning.core_offset_mhz, 120);
-        assert_eq!(app.staged.tuning.temp_limit_c, 84);
+        assert_eq!(app.staged.tuning.profile_name, force_profile_name);
+        assert_eq!(app.applied.tuning.core_offset_mhz, 120);
+        assert_eq!(app.staged.tuning.core_offset_mhz, 77);
+        assert_eq!(app.staged.tuning.temp_limit_c, force_temp_limit);
 
         // 3. Excluir 'jogo_a' limpa selecao de ThreeD e staged.tuning se coincidirem
         app.staged.tuning.profile_name = String::from("jogo_a");
+        app.selected_profile_name = Some(String::from("jogo_a"));
+        app.selected_profile_detail = Some(p_3d.clone());
+        app.selected_profile_baseline = Some(p_3d.clone());
+        app.selected_three_d_program = Some(String::from("jogo_a"));
+        app.three_d_program_detail = Some(p_3d);
         let _ = app.update(Message::ConfirmDeleteProfile(String::from("jogo_a")));
+        assert_eq!(app.selected_three_d_program.as_deref(), Some("jogo_a"));
+        assert_eq!(app.staged.tuning.profile_name, "jogo_a");
+        let _ = app.update(Message::ProfileMutationFinished {
+            epoch: app.daemon_epoch,
+            ok_msg: String::from("Perfil 'jogo_a' removido."),
+            refresh_selected: false,
+            expected_inspector_rev: None,
+            deleted_profile: Some(String::from("jogo_a")),
+            res: Err(String::from("falha de persistencia")),
+        });
+        assert_eq!(app.selected_three_d_program.as_deref(), Some("jogo_a"));
+        assert_eq!(app.staged.tuning.profile_name, "jogo_a");
+
+        let _ = app.update(Message::ConfirmDeleteProfile(String::from("jogo_a")));
+        let _ = app.update(Message::ProfileMutationFinished {
+            epoch: app.daemon_epoch,
+            ok_msg: String::from("Perfil 'jogo_a' removido."),
+            refresh_selected: false,
+            expected_inspector_rev: None,
+            deleted_profile: Some(String::from("jogo_a")),
+            res: Ok(()),
+        });
         assert!(app.selected_three_d_program.is_none());
+        assert!(app.selected_profile_name.is_none());
+        assert!(app.selected_profile_detail.is_none());
         assert!(app.three_d_program_detail.is_none());
         assert_eq!(app.staged.tuning.profile_name, "custom");
     }
@@ -1274,7 +1358,7 @@ mod tests {
         assert!(app.apply_in_flight);
         let _ = app.update(Message::BatchApplyFinished(
             epoch,
-            Err(String::from("erro simulado")),
+            Err((String::from("erro simulado"), false)),
         ));
         assert!(!app.apply_in_flight);
         assert!(app.vf_curve_in_flight);
@@ -1346,7 +1430,7 @@ mod tests {
 
         let _ = app.update(Message::BatchApplyFinished(
             epoch,
-            Err(String::from("falha simulada na curva V/F")),
+            Err((String::from("falha simulada na curva V/F"), false)),
         ));
         assert!(!app.apply_in_flight);
         assert!(app.failed_domains.contains(&ChangeDomain::Tuning));
@@ -1424,6 +1508,89 @@ mod tests {
 
         let fallback_y = merge_three_d_only(&three_d_y, None);
         assert_eq!(fallback_y.env_3d, three_d_y.env_3d);
+    }
+
+    #[test]
+    fn failed_profile_persistence_remains_applyable_after_hardware_snapshot_sync() {
+        let mut app = sample_app_with_data();
+        app.active_screen = Screen::ClocksPower;
+        app.saved_profiles = vec![String::from("gaming")];
+        app.applied.tuning.profile_name = String::from("gaming");
+        app.staged.tuning.profile_name = String::from("gaming");
+        app.staged.tuning.persist_boot = true;
+        app.staged.tuning.core_offset_mhz = 100;
+
+        let planned = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(planned.save_profile_to_disk);
+        assert!(planned.update_boot_profile);
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err((String::from("boot-profile save failed"), true)),
+        ));
+
+        let retry = validate_batch_apply_plan(&app).unwrap().unwrap();
+        assert!(!retry.need_tuning);
+        assert!(retry.save_profile_to_disk);
+        assert!(retry.update_boot_profile);
+        assert!(retry.attempted_domains.is_empty());
+        assert_eq!(retry.profile_opt.as_ref().unwrap().name, "gaming");
+    }
+
+    #[test]
+    fn vf_curve_refresh_started_before_apply_is_ignored_in_favor_of_fresh_read() {
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let epoch = app.daemon_epoch;
+        app.active_screen = Screen::FanControl;
+        let _ = app.fetch_vf_curve_task();
+        let stale_request_id = app.vf_curve_request_id;
+        let prior_curve = app.vf_curve.clone();
+        assert!(app.vf_curve_in_flight);
+
+        let _ = app.update(Message::FanModeSelected(FanMode::Manual));
+        let _ = app.update(Message::ManualFanSpeedChanged(60));
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(!app.vf_curve_in_flight);
+        assert_ne!(app.vf_curve_request_id, stale_request_id);
+
+        let stale_curve = vec![VfPoint {
+            index: 1,
+            voltage_uv: 950_000,
+            base_freq_khz: 1_850_000,
+            effective_freq_khz: 1_800_000,
+            offset_khz: -50_000,
+        }];
+        let _ = app.update(Message::VfCurveLoadedRequest(
+            epoch,
+            stale_request_id,
+            Ok(stale_curve),
+        ));
+        assert_eq!(app.vf_curve, prior_curve);
+
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Ok(BatchApplyOutcome::default()),
+        ));
+        let fresh_request_id = app.vf_curve_request_id;
+        assert!(app.vf_curve_in_flight);
+        let fresh_curve = vec![VfPoint {
+            index: 1,
+            voltage_uv: 950_000,
+            base_freq_khz: 1_850_000,
+            effective_freq_khz: 1_825_000,
+            offset_khz: -25_000,
+        }];
+        let _ = app.update(Message::VfCurveLoadedRequest(
+            epoch,
+            fresh_request_id,
+            Ok(fresh_curve),
+        ));
+        assert_eq!(app.vf_curve[0].offset_khz, -25_000);
     }
 
     #[test]
@@ -1549,6 +1716,16 @@ mod tests {
         let epoch = app.daemon_epoch;
         let _ = app.update(Message::ApplySelectedProfileNow);
         let _ = app.update(Message::VfPointDragged(1, -25_000));
+        let _ = app.update(Message::ApplySelectedProfileNow);
+        assert_eq!(
+            app.pending_profile_apply
+                .as_ref()
+                .unwrap()
+                .submitted_tuning
+                .vf_offsets_khz
+                .get(&1),
+            None
+        );
 
         let _ = app.update(Message::ProfileAppliedFinished(
             epoch,
@@ -1587,6 +1764,7 @@ mod tests {
             ok_msg: String::from("Perfil 'jogo_a' salvo."),
             refresh_selected: true,
             expected_inspector_rev: Some(submitted_rev),
+            deleted_profile: None,
             res: Ok(()),
         });
         let _ = app.update(Message::ProfileDetailLoaded(
@@ -1622,6 +1800,7 @@ mod tests {
             ok_msg: String::from("Perfil 'removido' salvo."),
             refresh_selected: true,
             expected_inspector_rev: Some(app.inspector_edit_revision),
+            deleted_profile: None,
             res: Ok(()),
         });
         assert_eq!(app.profile_detail_request_id, req_before + 1);
@@ -1632,6 +1811,7 @@ mod tests {
             ok_msg: String::from("Perfil 'removido' removido."),
             refresh_selected: false,
             expected_inspector_rev: None,
+            deleted_profile: Some(String::from("removido")),
             res: Ok(()),
         });
         assert_eq!(app.profile_detail_request_id, req_after_save);

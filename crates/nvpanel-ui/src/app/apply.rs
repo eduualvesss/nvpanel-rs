@@ -40,12 +40,12 @@ pub(crate) struct BatchApplyPlan {
 
 impl BatchApplyPlan {
     pub(crate) fn has_separate_vf_apply(&self) -> bool {
-        let handled_by_profile = self.need_tuning
-            && self
-                .profile_opt
-                .as_ref()
-                .is_some_and(|p| p.core.mode == CoreMode::NvApiVfCurve);
-        self.need_vf && self.vf_validated && !handled_by_profile
+        let profile_handles_vf = self.need_tuning
+            && self.profile_opt.as_ref().is_some_and(|p| {
+                p.core.mode == CoreMode::NvApiVfCurve
+                    || (p.core.mode == CoreMode::NvmlOffset && self.vf_offsets.is_empty())
+            });
+        self.need_vf && self.vf_validated && !profile_handles_vf
     }
 }
 
@@ -196,6 +196,9 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
 ) -> Result<Option<BatchApplyPlan>, (BTreeSet<ChangeDomain>, String)> {
     if app.apply_in_flight {
         return Ok(None);
+    }
+    if let Some(plan) = &app.pending_profile_persistence {
+        return Ok(Some(plan.clone()));
     }
 
     let owned = screen_owned_domains(app.active_screen);
@@ -388,18 +391,22 @@ impl NvPanelApp {
             }
         };
 
+        self.invalidate_vf_curve_request();
         self.apply_in_flight = true;
         self.pending_apply_plan = Some(plan.clone());
         let epoch = self.daemon_epoch;
         Task::perform(execute_batch_apply(plan), move |res| {
-            Message::BatchApplyFinished(epoch, res)
+            Message::BatchApplyFinished(
+                epoch,
+                res.map_err(|err| (err.message, err.persistence_pending)),
+            )
         })
     }
 
     pub(crate) fn handle_batch_apply_finished(
         &mut self,
         epoch: u64,
-        res: Result<BatchApplyOutcome, String>,
+        res: Result<BatchApplyOutcome, (String, bool)>,
     ) -> Task<Message> {
         if epoch != self.daemon_epoch {
             return Task::none();
@@ -409,6 +416,7 @@ impl NvPanelApp {
 
         match res {
             Ok(outcome) => {
+                self.pending_profile_persistence = None;
                 if let Some(ref plan) = submitted_plan {
                     for &dom in &plan.attempted_domains {
                         apply_domain_snapshot(&mut self.applied, &plan.snapshot_for_apply, dom);
@@ -458,8 +466,16 @@ impl NvPanelApp {
                     self.fetch_logs_task(),
                 ])
             }
-            Err(err) => {
-                if let Some(ref plan) = submitted_plan {
+            Err((err, persistence_pending)) => {
+                if persistence_pending {
+                    if let Some(ref plan) = submitted_plan {
+                        for &dom in &plan.attempted_domains {
+                            apply_domain_snapshot(&mut self.applied, &plan.snapshot_for_apply, dom);
+                            self.failed_domains.remove(&dom);
+                        }
+                        self.pending_profile_persistence = Some(plan.persistence_only_retry());
+                    }
+                } else if let Some(ref plan) = submitted_plan {
                     self.failed_domains
                         .extend(plan.attempted_domains.iter().copied());
                 }
@@ -476,7 +492,45 @@ impl NvPanelApp {
     }
 }
 
-async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, String> {
+impl BatchApplyPlan {
+    fn persistence_only_retry(&self) -> Self {
+        let mut retry = self.clone();
+        retry.need_tuning = false;
+        retry.need_vf = false;
+        retry.need_display = false;
+        retry.need_vibrance = false;
+        retry.need_cal = false;
+        retry.need_color_out = false;
+        retry.attempted_domains.clear();
+        retry
+    }
+}
+
+#[derive(Debug)]
+struct BatchApplyError {
+    message: String,
+    persistence_pending: bool,
+}
+
+impl From<String> for BatchApplyError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            persistence_pending: false,
+        }
+    }
+}
+
+impl BatchApplyError {
+    fn persistence(message: String) -> Self {
+        Self {
+            message,
+            persistence_pending: true,
+        }
+    }
+}
+
+async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, BatchApplyError> {
     let mut done = Vec::new();
     let mut pending_display_change = None;
     let separate_vf = plan.has_separate_vf_apply();
@@ -513,7 +567,9 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
                 plan.need_three_d,
             );
             if actions.save_profile || merged_three_d {
-                ipc::save_profile(disk_prof.clone()).await?;
+                ipc::save_profile(disk_prof.clone())
+                    .await
+                    .map_err(BatchApplyError::persistence)?;
                 if actions.save_profile {
                     done.push(String::from("Perfil Salvo"));
                 }
@@ -523,24 +579,29 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
                 }
             }
             if actions.set_boot_to_profile {
-                ipc::set_boot_profile(disk_prof).await?;
+                ipc::set_boot_profile(disk_prof)
+                    .await
+                    .map_err(BatchApplyError::persistence)?;
                 done.push(String::from("Boot"));
             }
         }
         if actions.reset_boot_to_stock {
-            ipc::set_boot_profile(GpuProfile::stock_default()).await?;
+            ipc::set_boot_profile(GpuProfile::stock_default())
+                .await
+                .map_err(BatchApplyError::persistence)?;
             done.push(String::from("Boot"));
         }
     }
 
     if plan.need_display {
         let Some(ref out_name) = plan.output_name else {
-            return Err(String::from(MISSING_OUTPUT_ERROR));
+            return Err(String::from(MISSING_OUTPUT_ERROR).into());
         };
         if plan.mode_id.is_empty() {
             return Err(String::from(
                 "Nenhum modo de video selecionado para aplicar na saida atual.",
-            ));
+            )
+            .into());
         }
         let chg = ipc::apply_mode(out_name.clone(), plan.mode_id).await?;
         pending_display_change = Some(chg);
@@ -549,7 +610,7 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
 
     if plan.need_vibrance {
         let Some(ref out_name) = plan.output_name else {
-            return Err(String::from(MISSING_OUTPUT_ERROR));
+            return Err(String::from(MISSING_OUTPUT_ERROR).into());
         };
         let applied_vib = ipc::set_vibrance(out_name.clone(), plan.color.vibrance).await?;
         debug!(output = %out_name, vibrance = applied_vib, "Digital Vibrance aplicado");
@@ -558,7 +619,7 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
 
     if plan.need_cal {
         let Some(ref out_name) = plan.output_name else {
-            return Err(String::from(MISSING_OUTPUT_ERROR));
+            return Err(String::from(MISSING_OUTPUT_ERROR).into());
         };
         let icc_path = ipc::apply_color_calibration(
             out_name.clone(),
@@ -572,7 +633,7 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
 
     if plan.need_color_out {
         let Some(ref out_name) = plan.output_name else {
-            return Err(String::from(MISSING_OUTPUT_ERROR));
+            return Err(String::from(MISSING_OUTPUT_ERROR).into());
         };
         ipc::set_color_output(
             out_name.clone(),
@@ -585,11 +646,13 @@ async fn execute_batch_apply(plan: BatchApplyPlan) -> Result<BatchApplyOutcome, 
 
     if plan.need_three_d && !three_d_already_saved {
         let Some(prof) = plan.three_d_target else {
-            return Err(String::from(THREE_D_GLOBAL_ERROR));
+            return Err(String::from(THREE_D_GLOBAL_ERROR).into());
         };
         let existing = ipc::fetch_profile(prof.name.clone()).await.ok();
         let disk_prof = merge_three_d_only(&prof, existing);
-        ipc::save_profile(disk_prof).await?;
+        ipc::save_profile(disk_prof)
+            .await
+            .map_err(BatchApplyError::persistence)?;
         done.push(String::from("Configuracoes 3D"));
     }
 
