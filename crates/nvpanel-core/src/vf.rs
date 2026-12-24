@@ -67,6 +67,8 @@ pub enum VfCurveError {
         min_mv: u32,
         max_mv: u32,
     },
+    #[error("ponto ancora V/F #{index} nao encontrado na curva atual")]
+    AnchorPointNotFound { index: u8 },
     #[error(
         "frequencia alvo ({requested_khz} kHz) inalcancavel no ponto #{index} (base {base_freq_khz} kHz, faixa alcancavel {min_reachable_khz}..={max_reachable_khz} kHz)"
     )]
@@ -393,6 +395,39 @@ fn sorted_points_by_index(points: &[VfPoint]) -> Result<Vec<&VfPoint>, VfCurveEr
 }
 
 /// Resolve deterministicamente o indice (na curva ordenada por `index`) do ponto ancora
+/// para `v_cap_uv` (em uV): primeiro ponto com `voltage_uv >= v_cap_uv` (com fallback ao
+/// ultimo ponto apenas dentro da margem sub-mV superior `[max_uv, ceil(max_uv / 1000) * 1000]`).
+/// Rejeita `v_cap_uv` fora de `[floor(min_uv / 1000) * 1000, ceil(max_uv / 1000) * 1000]`.
+fn resolve_anchor_position_uv(sorted: &[&VfPoint], v_cap_uv: u32) -> Result<usize, VfCurveError> {
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
+        return Err(VfCurveError::EmptyCurve);
+    };
+    let mut min_uv = first.voltage_uv;
+    let mut max_uv = last.voltage_uv;
+    for p in sorted {
+        min_uv = min_uv.min(p.voltage_uv);
+        max_uv = max_uv.max(p.voltage_uv);
+    }
+    let min_mv = min_uv / 1_000;
+    let max_mv = max_uv.div_ceil(1_000);
+    let min_allowed_uv = min_mv.saturating_mul(1_000);
+    let max_allowed_uv = max_mv.saturating_mul(1_000);
+    if v_cap_uv < min_allowed_uv || v_cap_uv > max_allowed_uv {
+        return Err(VfCurveError::VoltageCapOutOfRange {
+            v_cap_mv: v_cap_uv / 1_000,
+            min_mv,
+            max_mv,
+        });
+    }
+
+    if let Some(pos) = sorted.iter().position(|p| p.voltage_uv >= v_cap_uv) {
+        Ok(pos)
+    } else {
+        Ok(sorted.len() - 1)
+    }
+}
+
+/// Resolve deterministicamente o indice (na curva ordenada por `index`) do ponto ancora
 /// para `v_cap_mv`: primeiro ponto com `voltage_uv >= v_cap_mv * 1000` (com fallback ao
 /// ultimo ponto quando `v_cap_mv == ceil(max_voltage_uv / 1000)` em tensao fracionaria).
 /// Rejeita `v_cap_mv` fora da faixa `[floor(min_mv), ceil(max_mv)]` da curva.
@@ -416,12 +451,19 @@ fn resolve_anchor_position(sorted: &[&VfPoint], v_cap_mv: u32) -> Result<usize, 
         });
     }
 
-    let v_cap_uv = v_cap_mv.saturating_mul(1_000);
-    if let Some(pos) = sorted.iter().position(|p| p.voltage_uv >= v_cap_uv) {
-        Ok(pos)
-    } else {
-        Ok(sorted.len() - 1)
-    }
+    resolve_anchor_position_uv(sorted, v_cap_mv.saturating_mul(1_000))
+}
+
+fn resolve_anchor_position_by_index(
+    sorted: &[&VfPoint],
+    anchor_index: u8,
+) -> Result<usize, VfCurveError> {
+    sorted
+        .iter()
+        .position(|p| p.index == anchor_index)
+        .ok_or(VfCurveError::AnchorPointNotFound {
+            index: anchor_index,
+        })
 }
 
 /// Retorna o ponto ancora selecionado pelo snap deterministico de `v_cap_mv`.
@@ -431,15 +473,15 @@ pub fn find_vf_anchor_point(points: &[VfPoint], v_cap_mv: u32) -> Result<VfPoint
     Ok(*sorted[pos])
 }
 
-/// Calcula a faixa `(min_cap_khz, max_cap_khz)` de frequencias de plato alcancaveis
-/// para todos os pontos a partir da ancora de `v_cap_mv` respeitando
-/// `[VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ]`.
-pub fn reachable_vf_cap_range_khz(
-    points: &[VfPoint],
-    v_cap_mv: u32,
-) -> Result<(u32, u32), VfCurveError> {
+/// Retorna o ponto ancora selecionado pelo snap deterministico de `v_cap_uv` (em uV),
+/// preservando pontos em milivolts fracionarios (ex.: `893_750 uV`).
+pub fn find_vf_anchor_point_uv(points: &[VfPoint], v_cap_uv: u32) -> Result<VfPoint, VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
-    let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    let pos = resolve_anchor_position_uv(&sorted, v_cap_uv)?;
+    Ok(*sorted[pos])
+}
+
+fn reachable_vf_cap_range_from_pos(sorted: &[&VfPoint], anchor_pos: usize) -> (u32, u32) {
     let mut min_cap = 0u32;
     let mut max_cap = u32::MAX;
     for p in &sorted[anchor_pos..] {
@@ -452,7 +494,30 @@ pub fn reachable_vf_cap_range_khz(
         min_cap = min_cap.max(p_min);
         max_cap = max_cap.min(p_max);
     }
-    Ok((min_cap, max_cap))
+    (min_cap, max_cap)
+}
+
+/// Calcula a faixa `(min_cap_khz, max_cap_khz)` de frequencias de plato alcancaveis
+/// para todos os pontos a partir da ancora de `v_cap_mv` respeitando
+/// `[VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ]`.
+pub fn reachable_vf_cap_range_khz(
+    points: &[VfPoint],
+    v_cap_mv: u32,
+) -> Result<(u32, u32), VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    Ok(reachable_vf_cap_range_from_pos(&sorted, anchor_pos))
+}
+
+/// Calcula a faixa `(min_cap_khz, max_cap_khz)` de frequencias de plato alcancaveis
+/// diretamente a partir de um `anchor_index` exato da curva.
+pub fn reachable_vf_cap_range_for_anchor_khz(
+    points: &[VfPoint],
+    anchor_index: u8,
+) -> Result<(u32, u32), VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position_by_index(&sorted, anchor_index)?;
+    Ok(reachable_vf_cap_range_from_pos(&sorted, anchor_pos))
 }
 
 /// Incorpora `global_core_offset_mhz` nos `point_offsets_khz` ao sair de
@@ -541,6 +606,73 @@ pub fn flatten_from(
 ) -> Result<VfFlattenResult, VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
     let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
+    flatten_from_anchor_pos(
+        points,
+        &sorted,
+        anchor_pos,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        f_cap_khz,
+    )
+}
+
+/// Achatamento generico da curva V/F a partir de `v_cap_uv` (em microvolts),
+/// preservando precisao sub-mV para pontos fracionarios (ex.: `893_750 uV`).
+pub fn flatten_from_uv(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    v_cap_uv: u32,
+    f_cap_khz: Option<u32>,
+) -> Result<VfFlattenResult, VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position_uv(&sorted, v_cap_uv)?;
+    flatten_from_anchor_pos(
+        points,
+        &sorted,
+        anchor_pos,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        f_cap_khz,
+    )
+}
+
+/// Achatamento generico da curva V/F usando a identidade exata do ponto ancora
+/// (`anchor_index`), evitando ambiguidade quando multiplos pontos compartilham o
+/// mesmo milivolt inteiro ou tensao fracionaria.
+pub fn flatten_from_anchor(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    anchor_index: u8,
+    f_cap_khz: Option<u32>,
+) -> Result<VfFlattenResult, VfCurveError> {
+    let sorted = sorted_points_by_index(points)?;
+    let anchor_pos = resolve_anchor_position_by_index(&sorted, anchor_index)?;
+    flatten_from_anchor_pos(
+        points,
+        &sorted,
+        anchor_pos,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        f_cap_khz,
+    )
+}
+
+fn flatten_from_anchor_pos(
+    points: &[VfPoint],
+    sorted: &[&VfPoint],
+    anchor_pos: usize,
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    f_cap_khz: Option<u32>,
+) -> Result<VfFlattenResult, VfCurveError> {
     let anchor = sorted[anchor_pos];
 
     let (mut working_offsets, incorporated_global_offset_khz) = incorporate_global_core_offset(
@@ -1018,5 +1150,106 @@ mod tests {
         let normalized =
             normalize_and_stabilize_vf_offsets(&curve, &flattened.point_offsets_khz).unwrap();
         assert_eq!(normalized, flattened.point_offsets_khz);
+    }
+
+    #[test]
+    fn flatten_from_uv_and_anchor_preserve_fractional_mv_and_same_mv_identity() {
+        let fractional_curve = vec![
+            VfPoint {
+                index: 43,
+                voltage_uv: 887_500,
+                base_freq_khz: 1_645_500,
+                effective_freq_khz: 1_645_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 44,
+                voltage_uv: 893_750,
+                base_freq_khz: 1_658_500,
+                effective_freq_khz: 1_658_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 45,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_683_500,
+                effective_freq_khz: 1_683_500,
+                offset_khz: 0,
+            },
+        ];
+
+        let anchor = find_vf_anchor_point_uv(&fractional_curve, 893_750).unwrap();
+        assert_eq!(anchor.index, 44);
+        assert_eq!(anchor.voltage_uv, 893_750);
+
+        let uv_res = flatten_from_uv(
+            &fractional_curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            893_750,
+            None,
+        )
+        .unwrap();
+        assert_eq!(uv_res.anchor_index, 44);
+        assert_eq!(uv_res.anchor_voltage_uv, 893_750);
+        assert_eq!(uv_res.cap_freq_khz, 1_658_500);
+        assert_eq!(uv_res.point_offsets_khz.get(&44), Some(&0));
+        assert_eq!(uv_res.point_offsets_khz.get(&45), Some(&-25_000));
+
+        // Dois pontos com a mesma tensao fracionaria: flatten_from_anchor retem identidade exata
+        let same_mv_curve = vec![
+            VfPoint {
+                index: 20,
+                voltage_uv: 893_500,
+                base_freq_khz: 1_650_000,
+                effective_freq_khz: 1_650_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 21,
+                voltage_uv: 893_500,
+                base_freq_khz: 1_662_500,
+                effective_freq_khz: 1_662_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 22,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_687_500,
+                effective_freq_khz: 1_687_500,
+                offset_khz: 0,
+            },
+        ];
+        let anchor_res = flatten_from_anchor(
+            &same_mv_curve,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            0,
+            21,
+            None,
+        )
+        .unwrap();
+        assert_eq!(anchor_res.anchor_index, 21);
+        assert_eq!(anchor_res.cap_freq_khz, 1_662_500);
+        assert!(!anchor_res.point_offsets_khz.contains_key(&20));
+        assert_eq!(anchor_res.point_offsets_khz.get(&21), Some(&0));
+        assert_eq!(anchor_res.point_offsets_khz.get(&22), Some(&-25_000));
+
+        let (min_khz, max_khz) = reachable_vf_cap_range_for_anchor_khz(&same_mv_curve, 21).unwrap();
+        assert_eq!(min_khz, 1_187_500);
+        assert_eq!(max_khz, 1_962_500);
+
+        assert!(matches!(
+            flatten_from_anchor(
+                &same_mv_curve,
+                &BTreeMap::new(),
+                CoreMode::NvmlOffset,
+                0,
+                99,
+                None,
+            ),
+            Err(VfCurveError::AnchorPointNotFound { index: 99 })
+        ));
     }
 }

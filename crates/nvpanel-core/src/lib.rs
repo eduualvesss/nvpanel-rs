@@ -19,12 +19,13 @@ pub use recovery::{
     RecoveryGuideSection,
 };
 pub use vf::{
-    effective_vf_freq_khz, find_vf_anchor_point, flatten_from, incorporate_global_core_offset,
-    mhz_to_pascal_khz, normalize_and_stabilize_vf_offsets, normalize_vf_rounding_jitter,
-    quantize_pascal_khz, reachable_vf_cap_range_khz, stabilize_vf_flatline_for_temp_drift,
-    validate_vf_point_offsets, VfCurveError, VfFlatlineStabilization, VfFlattenResult,
-    VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
-    VF_ROUNDING_SNAP_MAX_KHZ, VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ,
+    effective_vf_freq_khz, find_vf_anchor_point, find_vf_anchor_point_uv, flatten_from,
+    flatten_from_anchor, flatten_from_uv, incorporate_global_core_offset, mhz_to_pascal_khz,
+    normalize_and_stabilize_vf_offsets, normalize_vf_rounding_jitter, quantize_pascal_khz,
+    reachable_vf_cap_range_for_anchor_khz, reachable_vf_cap_range_khz,
+    stabilize_vf_flatline_for_temp_drift, validate_vf_point_offsets, VfCurveError,
+    VfFlatlineStabilization, VfFlattenResult, VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ,
+    VF_POINT_OFFSET_MIN_KHZ, VF_ROUNDING_SNAP_MAX_KHZ, VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ,
     VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ, VF_THERMAL_FLATLINE_MIN_POINTS,
 };
 

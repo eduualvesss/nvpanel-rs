@@ -200,7 +200,9 @@ impl NvPanelApp {
                 });
                 let vf_dirty = vf_changed_after_capture
                     || (!force_sync_vf
-                        && self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz);
+                        && (self.vf_offsets_explicitly_cleared
+                            || self.applied.tuning.vf_offsets_khz
+                                != self.staged.tuning.vf_offsets_khz));
 
                 self.daemon_status = ServiceStatus::Connected;
                 self.history.push(&snap.telemetry);
@@ -249,6 +251,7 @@ impl NvPanelApp {
                     apply_domain_snapshot(&mut self.applied, &snap_view, ChangeDomain::VfCurve);
                     if !vf_dirty {
                         apply_domain_snapshot(&mut self.staged, &snap_view, ChangeDomain::VfCurve);
+                        self.vf_offsets_explicitly_cleared = false;
                     }
                 }
                 if !tuning_dirty {
@@ -261,6 +264,7 @@ impl NvPanelApp {
                 if !vf_dirty && self.telemetry.is_some() {
                     let _: &AppSettingsSnapshot = &self.applied;
                     apply_domain_snapshot(&mut self.staged, &self.applied, ChangeDomain::VfCurve);
+                    self.vf_offsets_explicitly_cleared = false;
                 }
                 self.telemetry = Some(snap.telemetry);
                 self.chart_caches.invalidate_realtime();
@@ -380,8 +384,8 @@ impl NvPanelApp {
         self.vf_curve_in_flight = false;
         match res {
             Ok(mut points) => {
-                let vf_dirty =
-                    self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
+                let vf_dirty = self.vf_offsets_explicitly_cleared
+                    || self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
                 let daemon_core_offset = if self.awaiting_post_apply_snapshot {
                     self.applied.tuning.core_offset_mhz
                 } else {
@@ -398,10 +402,12 @@ impl NvPanelApp {
                     self.applied.tuning.vf_offsets_khz = hw_offsets.clone();
                     if !vf_dirty {
                         self.staged.tuning.vf_offsets_khz = hw_offsets;
+                        self.vf_offsets_explicitly_cleared = false;
                     }
                 } else if !vf_dirty {
                     self.applied.tuning.vf_offsets_khz.clear();
                     self.staged.tuning.vf_offsets_khz.clear();
+                    self.vf_offsets_explicitly_cleared = false;
                 }
 
                 if daemon_core_offset != 0 && self.staged.tuning.core_offset_mhz == 0 {
@@ -410,6 +416,18 @@ impl NvPanelApp {
 
                 self.vf_curve = points;
                 self.vf_curve_generation = self.apply_generation;
+                if let Some(anchor_idx) = self.vf_cap_anchor_index {
+                    let still_matches = crate::app::parse_vf_cap_uv(&self.vf_cap_mv_input)
+                        .ok()
+                        .is_some_and(|uv| {
+                            self.vf_curve
+                                .iter()
+                                .any(|p| p.index == anchor_idx && p.voltage_uv == uv)
+                        });
+                    if !still_matches {
+                        self.vf_cap_anchor_index = None;
+                    }
+                }
                 if self.selected_vf_point_idx.is_none() && !self.vf_curve.is_empty() {
                     self.selected_vf_point_idx = Some(self.vf_curve.len() / 2);
                 }

@@ -12,7 +12,7 @@ pub(crate) use apply::{
     boot_profile_persistence_actions, combine_log_results, merge_disk_profile_for_save,
     merge_three_d_only, validate_batch_apply_plan,
 };
-pub(crate) use update::parse_vf_cap_mv;
+pub(crate) use update::{format_vf_voltage_mv, parse_vf_cap_uv};
 
 use crate::shell;
 use crate::staged::{AppSettingsSnapshot, ChangeDomain};
@@ -95,6 +95,8 @@ pub struct NvPanelApp {
     pub selected_vf_point_idx: Option<usize>,
     pub vf_cap_mv_input: String,
     pub vf_cap_mhz_input: String,
+    pub vf_cap_anchor_index: Option<u8>,
+    pub vf_offsets_explicitly_cleared: bool,
     pub vf_curve_error: Option<String>,
     pub vf_active_cap: Option<VfActiveCapSummary>,
     pub selected_output: Option<String>,
@@ -186,6 +188,8 @@ impl NvPanelApp {
             selected_vf_point_idx: None,
             vf_cap_mv_input: String::new(),
             vf_cap_mhz_input: String::new(),
+            vf_cap_anchor_index: None,
+            vf_offsets_explicitly_cleared: false,
             vf_curve_error: None,
             vf_active_cap: None,
             selected_output: None,
@@ -2761,5 +2765,333 @@ mod tests {
         assert!(!retry_plan.need_vf);
         assert!(retry_plan.save_profile_to_disk);
         assert!(retry_plan.update_boot_profile);
+    }
+
+    #[test]
+    fn vf_normal_reflatten_preserves_hw_offsets_but_explicit_zero_reset_never_restores_them() {
+        // 1. Curva V/F ainda nao hidratada no staging (applied/staged vazios, hardware com +100 MHz):
+        //    re-achatamento normal deve selecionar NvApiVfCurve e preservar +100 MHz do hardware.
+        let mut uninit_app = sample_app_with_data();
+        if let Some(diag) = uninit_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let hw_curve_100: Vec<VfPoint> = sample_pascal_vf_curve()
+            .into_iter()
+            .map(|mut p| {
+                p.offset_khz = 100_000;
+                p.effective_freq_khz = p.base_freq_khz + 100_000;
+                p
+            })
+            .collect();
+        uninit_app.vf_curve = hw_curve_100.clone();
+        assert!(uninit_app.applied.tuning.vf_offsets_khz.is_empty());
+        assert!(uninit_app.staged.tuning.vf_offsets_khz.is_empty());
+        assert_eq!(
+            uninit_app.current_staged_core_mode(),
+            CoreMode::NvApiVfCurve
+        );
+
+        let _ = uninit_app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert!(uninit_app.vf_curve_error.is_none());
+        assert_eq!(
+            uninit_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&100_000)
+        );
+        assert_eq!(
+            uninit_app.staged.tuning.vf_offsets_khz.get(&4),
+            Some(&100_000)
+        );
+        assert_eq!(
+            uninit_app.vf_active_cap.map(|c| c.cap_freq_khz),
+            Some(1_850_000)
+        );
+
+        // 2. VfResetCurve (reset explicito para zero-offset) seguido de VfFlattenFrom:
+        //    NAO pode ressuscitar +100 MHz do hardware nem duplicar offset global.
+        let mut reset_app = sample_app_with_data();
+        if let Some(diag) = reset_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let epoch = reset_app.daemon_epoch;
+        let _ = reset_app.update(Message::VfCurveLoaded(epoch, Ok(hw_curve_100.clone())));
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&100_000)
+        );
+        assert_eq!(reset_app.current_staged_core_mode(), CoreMode::NvApiVfCurve);
+
+        let _ = reset_app.update(Message::VfResetCurve);
+        assert!(reset_app.vf_offsets_explicitly_cleared);
+        assert_eq!(reset_app.current_staged_core_mode(), CoreMode::NvmlOffset);
+        assert_eq!(reset_app.staged.tuning.vf_offsets_khz.get(&0), Some(&0));
+
+        // Mesmo se chegar ponto extra com offset de hardware nao listado no mapa de reset,
+        // flatten_from nao ressuscita offsets antigos do hardware.
+        let _ = reset_app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert!(reset_app.vf_curve_error.is_none());
+        assert_eq!(reset_app.staged.tuning.core_offset_mhz, 0);
+        assert_eq!(
+            reset_app
+                .vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_750_000, 0)),
+            "apos VfResetCurve o plato deve ficar no stock (1750 MHz), sem ressuscitar +100 MHz"
+        );
+        for idx in 0..=4u8 {
+            assert_eq!(reset_app.staged.tuning.vf_offsets_khz.get(&idx), Some(&0));
+        }
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&10),
+            Some(&-300_000)
+        );
+
+        // 3. Limpeza explicita via RestoreDefaultsStaged e via CoreOffsetChanged(+50 -> 0):
+        //    nao pode ressuscitar +100 MHz do hardware ao achatar ou editar ponto.
+        let _ = reset_app.update(Message::DiscardStagedChanges);
+        assert!(!reset_app.vf_offsets_explicitly_cleared);
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&100_000)
+        );
+
+        let _ = reset_app.update(Message::RestoreDefaultsStaged);
+        assert!(reset_app.vf_offsets_explicitly_cleared);
+        assert!(reset_app.staged.tuning.vf_offsets_khz.is_empty());
+        assert_eq!(reset_app.current_staged_core_mode(), CoreMode::NvmlOffset);
+
+        let _ = reset_app.update(Message::VfPointSelected(2));
+        let _ = reset_app.update(Message::VfPointStepDeltaKhz(12_500));
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&2),
+            Some(&12_500)
+        );
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&0),
+            "editar ponto apos RestoreDefaultsStaged nao pode ressuscitar +100 MHz em outros pontos"
+        );
+
+        // CoreOffsetChanged(+50) seguido de CoreOffsetChanged(0) + Flatten -> stock, nao +100 MHz
+        let _ = reset_app.update(Message::DiscardStagedChanges);
+        let _ = reset_app.update(Message::CoreOffsetChanged(50));
+        let _ = reset_app.update(Message::CoreOffsetChanged(0));
+        assert!(reset_app.vf_offsets_explicitly_cleared);
+        assert_eq!(reset_app.current_staged_core_mode(), CoreMode::NvmlOffset);
+        let _ = reset_app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert_eq!(
+            reset_app.vf_active_cap.map(|c| c.cap_freq_khz),
+            Some(1_750_000)
+        );
+        assert_eq!(reset_app.staged.tuning.vf_offsets_khz.get(&0), Some(&0));
+
+        // VfResetCurve seguido de CoreOffsetChanged(+150) + Flatten -> incorpora +150 MHz sem duplicar +100 MHz
+        let _ = reset_app.update(Message::DiscardStagedChanges);
+        let _ = reset_app.update(Message::VfResetCurve);
+        let _ = reset_app.update(Message::CoreOffsetChanged(150));
+        let _ = reset_app.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        assert_eq!(
+            reset_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&150_000)
+        );
+        assert_eq!(
+            reset_app
+                .vf_active_cap
+                .map(|c| (c.cap_freq_khz, c.incorporated_global_offset_khz)),
+            Some((1_900_000, 150_000))
+        );
+    }
+
+    #[test]
+    fn vf_fractional_mv_and_same_integer_mv_anchor_identity_preserved_until_manual_edit() {
+        // 1. Ponto fracionario Pascal 893_750 uV (entre 887_500 uV e 900_000 uV):
+        //    preenchimento automatico e VfFillCapFromSelected resolvem de volta para #44 (893.75 mV).
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let fractional_curve = vec![
+            VfPoint {
+                index: 43,
+                voltage_uv: 887_500,
+                base_freq_khz: 1_645_500,
+                effective_freq_khz: 1_645_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 44,
+                voltage_uv: 893_750,
+                base_freq_khz: 1_658_500,
+                effective_freq_khz: 1_658_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 45,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_683_500,
+                effective_freq_khz: 1_683_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 46,
+                voltage_uv: 950_000,
+                base_freq_khz: 1_783_500,
+                effective_freq_khz: 1_783_500,
+                offset_khz: 0,
+            },
+        ];
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::VfCurveLoaded(epoch, Ok(fractional_curve)));
+        let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+
+        // Preenchimento automatico ao clicar em #44 (893_750 uV) com vf_cap_mv_input vazio
+        let _ = app.update(Message::VfPointSelected(1));
+        assert_eq!(app.vf_cap_mv_input, "893.75");
+        assert_eq!(app.vf_cap_anchor_index, Some(44));
+        let hint = crate::views::vf_curve::build_reachable_range_hint(&app);
+        assert!(
+            hint.contains("Ancora #44 (893.75 mV)"),
+            "preview deve apontar para #44 (893.75 mV), obtido: {hint}"
+        );
+
+        let _ = app.update(Message::VfFlattenConfigured);
+        assert!(app.vf_curve_error.is_none());
+        let cap_auto = app.vf_active_cap.expect("teto ativo em 893.75 mV");
+        assert_eq!(cap_auto.anchor_index, 44);
+        assert_eq!(cap_auto.anchor_voltage_uv, 893_750);
+        assert_eq!(cap_auto.cap_freq_khz, 1_658_500);
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&44), Some(&0));
+        assert_eq!(app.staged.tuning.vf_offsets_khz.get(&45), Some(&-25_000));
+
+        // VfFillCapFromSelected tambem resolve de volta para #44 (893_750 uV)
+        let _ = app.update(Message::DiscardStagedChanges);
+        let _ = app.update(Message::VfPointSelected(1));
+        let _ = app.update(Message::VfFillCapFromSelected);
+        assert_eq!(app.vf_cap_mv_input, "893.75");
+        assert_eq!(app.vf_cap_anchor_index, Some(44));
+        let _ = app.update(Message::VfCapMhzInputChanged(String::new()));
+        let _ = app.update(Message::VfFlattenConfigured);
+        assert_eq!(
+            app.vf_active_cap
+                .map(|c| (c.anchor_index, c.anchor_voltage_uv)),
+            Some((44, 893_750))
+        );
+
+        // 2. Pontos com mV inteiro (875, 900, 950 mV) permanecem inalterados ("875", "900", "950")
+        let mut int_app = sample_app_with_data();
+        if let Some(diag) = int_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let int_epoch = int_app.daemon_epoch;
+        let _ = int_app.update(Message::VfCurveLoaded(
+            int_epoch,
+            Ok(sample_pascal_vf_curve()),
+        ));
+        for (idx, expected_str, expected_uv) in [
+            (3usize, "875", 875_000u32),
+            (4usize, "900", 900_000u32),
+            (6usize, "950", 950_000u32),
+        ] {
+            let _ = int_app.update(Message::VfPointSelected(idx));
+            let _ = int_app.update(Message::VfFillCapFromSelected);
+            assert_eq!(int_app.vf_cap_mv_input, expected_str);
+            let _ = int_app.update(Message::VfCapMhzInputChanged(String::new()));
+            let _ = int_app.update(Message::VfFlattenConfigured);
+            assert_eq!(
+                int_app.vf_active_cap.map(|c| c.anchor_voltage_uv),
+                Some(expected_uv)
+            );
+            let _ = int_app.update(Message::DiscardStagedChanges);
+        }
+
+        // 3. Dois pontos no mesmo milivolt inteiro (ambiguidade onde u32 mV ou ate mesma tensao nao basta):
+        //    identidade da ancora #21 e retida ate edicao manual de VfCapMvInputChanged ou nova selecao.
+        let mut ambig_app = sample_app_with_data();
+        if let Some(diag) = ambig_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        let ambig_curve = vec![
+            VfPoint {
+                index: 20,
+                voltage_uv: 893_500,
+                base_freq_khz: 1_650_000,
+                effective_freq_khz: 1_650_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 21,
+                voltage_uv: 893_500,
+                base_freq_khz: 1_662_500,
+                effective_freq_khz: 1_662_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 22,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_687_500,
+                effective_freq_khz: 1_687_500,
+                offset_khz: 0,
+            },
+        ];
+        let ambig_epoch = ambig_app.daemon_epoch;
+        let _ = ambig_app.update(Message::VfCurveLoaded(ambig_epoch, Ok(ambig_curve)));
+        let _ = ambig_app.update(Message::VfPointSelected(1)); // #21
+        let _ = ambig_app.update(Message::VfFillCapFromSelected);
+        assert_eq!(ambig_app.vf_cap_mv_input, "893.5");
+        assert_eq!(ambig_app.vf_cap_anchor_index, Some(21));
+
+        let ambig_hint = crate::views::vf_curve::build_reachable_range_hint(&ambig_app);
+        assert!(
+            ambig_hint.contains("Ancora #21 (893.5 mV)"),
+            "preview deve reter ancora #21, obtido: {ambig_hint}"
+        );
+
+        let _ = ambig_app.update(Message::VfCapMhzInputChanged(String::new()));
+        let _ = ambig_app.update(Message::VfFlattenConfigured);
+        assert_eq!(
+            ambig_app
+                .vf_active_cap
+                .map(|c| (c.anchor_index, c.cap_freq_khz)),
+            Some((21, 1_662_500))
+        );
+        assert!(!ambig_app.staged.tuning.vf_offsets_khz.contains_key(&20));
+        assert_eq!(ambig_app.staged.tuning.vf_offsets_khz.get(&21), Some(&0));
+        assert_eq!(
+            ambig_app.staged.tuning.vf_offsets_khz.get(&22),
+            Some(&-25_000)
+        );
+
+        // Edicao manual de VfCapMvInputChanged invalida a ancora retida (#21 -> None) e resolve por tensao (#20)
+        let _ = ambig_app.update(Message::DiscardStagedChanges);
+        let _ = ambig_app.update(Message::VfPointSelected(1));
+        let _ = ambig_app.update(Message::VfFillCapFromSelected);
+        assert_eq!(ambig_app.vf_cap_anchor_index, Some(21));
+        let _ = ambig_app.update(Message::VfCapMvInputChanged(String::from("893.5")));
+        assert!(ambig_app.vf_cap_anchor_index.is_none());
+        let _ = ambig_app.update(Message::VfCapMhzInputChanged(String::new()));
+        let _ = ambig_app.update(Message::VfFlattenConfigured);
+        assert_eq!(
+            ambig_app.vf_active_cap.map(|c| c.anchor_index),
+            Some(20),
+            "apos edicao manual, snap por tensao deve escolher o primeiro ponto >= 893_500 uV (#20)"
+        );
+
+        // Selecionar outro ponto tambem invalida a ancora retida
+        let _ = ambig_app.update(Message::VfPointSelected(1));
+        let _ = ambig_app.update(Message::VfFillCapFromSelected);
+        assert_eq!(ambig_app.vf_cap_anchor_index, Some(21));
+        let _ = ambig_app.update(Message::VfPointSelected(2));
+        assert!(ambig_app.vf_cap_anchor_index.is_none());
     }
 }

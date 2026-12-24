@@ -1,6 +1,6 @@
 //! Tela 4: Curva Tensao / Frequencia (V/F) com Canvas interativo e Inspetor do Ponto.
 
-use crate::app::{parse_vf_cap_mv, NvPanelApp};
+use crate::app::{format_vf_voltage_mv, parse_vf_cap_uv, NvPanelApp};
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
@@ -8,7 +8,8 @@ use crate::widgets::{effective_vf_khz, InteractiveVfCurveChart};
 use iced::widget::{button, canvas::Canvas, column, container, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{
-    find_vf_anchor_point, reachable_vf_cap_range_khz, CoreMode, VF_PASCAL_CLOCK_STEP_KHZ,
+    find_vf_anchor_point_uv, reachable_vf_cap_range_for_anchor_khz, CoreMode,
+    VF_PASCAL_CLOCK_STEP_KHZ,
 };
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
@@ -116,9 +117,9 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     if let Some(cap) = app.vf_active_cap {
         status_row = status_row.push(status_badge(
             format!(
-                "Teto: {:.1} MHz @ {:.1} mV ({} pts)",
+                "Teto: {:.1} MHz @ {} mV ({} pts)",
                 f64::from(cap.cap_freq_khz) / 1000.0,
-                f64::from(cap.anchor_voltage_uv) / 1000.0,
+                format_vf_voltage_mv(cap.anchor_voltage_uv),
                 cap.flattened_point_count
             ),
             BadgeTone::Success,
@@ -386,22 +387,32 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     content.into()
 }
 
-fn build_reachable_range_hint(app: &NvPanelApp) -> String {
+pub(crate) fn build_reachable_range_hint(app: &NvPanelApp) -> String {
     if app.vf_curve.is_empty() {
         return String::from("Curva V/F indisponivel");
     }
-    if let Ok(v_cap_mv) = parse_vf_cap_mv(&app.vf_cap_mv_input) {
-        if let (Ok(anchor), Ok((min_khz, max_khz))) = (
-            find_vf_anchor_point(&app.vf_curve, v_cap_mv),
-            reachable_vf_cap_range_khz(&app.vf_curve, v_cap_mv),
-        ) {
-            return format!(
-                "Ancora #{} ({:.1} mV) | Alcance: {:.1} a {:.1} MHz",
-                anchor.index,
-                f64::from(anchor.voltage_uv) / 1000.0,
-                f64::from(min_khz) / 1000.0,
-                f64::from(max_khz) / 1000.0
-            );
+    if let Ok(v_cap_uv) = parse_vf_cap_uv(&app.vf_cap_mv_input) {
+        let anchor_opt = app
+            .vf_cap_anchor_index
+            .and_then(|idx| {
+                app.vf_curve
+                    .iter()
+                    .find(|p| p.index == idx && p.voltage_uv == v_cap_uv)
+                    .copied()
+            })
+            .or_else(|| find_vf_anchor_point_uv(&app.vf_curve, v_cap_uv).ok());
+        if let Some(anchor) = anchor_opt {
+            if let Ok((min_khz, max_khz)) =
+                reachable_vf_cap_range_for_anchor_khz(&app.vf_curve, anchor.index)
+            {
+                return format!(
+                    "Ancora #{} ({} mV) | Alcance: {:.1} a {:.1} MHz",
+                    anchor.index,
+                    format_vf_voltage_mv(anchor.voltage_uv),
+                    f64::from(min_khz) / 1000.0,
+                    f64::from(max_khz) / 1000.0
+                );
+            }
         }
     }
     let mut min_uv = u32::MAX;

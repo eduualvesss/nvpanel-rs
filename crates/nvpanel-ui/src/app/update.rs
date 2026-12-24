@@ -8,10 +8,10 @@ use crate::state::{parse_watts_to_mw, Message, Screen, ServiceStatus, ThreeDScop
 use crate::widgets::effective_vf_khz;
 use iced::{window, Task};
 use nvpanel_core::{
-    effective_vf_freq_khz, flatten_from, incorporate_global_core_offset, mhz_to_pascal_khz,
-    quantize_pascal_khz, CoreMode, FanMode, GpuProfile, VfPoint, CORE_OFFSET_MAX_MHZ,
-    CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ, VF_POINT_OFFSET_MAX_KHZ,
-    VF_POINT_OFFSET_MIN_KHZ,
+    effective_vf_freq_khz, flatten_from, flatten_from_anchor, flatten_from_uv,
+    incorporate_global_core_offset, mhz_to_pascal_khz, quantize_pascal_khz, CoreMode, FanMode,
+    GpuProfile, VfFlattenResult, VfPoint, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ,
+    MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
 };
 
 pub(crate) fn zero_vf_curve_offsets(points: &mut [VfPoint]) {
@@ -21,19 +21,49 @@ pub(crate) fn zero_vf_curve_offsets(points: &mut [VfPoint]) {
     }
 }
 
-pub(crate) fn parse_vf_cap_mv(input: &str) -> Result<u32, String> {
+pub(crate) fn format_vf_voltage_mv(voltage_uv: u32) -> String {
+    let whole_mv = voltage_uv / 1_000;
+    let frac_uv = voltage_uv % 1_000;
+    if frac_uv == 0 {
+        whole_mv.to_string()
+    } else {
+        let mut frac = format!("{frac_uv:03}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!("{whole_mv}.{frac}")
+    }
+}
+
+pub(crate) fn parse_vf_cap_uv(input: &str) -> Result<u32, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(String::from(
             "Informe a tensao de corte V_cap em mV (ex.: 875).",
         ));
     }
-    if let Ok(v) = trimmed.parse::<u32>() {
-        return Ok(v);
+    if let Ok(mv) = trimmed.parse::<u32>() {
+        if mv == 0 {
+            return Err(format!(
+                "Tensao V_cap invalida '{trimmed}': informe um numero positivo em mV (ex.: 875)."
+            ));
+        }
+        return mv.checked_mul(1_000).ok_or_else(|| {
+            format!("Tensao V_cap invalida '{trimmed}': valor fora da faixa suportada.")
+        });
     }
     let normalized = trimmed.replace(',', ".");
     match normalized.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 && v <= f64::from(u32::MAX) => Ok(v.round() as u32),
+        Ok(v) if v.is_finite() && v > 0.0 && v <= f64::from(u32::MAX / 1_000) => {
+            let uv = (v * 1_000.0).round();
+            if uv >= 1.0 && uv <= f64::from(u32::MAX) {
+                Ok(uv as u32)
+            } else {
+                Err(format!(
+                    "Tensao V_cap invalida '{trimmed}': informe um numero em mV (ex.: 875)."
+                ))
+            }
+        }
         _ => Err(format!(
             "Tensao V_cap invalida '{trimmed}': informe um numero em mV (ex.: 875)."
         )),
@@ -99,6 +129,8 @@ impl NvPanelApp {
                 self.pending_profile_persistence = None;
                 self.staged = self.applied.clone();
                 self.vf_active_cap = None;
+                self.vf_cap_anchor_index = None;
+                self.vf_offsets_explicitly_cleared = false;
                 self.finish_discard("Alteracoes pendentes descartadas.")
             }
             Message::DiscardFailedDomains => {
@@ -109,6 +141,8 @@ impl NvPanelApp {
                 }
                 if to_revert.contains(&ChangeDomain::VfCurve) {
                     self.vf_active_cap = None;
+                    self.vf_cap_anchor_index = None;
+                    self.vf_offsets_explicitly_cleared = false;
                 }
                 self.finish_discard("Alteracoes com erro descartadas; estado sincronizado.")
             }
@@ -142,6 +176,8 @@ impl NvPanelApp {
                 self.last_apply_error = None;
                 self.vf_curve_error = None;
                 self.vf_active_cap = None;
+                self.vf_cap_anchor_index = None;
+                self.vf_offsets_explicitly_cleared = true;
                 self.sync_input_buffers_from_staged();
                 self.chart_caches.invalidate_vf();
                 self.chart_caches.invalidate_fan();
@@ -203,6 +239,8 @@ impl NvPanelApp {
                 if c != 0 {
                     self.staged.tuning.vf_offsets_khz.clear();
                     self.vf_active_cap = None;
+                    self.vf_cap_anchor_index = None;
+                    self.vf_offsets_explicitly_cleared = true;
                 }
                 self.vf_curve_error = None;
                 self.core_offset_input = c.to_string();
@@ -216,6 +254,8 @@ impl NvPanelApp {
                     if c != 0 {
                         self.staged.tuning.vf_offsets_khz.clear();
                         self.vf_active_cap = None;
+                        self.vf_cap_anchor_index = None;
+                        self.vf_offsets_explicitly_cleared = true;
                     }
                     self.vf_curve_error = None;
                 }
@@ -289,8 +329,11 @@ impl NvPanelApp {
                 self.selected_vf_point_idx = Some(idx);
                 if self.vf_cap_mv_input.trim().is_empty() {
                     if let Some(p) = self.vf_curve.get(idx) {
-                        self.vf_cap_mv_input = format!("{}", (p.voltage_uv + 500) / 1_000);
+                        self.vf_cap_mv_input = format_vf_voltage_mv(p.voltage_uv);
+                        self.vf_cap_anchor_index = Some(p.index);
                     }
+                } else if self.vf_cap_anchor_index != self.vf_curve.get(idx).map(|p| p.index) {
+                    self.vf_cap_anchor_index = None;
                 }
                 self.chart_caches.invalidate_vf();
                 Task::none()
@@ -301,6 +344,7 @@ impl NvPanelApp {
                     self.show_toast(ToastLevel::Error, err);
                     return Task::none();
                 }
+                self.seed_zero_offsets_if_explicitly_cleared();
                 self.staged.tuning.vf_offsets_khz.insert(
                     pt_idx,
                     offset_khz.clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ),
@@ -316,6 +360,7 @@ impl NvPanelApp {
                     self.show_toast(ToastLevel::Error, err);
                     return Task::none();
                 }
+                self.seed_zero_offsets_if_explicitly_cleared();
                 if let Some(p) = self
                     .selected_vf_point_idx
                     .and_then(|i| self.vf_curve.get(i))
@@ -342,6 +387,7 @@ impl NvPanelApp {
                     self.show_toast(ToastLevel::Error, err);
                     return Task::none();
                 }
+                self.seed_zero_offsets_if_explicitly_cleared();
                 for p in &self.vf_curve {
                     let cur = self
                         .staged
@@ -361,6 +407,7 @@ impl NvPanelApp {
             }
             Message::VfCapMvInputChanged(s) => {
                 self.vf_cap_mv_input = s;
+                self.vf_cap_anchor_index = None;
                 self.vf_curve_error = None;
                 Task::none()
             }
@@ -385,11 +432,21 @@ impl NvPanelApp {
                             i64::from(VF_POINT_OFFSET_MAX_KHZ),
                         ) as i32;
                         effective_vf_freq_khz(p.base_freq_khz, q)
+                    } else if self.vf_offsets_explicitly_cleared {
+                        let off = self
+                            .staged
+                            .tuning
+                            .vf_offsets_khz
+                            .get(&p.index)
+                            .copied()
+                            .unwrap_or(0);
+                        effective_vf_freq_khz(p.base_freq_khz, off)
                     } else {
                         effective_vf_khz(p, &self.staged.tuning.vf_offsets_khz)
                     };
-                    self.vf_cap_mv_input = format!("{}", (p.voltage_uv + 500) / 1_000);
+                    self.vf_cap_mv_input = format_vf_voltage_mv(p.voltage_uv);
                     self.vf_cap_mhz_input = format!("{:.1}", f64::from(eff_khz) / 1000.0);
+                    self.vf_cap_anchor_index = Some(p.index);
                     self.vf_curve_error = None;
                 }
                 Task::none()
@@ -399,7 +456,7 @@ impl NvPanelApp {
                 f_cap_khz,
             } => self.apply_vf_flatten(v_cap_mv, f_cap_khz),
             Message::VfFlattenConfigured => {
-                let v_cap_mv = match parse_vf_cap_mv(&self.vf_cap_mv_input) {
+                let v_cap_uv = match parse_vf_cap_uv(&self.vf_cap_mv_input) {
                     Ok(v) => v,
                     Err(err) => {
                         self.vf_curve_error = Some(err.clone());
@@ -415,7 +472,15 @@ impl NvPanelApp {
                         return Task::none();
                     }
                 };
-                self.apply_vf_flatten(v_cap_mv, f_cap_khz)
+                if let Some(anchor_idx) = self.vf_cap_anchor_index.filter(|&idx| {
+                    self.vf_curve
+                        .iter()
+                        .any(|p| p.index == idx && p.voltage_uv == v_cap_uv)
+                }) {
+                    self.apply_vf_flatten_anchor(anchor_idx, f_cap_khz)
+                } else {
+                    self.apply_vf_flatten_uv(v_cap_uv, f_cap_khz)
+                }
             }
             Message::VfFlattenFrom900Mv => self.apply_vf_flatten(900, None),
             Message::VfResetCurve => {
@@ -430,6 +495,8 @@ impl NvPanelApp {
                 }
                 self.vf_curve_error = None;
                 self.vf_active_cap = None;
+                self.vf_cap_anchor_index = None;
+                self.vf_offsets_explicitly_cleared = true;
                 self.chart_caches.invalidate_vf();
                 Task::none()
             }
@@ -493,15 +560,47 @@ impl NvPanelApp {
     }
 
     pub(crate) fn current_staged_core_mode(&self) -> CoreMode {
-        if self.staged.tuning.core_offset_mhz == 0
-            && (!self.staged.tuning.vf_offsets_khz.is_empty()
-                || (self.applied.tuning.core_offset_mhz == 0
-                    && self.vf_curve.iter().any(|p| p.offset_khz != 0)))
+        if self.staged.tuning.core_offset_mhz != 0 || self.vf_offsets_explicitly_cleared {
+            return CoreMode::NvmlOffset;
+        }
+        if !self.staged.tuning.vf_offsets_khz.is_empty() {
+            if self.staged.tuning.vf_offsets_khz.values().any(|&v| v != 0) {
+                return CoreMode::NvApiVfCurve;
+            }
+            let has_unmentioned_hw_offset = self.applied.tuning.core_offset_mhz == 0
+                && self.vf_curve.iter().any(|p| {
+                    p.offset_khz != 0 && !self.staged.tuning.vf_offsets_khz.contains_key(&p.index)
+                });
+            return if has_unmentioned_hw_offset {
+                CoreMode::NvApiVfCurve
+            } else {
+                CoreMode::NvmlOffset
+            };
+        }
+        if self.applied.tuning.core_offset_mhz == 0
+            && self.applied.tuning.vf_offsets_khz.is_empty()
+            && self.vf_curve.iter().any(|p| p.offset_khz != 0)
         {
             CoreMode::NvApiVfCurve
         } else {
             CoreMode::NvmlOffset
         }
+    }
+
+    fn seed_zero_offsets_if_explicitly_cleared(&mut self) {
+        if !self.vf_offsets_explicitly_cleared {
+            return;
+        }
+        for p in &self.vf_curve {
+            if p.offset_khz != 0 || self.applied.tuning.vf_offsets_khz.contains_key(&p.index) {
+                self.staged
+                    .tuning
+                    .vf_offsets_khz
+                    .entry(p.index)
+                    .or_insert(0);
+            }
+        }
+        self.vf_offsets_explicitly_cleared = false;
     }
 
     fn prepare_vf_edit_from_global_offset(&mut self) -> Result<(), String> {
@@ -510,6 +609,7 @@ impl NvPanelApp {
         }
         if self.vf_curve.is_empty() {
             self.clear_global_core_offset_for_vf();
+            self.vf_offsets_explicitly_cleared = false;
             return Ok(());
         }
         let mode = self.current_staged_core_mode();
@@ -523,6 +623,7 @@ impl NvPanelApp {
         self.staged.tuning.vf_offsets_khz = offsets;
         self.staged.tuning.core_offset_mhz = 0;
         self.core_offset_input = String::from("0");
+        self.vf_offsets_explicitly_cleared = false;
         if self.applied.tuning.core_offset_mhz != 0 {
             zero_vf_curve_offsets(&mut self.vf_curve);
         }
@@ -531,18 +632,57 @@ impl NvPanelApp {
 
     fn apply_vf_flatten(&mut self, v_cap_mv: u32, f_cap_khz: Option<u32>) -> Task<Message> {
         let mode = self.current_staged_core_mode();
-        match flatten_from(
+        let res = flatten_from(
             &self.vf_curve,
             &self.staged.tuning.vf_offsets_khz,
             mode,
             self.staged.tuning.core_offset_mhz,
             v_cap_mv,
             f_cap_khz,
-        ) {
+        );
+        self.finish_vf_flatten(res)
+    }
+
+    fn apply_vf_flatten_uv(&mut self, v_cap_uv: u32, f_cap_khz: Option<u32>) -> Task<Message> {
+        let mode = self.current_staged_core_mode();
+        let res = flatten_from_uv(
+            &self.vf_curve,
+            &self.staged.tuning.vf_offsets_khz,
+            mode,
+            self.staged.tuning.core_offset_mhz,
+            v_cap_uv,
+            f_cap_khz,
+        );
+        self.finish_vf_flatten(res)
+    }
+
+    fn apply_vf_flatten_anchor(
+        &mut self,
+        anchor_index: u8,
+        f_cap_khz: Option<u32>,
+    ) -> Task<Message> {
+        let mode = self.current_staged_core_mode();
+        let res = flatten_from_anchor(
+            &self.vf_curve,
+            &self.staged.tuning.vf_offsets_khz,
+            mode,
+            self.staged.tuning.core_offset_mhz,
+            anchor_index,
+            f_cap_khz,
+        );
+        self.finish_vf_flatten(res)
+    }
+
+    fn finish_vf_flatten(
+        &mut self,
+        res: Result<VfFlattenResult, nvpanel_core::VfCurveError>,
+    ) -> Task<Message> {
+        match res {
             Ok(res) => {
                 self.staged.tuning.vf_offsets_khz = res.point_offsets_khz;
                 self.staged.tuning.core_offset_mhz = 0;
                 self.core_offset_input = String::from("0");
+                self.vf_offsets_explicitly_cleared = false;
                 if self.applied.tuning.core_offset_mhz != 0 {
                     zero_vf_curve_offsets(&mut self.vf_curve);
                 }
@@ -623,6 +763,8 @@ impl NvPanelApp {
             self.pending_profile_persistence = None;
             self.vf_curve_error = None;
             self.vf_active_cap = None;
+            self.vf_cap_anchor_index = None;
+            self.vf_offsets_explicitly_cleared = true;
             self.staged.tuning =
                 TuningState::from_profile(&GpuProfile::stock_default(), def_pw, def_temp, false);
             self.sync_input_buffers_from_staged();

@@ -583,6 +583,7 @@ impl NvPanelApp {
                     .as_ref()
                     .is_none_or(|p| p.need_tuning || p.need_vf)
                 {
+                    self.vf_offsets_explicitly_cleared = false;
                     self.awaiting_post_apply_snapshot = true;
                     if let Some(ref mut t) = self.telemetry {
                         t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
@@ -631,6 +632,7 @@ impl NvPanelApp {
                                 plan.snapshot_for_apply.tuning.profile_name.clone();
                         }
                         if plan.need_tuning || plan.need_vf {
+                            self.vf_offsets_explicitly_cleared = false;
                             self.awaiting_post_apply_snapshot = true;
                             if let Some(ref mut t) = self.telemetry {
                                 t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
@@ -682,6 +684,7 @@ impl NvPanelApp {
                 ChangeDomain::VfCurve,
             );
             self.failed_domains.remove(&ChangeDomain::VfCurve);
+            self.vf_offsets_explicitly_cleared = false;
         }
         if progress.display_done && plan.attempted_domains.contains(&ChangeDomain::Display) {
             apply_domain_snapshot(

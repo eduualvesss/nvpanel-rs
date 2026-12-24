@@ -106,6 +106,14 @@ impl NvPanelApp {
                         self.pending_profile_persistence = None;
                         self.vf_curve_error = None;
                         self.vf_active_cap = None;
+                        self.vf_cap_anchor_index = None;
+                        self.vf_offsets_explicitly_cleared = p.core.mode
+                            == nvpanel_core::CoreMode::NvmlOffset
+                            || p.core.point_offsets_khz.is_empty();
+                        self.vf_cap_anchor_index = None;
+                        self.vf_offsets_explicitly_cleared =
+                            p.core.mode == nvpanel_core::CoreMode::NvmlOffset
+                                || p.core.point_offsets_khz.is_empty();
                         self.staged.tuning =
                             TuningState::from_profile(&p, def_pw, def_temp, is_boot);
                         self.sync_input_buffers_from_staged();
@@ -496,6 +504,8 @@ impl NvPanelApp {
                             self.staged.tuning.vf_offsets_khz.clear();
                             self.vf_curve_error = None;
                             self.vf_active_cap = None;
+                            self.vf_cap_anchor_index = None;
+                            self.vf_offsets_explicitly_cleared = false;
                         }
                         self.applied.tuning.vf_offsets_khz.clear();
                         if let Some(p) = pending.as_ref() {
