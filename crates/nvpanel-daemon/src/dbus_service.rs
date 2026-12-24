@@ -2867,6 +2867,7 @@ mod tests {
         }
 
         // Resume pos-suspensao reaplica integralmente prefixo +150 MHz e plato 1550 MHz
+        fixture.hw_state.lock().unwrap().applied_vf_offsets.clear();
         fixture.state.handle_system_resume().await.unwrap();
         {
             let st = fixture.hw_state.lock().unwrap();

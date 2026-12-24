@@ -741,12 +741,7 @@ fn flatten_from_anchor_pos(
         }
         None => {
             let anchor_off = working_offsets.get(&anchor.index).copied().unwrap_or(0);
-            let anchor_eff = checked_effective_freq_khz(anchor, i64::from(anchor_off))?;
-            if let Some((_, prev_freq_khz)) = prev_prefix {
-                anchor_eff.max(prev_freq_khz)
-            } else {
-                anchor_eff
-            }
+            checked_effective_freq_khz(anchor, i64::from(anchor_off))?
         }
     };
 
@@ -1144,6 +1139,36 @@ mod tests {
                 prev_index: 3,
                 prev_freq_khz: 1_850_000,
                 freq_khz: 1_800_000,
+            })
+        ));
+    }
+
+    #[test]
+    fn flatten_from_anchor_rejects_large_drop_without_explicit_cap() {
+        let curve = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 800_000,
+                base_freq_khz: 1_600_000,
+                effective_freq_khz: 1_600_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 825_000,
+                base_freq_khz: 1_500_000,
+                effective_freq_khz: 1_500_000,
+                offset_khz: 0,
+            },
+        ];
+
+        assert!(matches!(
+            flatten_from_anchor(&curve, &BTreeMap::new(), CoreMode::NvmlOffset, 0, 1, None,),
+            Err(VfCurveError::NonMonotonicCurve {
+                index: 1,
+                prev_index: 0,
+                prev_freq_khz: 1_600_000,
+                freq_khz: 1_500_000,
             })
         ));
     }

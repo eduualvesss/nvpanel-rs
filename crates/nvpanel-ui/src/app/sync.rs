@@ -151,6 +151,10 @@ impl NvPanelApp {
         }
         match res {
             Ok(snap) => {
+                let staged_vf_state_before = (
+                    self.staged.tuning.core_offset_mhz,
+                    self.staged.tuning.vf_offsets_khz.clone(),
+                );
                 self.awaiting_post_apply_snapshot = false;
                 let force_sync_tuning = force_capture.as_ref().is_some_and(|(capture, _)| {
                     capture.profile_name == self.staged.tuning.profile_name
@@ -285,6 +289,14 @@ impl NvPanelApp {
                     apply_domain_snapshot(&mut self.staged, &self.applied, ChangeDomain::VfCurve);
                     self.vf_offsets_explicitly_cleared = false;
                 }
+                if staged_vf_state_before
+                    != (
+                        self.staged.tuning.core_offset_mhz,
+                        self.staged.tuning.vf_offsets_khz.clone(),
+                    )
+                {
+                    self.vf_active_cap = None;
+                }
                 self.telemetry = Some(snap.telemetry);
                 self.chart_caches.invalidate_realtime();
                 self.chart_caches.invalidate_fan();
@@ -403,6 +415,10 @@ impl NvPanelApp {
         self.vf_curve_in_flight = false;
         match res {
             Ok(mut points) => {
+                let staged_vf_state_before = (
+                    self.staged.tuning.core_offset_mhz,
+                    self.staged.tuning.vf_offsets_khz.clone(),
+                );
                 let vf_dirty = self.vf_offsets_explicitly_cleared
                     || self.applied.tuning.vf_offsets_khz != self.staged.tuning.vf_offsets_khz;
                 let daemon_core_offset = if self.awaiting_post_apply_snapshot {
@@ -427,6 +443,14 @@ impl NvPanelApp {
                     self.applied.tuning.vf_offsets_khz.clear();
                     self.staged.tuning.vf_offsets_khz.clear();
                     self.vf_offsets_explicitly_cleared = false;
+                }
+                if staged_vf_state_before
+                    != (
+                        self.staged.tuning.core_offset_mhz,
+                        self.staged.tuning.vf_offsets_khz.clone(),
+                    )
+                {
+                    self.vf_active_cap = None;
                 }
 
                 if daemon_core_offset != 0 && self.staged.tuning.core_offset_mhz == 0 {

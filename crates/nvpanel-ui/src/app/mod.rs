@@ -2225,6 +2225,90 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_sync_clears_vf_cap_only_when_staged_vf_state_changes() {
+        let cap = VfActiveCapSummary {
+            anchor_index: 4,
+            anchor_voltage_uv: 900_000,
+            cap_freq_khz: 1_600_000,
+            incorporated_global_offset_khz: 0,
+            flattened_point_count: 3,
+        };
+        let mut changed = sample_app_with_data();
+        changed.vf_active_cap = Some(cap);
+        let mut telemetry = sample_telemetry();
+        telemetry.core_offset_mhz = 50;
+        let snapshot = crate::ipc::DaemonSnapshot {
+            telemetry,
+            diagnostics: changed.daemon_diagnostics.clone().unwrap(),
+            profiles: Vec::new(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = changed.handle_daemon_snapshot_loaded(
+            changed.daemon_epoch,
+            changed.apply_generation,
+            Ok(Box::new(snapshot)),
+        );
+        assert_eq!(changed.staged.tuning.core_offset_mhz, 50);
+        assert!(changed.vf_active_cap.is_none());
+
+        let mut unchanged = sample_app_with_data();
+        unchanged.vf_active_cap = Some(cap);
+        let current_curve = unchanged.vf_curve.clone();
+        let _ = unchanged.handle_vf_curve_loaded_request(
+            unchanged.daemon_epoch,
+            unchanged.vf_curve_request_id,
+            Ok(current_curve),
+        );
+        assert_eq!(unchanged.vf_active_cap, Some(cap));
+
+        let point = VfPoint {
+            index: 4,
+            voltage_uv: 900_000,
+            base_freq_khz: 1_600_000,
+            effective_freq_khz: 1_625_000,
+            offset_khz: 25_000,
+        };
+        let mut curve_read = sample_app_with_data();
+        curve_read.vf_active_cap = Some(cap);
+        let _ = curve_read.handle_vf_curve_loaded_request(
+            curve_read.daemon_epoch,
+            curve_read.vf_curve_request_id,
+            Ok(vec![point]),
+        );
+        assert_eq!(
+            curve_read.staged.tuning.vf_offsets_khz.get(&4),
+            Some(&25_000)
+        );
+        assert!(curve_read.vf_active_cap.is_none());
+
+        let mut forced_sync = sample_app_with_data();
+        forced_sync.vf_active_cap = Some(cap);
+        forced_sync.vf_curve = vec![point];
+        forced_sync.vf_curve_generation = forced_sync.apply_generation;
+        let capture = forced_sync.staged.tuning.clone();
+        let mut telemetry = sample_telemetry();
+        telemetry.core_offset_mhz = 0;
+        let snapshot = crate::ipc::DaemonSnapshot {
+            telemetry,
+            diagnostics: forced_sync.daemon_diagnostics.clone().unwrap(),
+            profiles: Vec::new(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = forced_sync.handle_forced_daemon_snapshot_loaded(
+            forced_sync.daemon_epoch,
+            capture,
+            Ok(Box::new(snapshot)),
+        );
+        assert_eq!(
+            forced_sync.staged.tuning.vf_offsets_khz.get(&4),
+            Some(&25_000)
+        );
+        assert!(forced_sync.vf_active_cap.is_none());
+    }
+
+    #[test]
     fn r3_7_three_d_program_switch_clears_detail_and_blocks_mismatched_edit_or_save() {
         let mut app = sample_app_with_data();
         app.saved_profiles = vec![String::from("jogo_a"), String::from("jogo_b")];
