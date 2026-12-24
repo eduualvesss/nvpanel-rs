@@ -60,10 +60,11 @@ pub enum VfCurveError {
         max_khz: i32,
     },
     #[error(
-        "tensao de corte ({v_cap_mv} mV) fora da faixa suportada pela curva ({min_mv}..={max_mv} mV)"
+        "tensao de corte ({} mV) fora da faixa suportada pela curva ({min_mv}..={max_mv} mV)",
+        format_vf_voltage_mv(*v_cap_uv)
     )]
     VoltageCapOutOfRange {
-        v_cap_mv: u32,
+        v_cap_uv: u32,
         min_mv: u32,
         max_mv: u32,
     },
@@ -116,6 +117,23 @@ pub struct VfFlatlineStabilization {
     pub cap_khz: u32,
     pub adjusted_count: usize,
     pub max_trim_khz: u32,
+}
+
+/// Formata uma tensao em microvolts (`uV`) como milivolts (`mV`), mantendo
+/// valores inteiros sem sufixo `.0` e preservando milivolts fracionarios
+/// sem perda de precisao.
+pub fn format_vf_voltage_mv(voltage_uv: u32) -> String {
+    let whole_mv = voltage_uv / 1_000;
+    let frac_uv = voltage_uv % 1_000;
+    if frac_uv == 0 {
+        whole_mv.to_string()
+    } else {
+        let mut frac = format!("{frac_uv:03}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!("{whole_mv}.{frac}")
+    }
 }
 
 /// Quantiza um valor em kHz para o multiplo mais proximo do passo Pascal
@@ -414,7 +432,7 @@ fn resolve_anchor_position_uv(sorted: &[&VfPoint], v_cap_uv: u32) -> Result<usiz
     let max_allowed_uv = max_mv.saturating_mul(1_000);
     if v_cap_uv < min_allowed_uv || v_cap_uv > max_allowed_uv {
         return Err(VfCurveError::VoltageCapOutOfRange {
-            v_cap_mv: v_cap_uv / 1_000,
+            v_cap_uv,
             min_mv,
             max_mv,
         });
@@ -445,7 +463,7 @@ fn resolve_anchor_position(sorted: &[&VfPoint], v_cap_mv: u32) -> Result<usize, 
     let max_mv = max_uv.div_ceil(1_000);
     if v_cap_mv < min_mv || v_cap_mv > max_mv {
         return Err(VfCurveError::VoltageCapOutOfRange {
-            v_cap_mv,
+            v_cap_uv: v_cap_mv.saturating_mul(1_000),
             min_mv,
             max_mv,
         });
@@ -1030,7 +1048,7 @@ mod tests {
         assert!(matches!(
             low,
             Err(VfCurveError::VoltageCapOutOfRange {
-                v_cap_mv: 750,
+                v_cap_uv: 750_000,
                 min_mv: 800,
                 max_mv: 1050,
             })
@@ -1048,7 +1066,7 @@ mod tests {
         assert!(matches!(
             high,
             Err(VfCurveError::VoltageCapOutOfRange {
-                v_cap_mv: 1100,
+                v_cap_uv: 1_100_000,
                 min_mv: 800,
                 max_mv: 1050,
             })
@@ -1251,5 +1269,83 @@ mod tests {
             ),
             Err(VfCurveError::AnchorPointNotFound { index: 99 })
         ));
+    }
+
+    #[test]
+    fn voltage_cap_out_of_range_preserves_uv_precision_and_distinguishes_fractional_mv() {
+        let curve = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 800_000,
+                base_freq_khz: 1_550_000,
+                effective_freq_khz: 1_550_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 890_000,
+                base_freq_khz: 1_730_000,
+                effective_freq_khz: 1_730_000,
+                offset_khz: 0,
+            },
+        ];
+
+        let err_int = find_vf_anchor_point_uv(&curve, 900_000).unwrap_err();
+        let err_frac = find_vf_anchor_point_uv(&curve, 900_500).unwrap_err();
+
+        assert_eq!(
+            err_int,
+            VfCurveError::VoltageCapOutOfRange {
+                v_cap_uv: 900_000,
+                min_mv: 800,
+                max_mv: 890,
+            }
+        );
+        assert_eq!(
+            err_frac,
+            VfCurveError::VoltageCapOutOfRange {
+                v_cap_uv: 900_500,
+                min_mv: 800,
+                max_mv: 890,
+            }
+        );
+
+        let msg_int = err_int.to_string();
+        let msg_frac = err_frac.to_string();
+        assert_ne!(msg_int, msg_frac);
+        assert!(
+            msg_int.contains("(900 mV)"),
+            "valor inteiro nao deve ter .0: {msg_int}"
+        );
+        assert!(
+            !msg_int.contains("900.0"),
+            "valor inteiro nao deve conter 900.0: {msg_int}"
+        );
+        assert!(
+            msg_frac.contains("(900.5 mV)"),
+            "valor fracionario deve preservar .5: {msg_frac}"
+        );
+
+        // Limite exato 900 mV: 900_500 uV fica acima do teto e exibe 900.5 mV em vez de 900 mV
+        let curve_up_to_900 = vec![
+            VfPoint {
+                index: 0,
+                voltage_uv: 800_000,
+                base_freq_khz: 1_550_000,
+                effective_freq_khz: 1_550_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 1,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_750_000,
+                effective_freq_khz: 1_750_000,
+                offset_khz: 0,
+            },
+        ];
+        let err_above_900 = find_vf_anchor_point_uv(&curve_up_to_900, 900_500).unwrap_err();
+        assert!(err_above_900.to_string().contains("(900.5 mV)"));
+        assert_eq!(format_vf_voltage_mv(893_750), "893.75");
+        assert_eq!(format_vf_voltage_mv(900_000), "900");
     }
 }

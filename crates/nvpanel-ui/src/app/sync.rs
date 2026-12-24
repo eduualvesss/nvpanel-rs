@@ -18,6 +18,10 @@ impl NvPanelApp {
         self.apply_generation = self.apply_generation.wrapping_add(1);
     }
 
+    pub(crate) fn bump_vf_edit_revision(&mut self) {
+        self.vf_edit_revision = self.vf_edit_revision.wrapping_add(1);
+    }
+
     pub(crate) fn fetch_daemon_snapshot_task(&mut self) -> Task<Message> {
         let epoch = self.daemon_epoch;
         let generation = self.apply_generation;
@@ -27,6 +31,7 @@ impl NvPanelApp {
         self.clear_tuning_dirty_on_snapshot = false;
         if let Some(capture) = forced_capture {
             self.forced_snapshot_generation = Some(generation);
+            self.forced_snapshot_vf_edit_revision = Some(self.vf_edit_revision);
             Task::perform(ipc::fetch_daemon_snapshot(), move |res| {
                 Message::ForcedDaemonSnapshotLoaded(epoch, capture.clone(), res.map(Box::new))
             })
@@ -122,14 +127,23 @@ impl NvPanelApp {
             .forced_snapshot_generation
             .take()
             .unwrap_or(self.apply_generation);
-        self.handle_daemon_snapshot_loaded_with_capture(epoch, generation, Some(capture), res)
+        let captured_vf_rev = self
+            .forced_snapshot_vf_edit_revision
+            .take()
+            .unwrap_or(self.vf_edit_revision);
+        self.handle_daemon_snapshot_loaded_with_capture(
+            epoch,
+            generation,
+            Some((capture, captured_vf_rev)),
+            res,
+        )
     }
 
     fn handle_daemon_snapshot_loaded_with_capture(
         &mut self,
         epoch: u64,
         generation: u64,
-        force_capture: Option<TuningState>,
+        force_capture: Option<(TuningState, u64)>,
         res: Result<Box<DaemonSnapshot>, String>,
     ) -> Task<Message> {
         if epoch != self.daemon_epoch || generation != self.apply_generation {
@@ -138,7 +152,7 @@ impl NvPanelApp {
         match res {
             Ok(snap) => {
                 self.awaiting_post_apply_snapshot = false;
-                let force_sync_tuning = force_capture.as_ref().is_some_and(|capture| {
+                let force_sync_tuning = force_capture.as_ref().is_some_and(|(capture, _)| {
                     capture.profile_name == self.staged.tuning.profile_name
                         && capture.core_offset_mhz == self.staged.tuning.core_offset_mhz
                         && capture.mem_offset_mhz == self.staged.tuning.mem_offset_mhz
@@ -146,7 +160,7 @@ impl NvPanelApp {
                         && capture.temp_limit_c == self.staged.tuning.temp_limit_c
                         && capture.persist_boot == self.staged.tuning.persist_boot
                 });
-                let force_sync_fan = force_capture.as_ref().is_some_and(|capture| {
+                let force_sync_fan = force_capture.as_ref().is_some_and(|(capture, _)| {
                     capture.fan_mode == self.staged.tuning.fan_mode
                         && capture.manual_fan_speed == self.staged.tuning.manual_fan_speed
                         && capture.zero_rpm == self.staged.tuning.zero_rpm
@@ -154,17 +168,19 @@ impl NvPanelApp {
                         && capture.fan_update_interval_ms
                             == self.staged.tuning.fan_update_interval_ms
                 });
-                let force_sync_vf = force_capture.as_ref().is_some_and(|capture| {
-                    capture.vf_offsets_khz == self.staged.tuning.vf_offsets_khz
+                let force_sync_vf = force_capture.as_ref().is_some_and(|(capture, vf_rev)| {
+                    *vf_rev == self.vf_edit_revision
+                        && capture.vf_offsets_khz == self.staged.tuning.vf_offsets_khz
                 });
-                let tuning_changed_after_capture = force_capture.as_ref().is_some_and(|capture| {
-                    capture.profile_name != self.staged.tuning.profile_name
-                        || capture.core_offset_mhz != self.staged.tuning.core_offset_mhz
-                        || capture.mem_offset_mhz != self.staged.tuning.mem_offset_mhz
-                        || capture.power_limit_mw != self.staged.tuning.power_limit_mw
-                        || capture.temp_limit_c != self.staged.tuning.temp_limit_c
-                        || capture.persist_boot != self.staged.tuning.persist_boot
-                });
+                let tuning_changed_after_capture =
+                    force_capture.as_ref().is_some_and(|(capture, _)| {
+                        capture.profile_name != self.staged.tuning.profile_name
+                            || capture.core_offset_mhz != self.staged.tuning.core_offset_mhz
+                            || capture.mem_offset_mhz != self.staged.tuning.mem_offset_mhz
+                            || capture.power_limit_mw != self.staged.tuning.power_limit_mw
+                            || capture.temp_limit_c != self.staged.tuning.temp_limit_c
+                            || capture.persist_boot != self.staged.tuning.persist_boot
+                    });
                 let tuning_dirty = tuning_changed_after_capture
                     || (!force_sync_tuning
                         && (self.applied.tuning.profile_name != self.staged.tuning.profile_name
@@ -178,14 +194,15 @@ impl NvPanelApp {
                                 != self.staged.tuning.temp_limit_c
                             || self.applied.tuning.persist_boot
                                 != self.staged.tuning.persist_boot));
-                let fan_changed_after_capture = force_capture.as_ref().is_some_and(|capture| {
-                    capture.fan_mode != self.staged.tuning.fan_mode
-                        || capture.manual_fan_speed != self.staged.tuning.manual_fan_speed
-                        || capture.zero_rpm != self.staged.tuning.zero_rpm
-                        || capture.fan_curve != self.staged.tuning.fan_curve
-                        || capture.fan_update_interval_ms
-                            != self.staged.tuning.fan_update_interval_ms
-                });
+                let fan_changed_after_capture =
+                    force_capture.as_ref().is_some_and(|(capture, _)| {
+                        capture.fan_mode != self.staged.tuning.fan_mode
+                            || capture.manual_fan_speed != self.staged.tuning.manual_fan_speed
+                            || capture.zero_rpm != self.staged.tuning.zero_rpm
+                            || capture.fan_curve != self.staged.tuning.fan_curve
+                            || capture.fan_update_interval_ms
+                                != self.staged.tuning.fan_update_interval_ms
+                    });
                 let fan_dirty = fan_changed_after_capture
                     || (!force_sync_fan
                         && (self.applied.tuning.fan_mode != self.staged.tuning.fan_mode
@@ -195,9 +212,11 @@ impl NvPanelApp {
                             || self.applied.tuning.fan_curve != self.staged.tuning.fan_curve
                             || self.applied.tuning.fan_update_interval_ms
                                 != self.staged.tuning.fan_update_interval_ms));
-                let vf_changed_after_capture = force_capture.as_ref().is_some_and(|capture| {
-                    capture.vf_offsets_khz != self.staged.tuning.vf_offsets_khz
-                });
+                let vf_changed_after_capture =
+                    force_capture.as_ref().is_some_and(|(capture, vf_rev)| {
+                        *vf_rev != self.vf_edit_revision
+                            || capture.vf_offsets_khz != self.staged.tuning.vf_offsets_khz
+                    });
                 let vf_dirty = vf_changed_after_capture
                     || (!force_sync_vf
                         && (self.vf_offsets_explicitly_cleared
@@ -495,6 +514,7 @@ impl NvPanelApp {
         self.pending_profile_persistence = None;
         self.pending_profile_apply = None;
         self.forced_snapshot_generation = None;
+        self.forced_snapshot_vf_edit_revision = None;
         self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.pending_sync_in_flight = false;
@@ -518,6 +538,7 @@ impl NvPanelApp {
         self.pending_profile_persistence = None;
         self.pending_profile_apply = None;
         self.forced_snapshot_generation = None;
+        self.forced_snapshot_vf_edit_revision = None;
         self.awaiting_post_apply_snapshot = false;
         self.telemetry_in_flight = false;
         self.invalidate_vf_curve_request();

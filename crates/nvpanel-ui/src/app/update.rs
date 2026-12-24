@@ -22,17 +22,7 @@ pub(crate) fn zero_vf_curve_offsets(points: &mut [VfPoint]) {
 }
 
 pub(crate) fn format_vf_voltage_mv(voltage_uv: u32) -> String {
-    let whole_mv = voltage_uv / 1_000;
-    let frac_uv = voltage_uv % 1_000;
-    if frac_uv == 0 {
-        whole_mv.to_string()
-    } else {
-        let mut frac = format!("{frac_uv:03}");
-        while frac.ends_with('0') {
-            frac.pop();
-        }
-        format!("{whole_mv}.{frac}")
-    }
+    nvpanel_core::format_vf_voltage_mv(voltage_uv)
 }
 
 pub(crate) fn parse_vf_cap_uv(input: &str) -> Result<u32, String> {
@@ -131,6 +121,7 @@ impl NvPanelApp {
                 self.vf_active_cap = None;
                 self.vf_cap_anchor_index = None;
                 self.vf_offsets_explicitly_cleared = false;
+                self.bump_vf_edit_revision();
                 self.finish_discard("Alteracoes pendentes descartadas.")
             }
             Message::DiscardFailedDomains => {
@@ -143,6 +134,9 @@ impl NvPanelApp {
                     self.vf_active_cap = None;
                     self.vf_cap_anchor_index = None;
                     self.vf_offsets_explicitly_cleared = false;
+                    self.bump_vf_edit_revision();
+                } else if to_revert.contains(&ChangeDomain::Tuning) {
+                    self.bump_vf_edit_revision();
                 }
                 self.finish_discard("Alteracoes com erro descartadas; estado sincronizado.")
             }
@@ -178,6 +172,7 @@ impl NvPanelApp {
                 self.vf_active_cap = None;
                 self.vf_cap_anchor_index = None;
                 self.vf_offsets_explicitly_cleared = true;
+                self.bump_vf_edit_revision();
                 self.sync_input_buffers_from_staged();
                 self.chart_caches.invalidate_vf();
                 self.chart_caches.invalidate_fan();
@@ -235,12 +230,16 @@ impl NvPanelApp {
             // --- Tela 3, 4 e 5: Clocks, V/F e Ventoinhas ---
             Message::CoreOffsetChanged(v) => {
                 let c = v.clamp(CORE_OFFSET_MIN_MHZ, CORE_OFFSET_MAX_MHZ);
+                let prev = self.staged.tuning.core_offset_mhz;
                 self.staged.tuning.core_offset_mhz = c;
                 if c != 0 {
                     self.staged.tuning.vf_offsets_khz.clear();
                     self.vf_active_cap = None;
                     self.vf_cap_anchor_index = None;
                     self.vf_offsets_explicitly_cleared = true;
+                    self.bump_vf_edit_revision();
+                } else if prev != 0 {
+                    self.bump_vf_edit_revision();
                 }
                 self.vf_curve_error = None;
                 self.core_offset_input = c.to_string();
@@ -250,12 +249,16 @@ impl NvPanelApp {
                 self.core_offset_input = s.clone();
                 if let Ok(v) = s.trim().parse::<i32>() {
                     let c = v.clamp(CORE_OFFSET_MIN_MHZ, CORE_OFFSET_MAX_MHZ);
+                    let prev = self.staged.tuning.core_offset_mhz;
                     self.staged.tuning.core_offset_mhz = c;
                     if c != 0 {
                         self.staged.tuning.vf_offsets_khz.clear();
                         self.vf_active_cap = None;
                         self.vf_cap_anchor_index = None;
                         self.vf_offsets_explicitly_cleared = true;
+                        self.bump_vf_edit_revision();
+                    } else if prev != 0 {
+                        self.bump_vf_edit_revision();
                     }
                     self.vf_curve_error = None;
                 }
@@ -349,6 +352,7 @@ impl NvPanelApp {
                     pt_idx,
                     offset_khz.clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ),
                 );
+                self.bump_vf_edit_revision();
                 self.vf_curve_error = None;
                 self.vf_active_cap = None;
                 self.chart_caches.invalidate_vf();
@@ -375,6 +379,7 @@ impl NvPanelApp {
                     let next =
                         (cur + delta_khz).clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ);
                     self.staged.tuning.vf_offsets_khz.insert(p.index, next);
+                    self.bump_vf_edit_revision();
                     self.vf_curve_error = None;
                     self.vf_active_cap = None;
                     self.chart_caches.invalidate_vf();
@@ -400,6 +405,7 @@ impl NvPanelApp {
                         (cur + delta_khz).clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ);
                     self.staged.tuning.vf_offsets_khz.insert(p.index, next);
                 }
+                self.bump_vf_edit_revision();
                 self.vf_curve_error = None;
                 self.vf_active_cap = None;
                 self.chart_caches.invalidate_vf();
@@ -497,6 +503,7 @@ impl NvPanelApp {
                 self.vf_active_cap = None;
                 self.vf_cap_anchor_index = None;
                 self.vf_offsets_explicitly_cleared = true;
+                self.bump_vf_edit_revision();
                 self.chart_caches.invalidate_vf();
                 Task::none()
             }
@@ -683,6 +690,7 @@ impl NvPanelApp {
                 self.staged.tuning.core_offset_mhz = 0;
                 self.core_offset_input = String::from("0");
                 self.vf_offsets_explicitly_cleared = false;
+                self.bump_vf_edit_revision();
                 if self.applied.tuning.core_offset_mhz != 0 {
                     zero_vf_curve_offsets(&mut self.vf_curve);
                 }
@@ -765,6 +773,7 @@ impl NvPanelApp {
             self.vf_active_cap = None;
             self.vf_cap_anchor_index = None;
             self.vf_offsets_explicitly_cleared = true;
+            self.bump_vf_edit_revision();
             self.staged.tuning =
                 TuningState::from_profile(&GpuProfile::stock_default(), def_pw, def_temp, false);
             self.sync_input_buffers_from_staged();

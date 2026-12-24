@@ -37,6 +37,7 @@ pub(crate) struct BatchApplyPlan {
     pub(crate) three_d_target: Option<GpuProfile>,
     pub(crate) snapshot_for_apply: AppSettingsSnapshot,
     pub(crate) attempted_domains: BTreeSet<ChangeDomain>,
+    pub(crate) vf_edit_revision: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -317,6 +318,7 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
                 retry.need_color_out = false;
                 retry.need_three_d = false;
                 retry.attempted_domains.clear();
+                retry.vf_edit_revision = app.vf_edit_revision;
                 return Ok(Some(retry));
             }
         }
@@ -489,6 +491,7 @@ pub(crate) fn validate_batch_apply_plan_with_domains(
         three_d_target,
         snapshot_for_apply,
         attempted_domains,
+        vf_edit_revision: app.vf_edit_revision,
     };
 
     if let Some(pending) = &app.pending_profile_persistence {
@@ -583,7 +586,12 @@ impl NvPanelApp {
                     .as_ref()
                     .is_none_or(|p| p.need_tuning || p.need_vf)
                 {
-                    self.vf_offsets_explicitly_cleared = false;
+                    if submitted_plan
+                        .as_ref()
+                        .is_none_or(|p| p.vf_edit_revision == self.vf_edit_revision)
+                    {
+                        self.vf_offsets_explicitly_cleared = false;
+                    }
                     self.awaiting_post_apply_snapshot = true;
                     if let Some(ref mut t) = self.telemetry {
                         t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
@@ -632,7 +640,9 @@ impl NvPanelApp {
                                 plan.snapshot_for_apply.tuning.profile_name.clone();
                         }
                         if plan.need_tuning || plan.need_vf {
-                            self.vf_offsets_explicitly_cleared = false;
+                            if plan.vf_edit_revision == self.vf_edit_revision {
+                                self.vf_offsets_explicitly_cleared = false;
+                            }
                             self.awaiting_post_apply_snapshot = true;
                             if let Some(ref mut t) = self.telemetry {
                                 t.core_offset_mhz = self.applied.tuning.core_offset_mhz;
@@ -684,7 +694,9 @@ impl NvPanelApp {
                 ChangeDomain::VfCurve,
             );
             self.failed_domains.remove(&ChangeDomain::VfCurve);
-            self.vf_offsets_explicitly_cleared = false;
+            if plan.vf_edit_revision == self.vf_edit_revision {
+                self.vf_offsets_explicitly_cleared = false;
+            }
         }
         if progress.display_done && plan.attempted_domains.contains(&ChangeDomain::Display) {
             apply_domain_snapshot(

@@ -46,6 +46,7 @@ pub struct VfActiveCapSummary {
 pub(crate) struct PendingProfileApply {
     pub(crate) submitted_tuning: crate::staged::TuningState,
     pub(crate) inspector_rev: u64,
+    pub(crate) vf_edit_revision: u64,
     pub(crate) applied_core_offset: i32,
 }
 
@@ -129,11 +130,13 @@ pub struct NvPanelApp {
     pub quick_profile_request_id: u64,
     pub three_d_detail_request_id: u64,
     pub inspector_edit_revision: u64,
+    pub vf_edit_revision: u64,
     pub clear_tuning_dirty_on_snapshot: bool,
     pub awaiting_post_apply_snapshot: bool,
     pub apply_generation: u64,
     pub vf_curve_generation: u64,
     pub forced_snapshot_generation: Option<u64>,
+    pub forced_snapshot_vf_edit_revision: Option<u64>,
     pub(crate) pending_profile_apply: Option<PendingProfileApply>,
 
     // Cache de geometria dos widgets Canvas
@@ -220,11 +223,13 @@ impl NvPanelApp {
             quick_profile_request_id: 0,
             three_d_detail_request_id: 0,
             inspector_edit_revision: 0,
+            vf_edit_revision: 0,
             clear_tuning_dirty_on_snapshot: false,
             awaiting_post_apply_snapshot: false,
             apply_generation: 0,
             vf_curve_generation: 0,
             forced_snapshot_generation: None,
+            forced_snapshot_vf_edit_revision: None,
             pending_profile_apply: None,
             applied,
             staged,
@@ -3093,5 +3098,283 @@ mod tests {
         assert_eq!(ambig_app.vf_cap_anchor_index, Some(21));
         let _ = ambig_app.update(Message::VfPointSelected(2));
         assert!(ambig_app.vf_cap_anchor_index.is_none());
+    }
+
+    #[test]
+    fn vf_edit_revision_guards_all_batch_apply_completion_paths() {
+        let setup_app = || {
+            let mut app = sample_app_with_data();
+            if let Some(diag) = app.daemon_diagnostics.as_mut() {
+                diag.vf_write_validated = true;
+            }
+            let epoch = app.daemon_epoch;
+            let _ = app.update(Message::VfCurveLoaded(epoch, Ok(sample_pascal_vf_curve())));
+            let _ = app.update(Message::SelectScreen(Screen::VfCurve));
+            app
+        };
+
+        // 1. Caminho Ok(outcome): reset V/F in-flight preserva vf_offsets_explicitly_cleared;
+        //    sem edicao concorrente, limpa normalmente.
+        let mut app_ok = setup_app();
+        let epoch = app_ok.daemon_epoch;
+        let _ = app_ok.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        let _ = app_ok.update(Message::ApplyStagedChanges);
+        let _ = app_ok.update(Message::VfResetCurve);
+        assert!(app_ok.vf_offsets_explicitly_cleared);
+        let _ = app_ok.update(Message::BatchApplyFinished(
+            epoch,
+            Ok(BatchApplyOutcome {
+                done: vec![String::from("Curva V/F")],
+                pending_display_change: None,
+            }),
+        ));
+        assert!(
+            app_ok.vf_offsets_explicitly_cleared,
+            "nova intencao V/F in-flight deve impedir BatchApplyFinished(Ok) de limpar a flag"
+        );
+
+        let mut app_ok_clean = setup_app();
+        app_ok_clean.vf_offsets_explicitly_cleared = true;
+        let _ = app_ok_clean.update(Message::VfPointDragged(4, -25_000));
+        app_ok_clean.vf_offsets_explicitly_cleared = true;
+        let _ = app_ok_clean.update(Message::ApplyStagedChanges);
+        let _ = app_ok_clean.update(Message::BatchApplyFinished(
+            app_ok_clean.daemon_epoch,
+            Ok(BatchApplyOutcome {
+                done: vec![String::from("Curva V/F")],
+                pending_display_change: None,
+            }),
+        ));
+        assert!(
+            !app_ok_clean.vf_offsets_explicitly_cleared,
+            "sem edicao concorrente, BatchApplyFinished(Ok) deve limpar a flag"
+        );
+
+        // 2. Caminho Err((_, true)) sem progress.recorded (falha de persistencia)
+        let mut app_persist = setup_app();
+        let p_epoch = app_persist.daemon_epoch;
+        let _ = app_persist.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        let _ = app_persist.update(Message::ApplyStagedChanges);
+        let _ = app_persist.update(Message::RestoreDefaultsStaged);
+        assert!(app_persist.vf_offsets_explicitly_cleared);
+        let _ = app_persist.update(Message::BatchApplyFinished(
+            p_epoch,
+            Err((String::from("falha ao salvar perfil"), true)),
+        ));
+        assert!(
+            app_persist.vf_offsets_explicitly_cleared,
+            "reset in-flight deve permanecer protegido em persistence_pending sem progress.recorded"
+        );
+
+        let mut app_persist_clean = setup_app();
+        let pc_epoch = app_persist_clean.daemon_epoch;
+        let _ = app_persist_clean.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        app_persist_clean.vf_offsets_explicitly_cleared = true;
+        let _ = app_persist_clean.update(Message::ApplyStagedChanges);
+        let _ = app_persist_clean.update(Message::BatchApplyFinished(
+            pc_epoch,
+            Err((String::from("falha ao salvar perfil"), true)),
+        ));
+        assert!(!app_persist_clean.vf_offsets_explicitly_cleared);
+
+        // 3. Caminho apply_completed_progress (progress.recorded = true, progress.vf_done = true)
+        let mut app_prog = setup_app();
+        let pr_epoch = app_prog.daemon_epoch;
+        let _ = app_prog.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        let _ = app_prog.update(Message::ApplyStagedChanges);
+        if let Some(ref progress) = app_prog.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            guard.vf_done = true;
+        }
+        let _ = app_prog.update(Message::VfResetCurve);
+        assert!(app_prog.vf_offsets_explicitly_cleared);
+        let _ = app_prog.update(Message::BatchApplyFinished(
+            pr_epoch,
+            Err((String::from("falha ao salvar boot.toml"), true)),
+        ));
+        assert!(
+            app_prog.vf_offsets_explicitly_cleared,
+            "reset in-flight deve permanecer protegido em apply_completed_progress"
+        );
+
+        let mut app_prog_clean = setup_app();
+        let prc_epoch = app_prog_clean.daemon_epoch;
+        let _ = app_prog_clean.update(Message::VfFlattenFrom {
+            v_cap_mv: 900,
+            f_cap_khz: None,
+        });
+        app_prog_clean.vf_offsets_explicitly_cleared = true;
+        let _ = app_prog_clean.update(Message::ApplyStagedChanges);
+        if let Some(ref progress) = app_prog_clean.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            guard.vf_done = true;
+        }
+        let _ = app_prog_clean.update(Message::BatchApplyFinished(
+            prc_epoch,
+            Err((String::from("falha ao salvar boot.toml"), true)),
+        ));
+        assert!(!app_prog_clean.vf_offsets_explicitly_cleared);
+    }
+
+    #[test]
+    fn vf_edit_revision_guards_forced_snapshot_sync_in_flight() {
+        let hw_curve_100: Vec<VfPoint> = sample_pascal_vf_curve()
+            .into_iter()
+            .map(|mut p| {
+                p.offset_khz = 100_000;
+                p.effective_freq_khz = p.base_freq_khz + 100_000;
+                p
+            })
+            .collect();
+
+        // 1. Com RestoreDefaultsStaged in-flight (vf_offsets_khz continua vazio == capture,
+        //    mas vf_edit_revision avancou), forced-sync NAO sobrescreve staging nem limpa a flag.
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.vf_curve = hw_curve_100.clone();
+        app.vf_curve_generation = app.apply_generation;
+        app.clear_tuning_dirty_on_snapshot = true;
+        let capture = app.staged.tuning.clone();
+        let _ = app.fetch_daemon_snapshot_task();
+        assert!(app.forced_snapshot_vf_edit_revision.is_some());
+
+        let _ = app.update(Message::RestoreDefaultsStaged);
+        assert!(app.vf_offsets_explicitly_cleared);
+        assert!(app.staged.tuning.vf_offsets_khz.is_empty());
+
+        let mut tel = sample_telemetry();
+        tel.core_offset_mhz = 0;
+        let snap = crate::ipc::DaemonSnapshot {
+            telemetry: tel,
+            diagnostics: app.daemon_diagnostics.clone().unwrap(),
+            profiles: Vec::new(),
+            boot_profile: GpuProfile::stock_default(),
+            leases: Vec::new(),
+        };
+        let _ = app.update(Message::ForcedDaemonSnapshotLoaded(
+            app.daemon_epoch,
+            capture,
+            Ok(Box::new(snap.clone())),
+        ));
+        assert!(
+            app.vf_offsets_explicitly_cleared,
+            "forced-sync nao pode limpar vf_offsets_explicitly_cleared apos edicao in-flight"
+        );
+        assert!(
+            app.staged.tuning.vf_offsets_khz.is_empty(),
+            "forced-sync nao pode sobrescrever staging com offsets do hardware apos edicao in-flight"
+        );
+
+        // 2. Com revisao inalterada, forced-sync sincroniza normalmente e limpa a flag.
+        let mut clean_app = sample_app_with_data();
+        if let Some(diag) = clean_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        clean_app.vf_curve = hw_curve_100;
+        clean_app.vf_curve_generation = clean_app.apply_generation;
+        clean_app.clear_tuning_dirty_on_snapshot = true;
+        let clean_capture = clean_app.staged.tuning.clone();
+        let _ = clean_app.fetch_daemon_snapshot_task();
+
+        let _ = clean_app.update(Message::ForcedDaemonSnapshotLoaded(
+            clean_app.daemon_epoch,
+            clean_capture,
+            Ok(Box::new(snap)),
+        ));
+        assert!(!clean_app.vf_offsets_explicitly_cleared);
+        assert_eq!(
+            clean_app.applied.tuning.vf_offsets_khz.get(&0),
+            Some(&100_000)
+        );
+        assert_eq!(
+            clean_app.staged.tuning.vf_offsets_khz.get(&0),
+            Some(&100_000)
+        );
+    }
+
+    #[test]
+    fn vf_edit_revision_guards_profile_apply_completion_against_inflight_reset() {
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("uv_perfil");
+        prof.core.mode = CoreMode::NvApiVfCurve;
+        prof.core.point_offsets_khz.insert(4, 100_000);
+
+        // 1. ApplySelectedProfileNow seguido de RestoreDefaultsStaged (mesmo com TuningState igual):
+        //    ProfileAppliedFinished NAO pode limpar vf_offsets_explicitly_cleared nem forcar sync.
+        let mut app = sample_app_with_data();
+        if let Some(diag) = app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        app.selected_profile_name = Some(prof.name.clone());
+        app.selected_profile_detail = Some(prof.clone());
+        app.selected_profile_baseline = Some(prof.clone());
+
+        let _ = app.update(Message::ApplySelectedProfileNow);
+        assert!(app.pending_profile_apply.is_some());
+        let submitted_tuning = app
+            .pending_profile_apply
+            .as_ref()
+            .unwrap()
+            .submitted_tuning
+            .clone();
+
+        let _ = app.update(Message::RestoreDefaultsStaged);
+        assert_eq!(
+            app.staged.tuning, submitted_tuning,
+            "TuningState coincide com submitted_tuning, exercitando o bug de depender so de staging_unchanged"
+        );
+        assert!(app.vf_offsets_explicitly_cleared);
+
+        let _ = app.update(Message::ProfileAppliedFinished(
+            app.daemon_epoch,
+            String::from("Perfil aplicado."),
+            Ok(()),
+        ));
+        assert!(
+            app.vf_offsets_explicitly_cleared,
+            "ProfileAppliedFinished nao pode limpar vf_offsets_explicitly_cleared apos RestoreDefaultsStaged in-flight"
+        );
+        assert!(
+            app.forced_snapshot_generation.is_none(),
+            "ProfileAppliedFinished nao pode agendar forced-sync quando vf_edit_revision mudou"
+        );
+
+        // 2. Sem edicao concorrente: limpa vf_offsets_explicitly_cleared e agenda forced-sync normalmente.
+        let mut clean_app = sample_app_with_data();
+        if let Some(diag) = clean_app.daemon_diagnostics.as_mut() {
+            diag.vf_write_validated = true;
+        }
+        clean_app.selected_profile_name = Some(prof.name.clone());
+        clean_app.selected_profile_detail = Some(prof.clone());
+        clean_app.selected_profile_baseline = Some(prof);
+        clean_app.vf_offsets_explicitly_cleared = true;
+
+        let _ = clean_app.update(Message::ApplySelectedProfileNow);
+        let _ = clean_app.update(Message::ProfileAppliedFinished(
+            clean_app.daemon_epoch,
+            String::from("Perfil aplicado."),
+            Ok(()),
+        ));
+        assert!(!clean_app.vf_offsets_explicitly_cleared);
+        assert_eq!(
+            clean_app.forced_snapshot_generation,
+            Some(clean_app.apply_generation)
+        );
     }
 }

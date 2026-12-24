@@ -111,9 +111,10 @@ impl NvPanelApp {
                             == nvpanel_core::CoreMode::NvmlOffset
                             || p.core.point_offsets_khz.is_empty();
                         self.vf_cap_anchor_index = None;
-                        self.vf_offsets_explicitly_cleared =
-                            p.core.mode == nvpanel_core::CoreMode::NvmlOffset
-                                || p.core.point_offsets_khz.is_empty();
+                        self.vf_offsets_explicitly_cleared = p.core.mode
+                            == nvpanel_core::CoreMode::NvmlOffset
+                            || p.core.point_offsets_khz.is_empty();
+                        self.bump_vf_edit_revision();
                         self.staged.tuning =
                             TuningState::from_profile(&p, def_pw, def_temp, is_boot);
                         self.sync_input_buffers_from_staged();
@@ -416,6 +417,7 @@ impl NvPanelApp {
                 self.pending_profile_apply = Some(PendingProfileApply {
                     submitted_tuning: self.staged.tuning.clone(),
                     inspector_rev: self.inspector_edit_revision,
+                    vf_edit_revision: self.vf_edit_revision,
                     applied_core_offset,
                 });
                 self.invalidate_vf_curve_request();
@@ -498,8 +500,11 @@ impl NvPanelApp {
                         let staging_unchanged = pending
                             .as_ref()
                             .is_none_or(|p| self.staged.tuning == p.submitted_tuning);
+                        let vf_revision_unchanged = pending
+                            .as_ref()
+                            .is_none_or(|p| self.vf_edit_revision == p.vf_edit_revision);
                         let expected_inspector_rev = pending.as_ref().map(|p| p.inspector_rev);
-                        if staging_unchanged {
+                        if staging_unchanged && vf_revision_unchanged {
                             self.clear_tuning_dirty_on_snapshot = true;
                             self.staged.tuning.vf_offsets_khz.clear();
                             self.vf_curve_error = None;
