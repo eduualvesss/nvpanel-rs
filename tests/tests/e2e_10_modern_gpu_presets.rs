@@ -32,7 +32,7 @@ fn ada_curve_config() -> FanCurveConfig {
             },
         ],
         hysteresis_c: 2,
-        poll_interval_ms: 500,
+        critical_temp_c: 85,
     }
 }
 
@@ -102,7 +102,7 @@ async fn ada_rtx4070_multifan_curve_locked_clocks_and_atomic_rollback() {
     // 1. Diagnostics & telemetry reflect Ada RTX 4070 capabilities (3 fans, locked clocks, 1x V/F).
     let diag = proxy.get_diagnostics().await.unwrap();
     assert!(diag.locked_clocks_supported);
-    assert_eq!(diag.vf_clock_domain_divisor, 1);
+    assert_eq!(diag.vf_clock_divisor, 1);
     assert!(!diag.safe_mode_active);
 
     let tel_init = proxy.get_telemetry().await.unwrap();
