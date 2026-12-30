@@ -490,23 +490,34 @@ fn quantize_displayid_pclk_10khz(
         let max_pclk = u128::from(limit_hz)
             .saturating_mul(total_pixels)
             .checked_div(10_000)
-            .unwrap_or(1)
-            .max(1);
+            .unwrap_or(0);
+        if max_pclk == 0 {
+            return Err(CoreError::InvalidCvtTiming(format!(
+                "limite max_v_hz ({limit_hz} Hz) incompativel com passo de 10 kHz"
+            )));
+        }
         pclk_10khz = pclk_10khz.min(max_pclk);
     }
     if let Some(limit_hfreq) = max_hfreq_hz.filter(|&h| h > 0) {
         let max_pclk = u128::from(limit_hfreq)
             .saturating_mul(u128::from(h_total))
             .checked_div(10_000)
-            .unwrap_or(1)
-            .max(1);
+            .unwrap_or(0);
+        if max_pclk == 0 {
+            return Err(CoreError::InvalidCvtTiming(format!(
+                "limite max_hfreq_hz ({limit_hfreq} Hz) incompativel com passo de 10 kHz"
+            )));
+        }
         pclk_10khz = pclk_10khz.min(max_pclk);
     }
     if let Some(limit_pclk_khz) = max_pclk_khz.filter(|&p| p > 0) {
         let max_10khz = u128::from(limit_pclk_khz / 10);
-        if max_10khz > 0 && pclk_10khz > max_10khz {
-            pclk_10khz = max_10khz;
+        if max_10khz == 0 {
+            return Err(CoreError::InvalidCvtTiming(format!(
+                "limite max_pclk_khz ({limit_pclk_khz} kHz) menor que 10 kHz"
+            )));
         }
+        pclk_10khz = pclk_10khz.min(max_10khz);
     }
 
     let pixel_clock_10khz = u32::try_from(pclk_10khz).map_err(|_| {
@@ -544,11 +555,31 @@ fn build_displayid_params(raw: RawDisplayIdTiming) -> Result<DisplayIdTimingPara
         Ok(val as u16)
     };
 
+    let h_blank_u16 = to_u16(raw.h_blank, "h_blank")?;
     let h_front_porch_u16 = to_u16(raw.h_front_porch, "h_front_porch")?;
+    let h_sync_u16 = to_u16(raw.h_sync, "h_sync")?;
+    let v_blank_u16 = to_u16(raw.v_blank, "v_blank")?;
     let v_front_porch_u16 = to_u16(raw.v_front_porch, "v_front_porch")?;
+    let v_sync_u16 = to_u16(raw.v_sync, "v_sync")?;
     if h_front_porch_u16 > 0x8000 || v_front_porch_u16 > 0x8000 {
         return Err(CoreError::InvalidCvtTiming(String::from(
             "front porch excede limite de 15 bits do DisplayID Type I",
+        )));
+    }
+    if h_front_porch_u16
+        .checked_add(h_sync_u16)
+        .is_none_or(|sum| sum >= h_blank_u16)
+    {
+        return Err(CoreError::InvalidCvtTiming(format!(
+            "back porch horizontal invalido (h_fp={h_front_porch_u16}, h_sync={h_sync_u16}, h_blank={h_blank_u16})"
+        )));
+    }
+    if v_front_porch_u16
+        .checked_add(v_sync_u16)
+        .is_none_or(|sum| sum >= v_blank_u16)
+    {
+        return Err(CoreError::InvalidCvtTiming(format!(
+            "back porch vertical invalido (v_fp={v_front_porch_u16}, v_sync={v_sync_u16}, v_blank={v_blank_u16})"
         )));
     }
 
@@ -556,14 +587,14 @@ fn build_displayid_params(raw: RawDisplayIdTiming) -> Result<DisplayIdTimingPara
         pixel_clock_10khz: raw.pixel_clock_10khz,
         aspect_bits: displayid_aspect_ratio_bits(raw.width, raw.height),
         h_active: to_u16(raw.width, "h_active")?,
-        h_blank: to_u16(raw.h_blank, "h_blank")?,
+        h_blank: h_blank_u16,
         h_front_porch: h_front_porch_u16,
-        h_sync: to_u16(raw.h_sync, "h_sync")?,
+        h_sync: h_sync_u16,
         h_pol_positive: raw.h_pol_positive,
         v_active: to_u16(raw.height, "v_active")?,
-        v_blank: to_u16(raw.v_blank, "v_blank")?,
+        v_blank: v_blank_u16,
         v_front_porch: v_front_porch_u16,
-        v_sync: to_u16(raw.v_sync, "v_sync")?,
+        v_sync: v_sync_u16,
         v_pol_positive: raw.v_pol_positive,
     })
 }
@@ -581,6 +612,7 @@ pub fn compute_native_matched_timing_params(
     refresh_mhz: u32,
     max_v_hz: Option<u32>,
 ) -> Option<DisplayIdTimingParams> {
+    crate::validate_custom_mode_params(width, height, refresh_mhz).ok()?;
     let caps = analyze_edid_capabilities(base_edid)?;
     if caps.native_width == 0 || caps.native_height == 0 {
         return None;
@@ -627,7 +659,15 @@ pub fn compute_native_matched_timing_params(
             continue;
         };
         let pclk_khz = u64::from(pclk_10khz).saturating_mul(10);
-        let h_freq_hz = (u128::from(pclk_khz).saturating_mul(1000) / u128::from(h_total)) as u32;
+        let Some(h_freq_raw) = u128::from(pclk_khz)
+            .saturating_mul(1000)
+            .checked_div(u128::from(h_total))
+        else {
+            continue;
+        };
+        let Ok(h_freq_hz) = u32::try_from(h_freq_raw) else {
+            continue;
+        };
 
         // Garante que o modo gerado respeite o envelope real de H-freq e pixel clock do DTD nativo
         // (com tolerancia de 100 Hz para quantizacao em 10 kHz).
@@ -909,6 +949,14 @@ fn normalize_degenerate_range_limits(block0: &mut [u8]) {
     }
 }
 
+fn edid_block_checksum_valid(block: &[u8]) -> bool {
+    if block.len() != EDID_BLOCK_SIZE {
+        return false;
+    }
+    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+    sum.is_multiple_of(256)
+}
+
 /// Gera um novo blob EDID valido contendo o EDID de hardware original acrescido de um
 /// bloco de extensao DisplayID 1.2 (`0x70`) com os modos customizados informados.
 pub fn build_edid_with_custom_modes(
@@ -922,6 +970,21 @@ pub fn build_edid_with_custom_modes(
         return Err(CoreError::InvalidCvtTiming(String::from(
             "EDID base invalido: cabecalho ou tamanho diferente de multiplo de 128 bytes",
         )));
+    }
+    let existing_ext_count = (base_edid.len() / EDID_BLOCK_SIZE).saturating_sub(1);
+    if usize::from(base_edid[126]) != existing_ext_count {
+        return Err(CoreError::InvalidCvtTiming(format!(
+            "EDID base inconsistente: byte de extensoes edid[126]={} diverge de {} bloco(s) presente(s)",
+            base_edid[126], existing_ext_count
+        )));
+    }
+    let (blocks, _) = base_edid.as_chunks::<EDID_BLOCK_SIZE>();
+    for (idx, block) in blocks.iter().enumerate() {
+        if !edid_block_checksum_valid(block) {
+            return Err(CoreError::InvalidCvtTiming(format!(
+                "EDID base com checksum invalido no bloco {idx}"
+            )));
+        }
     }
     if modes.is_empty() {
         return Ok(base_edid.to_vec());
@@ -950,7 +1013,6 @@ pub fn build_edid_with_custom_modes(
         descriptors.push(encode_displayid_type1_descriptor(&params));
     }
 
-    let existing_ext_count = (base_edid.len() / EDID_BLOCK_SIZE).saturating_sub(1);
     let new_ext_count = existing_ext_count
         .checked_add(1)
         .filter(|&n| n <= usize::from(u8::MAX))
@@ -1278,5 +1340,40 @@ mod tests {
         assert!(u128::from(pclk) * 10_000 <= 60u128 * 4000 * 2250);
         assert!(u128::from(pclk) * 10_000 <= 140_000u128 * 4000);
         assert!(u64::from(pclk) * 10 <= 600_000);
+
+        // Limite de pixel clock abaixo da granularidade de 10 kHz deve falhar fechado em vez de ignorar o teto.
+        assert!(quantize_displayid_pclk_10khz(1920, 1080, 60_000, None, None, Some(5)).is_err());
+    }
+
+    #[test]
+    fn build_displayid_params_rejects_zero_or_negative_back_porch() {
+        assert!(build_displayid_params(RawDisplayIdTiming {
+            width: 1280,
+            height: 720,
+            h_blank: 80,
+            h_front_porch: 48,
+            h_sync: 32,
+            h_pol_positive: true,
+            v_blank: 30,
+            v_front_porch: 3,
+            v_sync: 5,
+            v_pol_positive: false,
+            pixel_clock_10khz: 7_425,
+        })
+        .is_err());
+        assert!(build_displayid_params(RawDisplayIdTiming {
+            width: 1280,
+            height: 720,
+            h_blank: 80,
+            h_front_porch: 8,
+            h_sync: 32,
+            h_pol_positive: true,
+            v_blank: 10,
+            v_front_porch: 5,
+            v_sync: 5,
+            v_pol_positive: false,
+            pixel_clock_10khz: 7_425,
+        })
+        .is_err());
     }
 }
