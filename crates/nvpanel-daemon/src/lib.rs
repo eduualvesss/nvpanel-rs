@@ -3,6 +3,7 @@ pub mod edid_override;
 pub mod hw;
 pub mod leases;
 pub mod polkit;
+pub mod process_watcher;
 pub mod profiles;
 pub mod watchdog;
 pub mod watchers;
