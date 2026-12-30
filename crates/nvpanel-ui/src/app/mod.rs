@@ -3677,4 +3677,45 @@ mod tests {
         assert_eq!(parse_start_screen(""), None);
         assert_eq!(parse_start_screen("invalida"), None);
     }
+
+    #[test]
+    fn switching_three_d_scope_isolates_env_3d_and_auto_selects_first_profile() {
+        let mut app = sample_app_with_data();
+        app.saved_profiles = vec![String::from("cs2"), String::from("cyberpunk")];
+        let epoch = app.daemon_epoch;
+
+        // Switching from Global -> Program auto-selects the first saved profile.
+        let _ = app.update(Message::SelectThreeDScope(ThreeDScope::Program));
+        assert_eq!(app.selected_three_d_program.as_deref(), Some("cs2"));
+
+        let mut prof = GpuProfile::stock_default();
+        prof.name = String::from("cs2");
+        prof.env_3d
+            .insert(String::from("DXVK_FRAME_RATE"), String::from("177"));
+        let _ = app.update(Message::ThreeDProgramLoaded(
+            epoch,
+            app.three_d_detail_request_id,
+            Ok(Box::new(prof)),
+        ));
+        assert!(app.selected_three_d_program_ready());
+        assert_eq!(
+            app.staged.three_d.env_3d.get("DXVK_FRAME_RATE"),
+            Some(&String::from("177"))
+        );
+
+        // Stage a program edit, then switch back to Global: env_3d must be cleared in both
+        // applied and staged so program values never leak into Global or block tuning applies.
+        let _ = app.update(Message::SetThreeDOption(
+            String::from("DXVK_ASYNC"),
+            String::from("1"),
+        ));
+        let _ = app.update(Message::SelectThreeDScope(ThreeDScope::Global));
+        assert!(app.applied.three_d.env_3d.is_empty());
+        assert!(app.staged.three_d.env_3d.is_empty());
+        assert!(app.three_d_program_detail.is_none());
+
+        // An unrelated tuning change in Global scope must still plan cleanly.
+        let _ = app.update(Message::CoreOffsetChanged(50));
+        assert!(validate_batch_apply_plan(&app).is_ok());
+    }
 }
