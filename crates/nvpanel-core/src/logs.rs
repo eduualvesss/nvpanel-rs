@@ -85,4 +85,103 @@ mod tests {
         buf.clear();
         assert!(buf.snapshot().is_empty());
     }
+
+    #[test]
+    fn zero_capacity_keeps_only_the_latest_entry() {
+        let buf = LogRingBuffer::new(0);
+        buf.push("IPC", "first");
+        buf.push("NVML", "second");
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].1, "NVML");
+        assert_eq!(snap[0].2, "second");
+    }
+
+    #[test]
+    fn default_buffer_retains_the_latest_entries_in_order() {
+        let buf = LogRingBuffer::default();
+        for n in 0..2 * DEFAULT_LOG_CAPACITY {
+            buf.push("IPC", n.to_string());
+        }
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), DEFAULT_LOG_CAPACITY);
+        for (i, (_, _, message)) in snap.iter().enumerate() {
+            assert_eq!(message, &(DEFAULT_LOG_CAPACITY + i).to_string());
+        }
+    }
+
+    #[test]
+    fn concurrent_snapshots_stay_bounded_and_ordered_across_clears() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const CAPACITY: usize = 8;
+        const WRITES: usize = 256;
+        let buf = LogRingBuffer::new(CAPACITY);
+        let phase = Barrier::new(3);
+        let write = |category| {
+            buf.push(category, "before clear");
+            phase.wait();
+            phase.wait();
+            for n in 0..WRITES {
+                buf.push(category, n.to_string());
+                let snap = buf.snapshot();
+                assert!(snap.len() <= CAPACITY);
+
+                // Eviction and clear can remove a prefix, but cannot reorder
+                // or leave gaps in one writer's remaining sequence.
+                let mut last = std::collections::HashMap::new();
+                for (_, source, message) in snap {
+                    assert!(matches!(source.as_str(), "IPC" | "NVML"));
+                    let seq = message.parse::<usize>().unwrap();
+                    assert!(seq < WRITES);
+                    if let Some(prev) = last.insert(source, seq) {
+                        assert_eq!(seq, prev + 1);
+                    }
+                }
+            }
+        };
+
+        thread::scope(|scope| {
+            scope.spawn(|| write("IPC"));
+            scope.spawn(|| write("NVML"));
+            // Guarantee a clear between writes even if one thread runs far ahead.
+            phase.wait();
+            buf.clear();
+            let cleared = buf.snapshot();
+            phase.wait();
+            assert!(cleared.is_empty());
+
+            for _ in 0..64 {
+                buf.clear();
+                thread::yield_now();
+            }
+        });
+
+        buf.clear();
+        buf.push("IPC", "after");
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].2, "after");
+    }
+
+    #[test]
+    fn poisoned_lock_still_allows_snapshot_push_and_clear() {
+        let buf = LogRingBuffer::new(1);
+        buf.push("IPC", "before");
+        let result = std::panic::catch_unwind(|| {
+            let _guard = buf.entries.lock().unwrap();
+            panic!("simulate a writer failing while holding the lock");
+        });
+        assert!(result.is_err());
+        assert!(buf.entries.is_poisoned());
+
+        assert_eq!(buf.snapshot()[0].2, "before");
+        buf.push("NVML", "after");
+        assert_eq!(buf.snapshot()[0].2, "after");
+        buf.clear();
+        assert!(buf.snapshot().is_empty());
+    }
 }
