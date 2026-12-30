@@ -226,8 +226,15 @@ impl EdidOverrideManager {
 
         all.insert(req.output_name.clone(), next_list);
         if let Err(err) = save_persisted_modes(&self.cfg.modes_config_path, &all) {
-            // Reverte override de kernel caso a persistencia falhe.
-            let _ = reapply_or_reset_list(&paths, &hw_edid, &existing_list);
+            // Roll back kernel override if disk persistence fails.
+            rollback_kernel_after_persist_error(
+                "add_custom_mode",
+                &req.output_name,
+                &paths,
+                &hw_edid,
+                &existing_list,
+                &err,
+            );
             return Err(err);
         }
 
@@ -283,7 +290,14 @@ impl EdidOverrideManager {
             all.insert(output_name.to_owned(), next_list);
         }
         if let Err(err) = save_persisted_modes(&self.cfg.modes_config_path, &all) {
-            let _ = reapply_or_reset_list(&paths, &hw_edid, &existing_list);
+            rollback_kernel_after_persist_error(
+                "remove_custom_mode",
+                output_name,
+                &paths,
+                &hw_edid,
+                &existing_list,
+                &err,
+            );
             return Err(err);
         }
 
@@ -677,6 +691,27 @@ fn reapply_or_reset_list(
         let blob = build_edid_with_custom_modes(hw_edid, modes)?;
         apply_edid_override_bytes(paths, &blob)
     }
+}
+
+fn rollback_kernel_after_persist_error(
+    operation: &str,
+    output: &str,
+    paths: &ConnectorSysPaths,
+    hw_edid: &[u8],
+    previous_list: &[CustomModeRequest],
+    persist_err: &EdidOverrideError,
+) -> bool {
+    if let Err(rollback_err) = reapply_or_reset_list(paths, hw_edid, previous_list) {
+        error!(
+            operation,
+            output,
+            persist_error = %persist_err,
+            rollback_error = %rollback_err,
+            "failed to rollback kernel edid_override after edid-modes.conf persistence failure; kernel state may diverge from disk"
+        );
+        return false;
+    }
+    true
 }
 
 fn validate_against_hw_edid(
@@ -1580,5 +1615,159 @@ DP-1 1600 1080 180000 native
 
         let unterminated = [b'X' as c_char; 32];
         assert_eq!(c_char_array_to_string(&unterminated), "X".repeat(32));
+    }
+
+    #[test]
+    fn rollback_kernel_after_persist_error_logs_explicit_error_on_double_failure() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureBuf {
+            type Writer = CaptureWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let root = TempDir::new("double_failure_rollback");
+        let dbg_dir = root.0.join("missing_debugfs");
+        let paths = ConnectorSysPaths {
+            card_num: String::from("1"),
+            edid_sysfs: root.0.join("edid"),
+            status_sysfs: root.0.join("status"),
+            card_uevent: root.0.join("uevent"),
+            // Point to a non-existent directory so kernel rollback fails with Io error.
+            edid_override_debugfs: dbg_dir.join("edid_override"),
+        };
+        let hw_edid = make_valid_256_edid();
+        let persist_err = EdidOverrideError::Io {
+            path: String::from("/etc/nvpanel/edid-modes.conf"),
+            source: std::io::Error::new(ErrorKind::PermissionDenied, "read-only filesystem"),
+        };
+
+        let capture = CaptureBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let add_ok = rollback_kernel_after_persist_error(
+                "add_custom_mode",
+                "DP-1",
+                &paths,
+                &hw_edid,
+                &[],
+                &persist_err,
+            );
+            assert!(
+                !add_ok,
+                "rollback must report failure when kernel reset fails"
+            );
+
+            let prev_modes = vec![CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1024,
+                height: 768,
+                refresh_mhz: 120_000,
+                timing: TimingStandard::ReducedV2,
+            }];
+            let remove_ok = rollback_kernel_after_persist_error(
+                "remove_custom_mode",
+                "DP-1",
+                &paths,
+                &hw_edid,
+                &prev_modes,
+                &persist_err,
+            );
+            assert!(
+                !remove_ok,
+                "rollback must report failure when kernel reapply fails"
+            );
+        });
+
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("ERROR"), "expected ERROR log: {logged}");
+        assert!(logged.contains("operation=\"add_custom_mode\""), "{logged}");
+        assert!(
+            logged.contains("operation=\"remove_custom_mode\""),
+            "{logged}"
+        );
+        assert!(logged.contains("output=\"DP-1\""), "{logged}");
+        assert!(logged.contains("persist_error="), "{logged}");
+        assert!(logged.contains("rollback_error="), "{logged}");
+        assert!(logged.contains("read-only filesystem"), "{logged}");
+    }
+
+    #[test]
+    fn remove_custom_mode_rolls_back_kernel_when_persist_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new("remove_persist_rollback");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+        let conn_dir = sysfs.join("card1-DP-1");
+        let card_dir = sysfs.join("card1");
+        let dbg_conn = debugfs.join("1").join("DP-1");
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::create_dir_all(&card_dir).unwrap();
+        fs::create_dir_all(&dbg_conn).unwrap();
+
+        let hw_edid = make_valid_256_edid();
+        fs::write(conn_dir.join("edid"), &hw_edid).unwrap();
+        fs::write(conn_dir.join("status"), b"connected").unwrap();
+        fs::write(card_dir.join("uevent"), b"").unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        let etc_dir = root.0.join("etc_dir");
+        fs::create_dir_all(&etc_dir).unwrap();
+        let mgr = EdidOverrideManager::new(EdidOverrideConfig {
+            modes_config_path: etc_dir.join("edid-modes.conf"),
+            orig_cache_dir: root.0.join("edid-orig"),
+            drm_sysfs_root: sysfs,
+            dri_debugfs_root: debugfs,
+        });
+
+        let req = CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1024,
+            height: 768,
+            refresh_mhz: 120_000,
+            timing: TimingStandard::ReducedV2,
+        };
+        mgr.add_custom_mode(&req).unwrap();
+        let edid_before_remove = fs::read(dbg_conn.join("edid_override")).unwrap();
+        assert!(
+            edid_before_remove.len() >= 384,
+            "expected DisplayID-extended EDID before remove"
+        );
+
+        // Lock parent directory read-only so save_persisted_modes fails during remove_custom_mode.
+        fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = mgr.remove_custom_mode("DP-1", 0);
+        let _ = fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o755));
+
+        assert!(matches!(res, Err(EdidOverrideError::Io { .. })));
+        assert_eq!(
+            fs::read(dbg_conn.join("edid_override")).unwrap(),
+            edid_before_remove,
+            "kernel override must be restored to previous custom mode when remove persistence fails"
+        );
     }
 }
