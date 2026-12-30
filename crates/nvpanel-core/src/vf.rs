@@ -19,6 +19,9 @@ pub const VF_POINT_OFFSET_MAX_KHZ: i32 = 300_000;
 /// Passo nominal de clock da arquitetura NVIDIA Pascal (`12.5 MHz` em kHz).
 pub const VF_PASCAL_CLOCK_STEP_KHZ: i32 = 12_500;
 
+/// Passo nominal de clock das arquiteturas NVIDIA Turing/Ampere/Ada/Blackwell (`15.0 MHz` em kHz).
+pub const VF_TURING_PLUS_CLOCK_STEP_KHZ: i32 = 15_000;
+
 /// Tolerancia maxima (`1.0 MHz`) para absorver jitter de arredondamento Pascal
 /// (passos alternados de `12.5 MHz` vs `13.0 MHz` apos divisao de `GPC2CLK / 2`).
 /// Quedas reais maiores que `1_000 kHz` continuam estritamente rejeitadas.
@@ -136,10 +139,65 @@ pub fn format_vf_voltage_mv(voltage_uv: u32) -> String {
     }
 }
 
-/// Quantiza um valor em kHz para o multiplo mais proximo do passo Pascal
-/// (`12_500 kHz` = `12.5 MHz`), com arredondamento simetrico half-away-from-zero.
-pub fn quantize_pascal_khz(khz: i64) -> i64 {
-    let step = i64::from(VF_PASCAL_CLOCK_STEP_KHZ);
+/// Retorna o passo nominal de clock (em kHz) esperado para o divisor de dominio
+/// reportado pela NvAPI (`2` = Maxwell/Pascal `12.5 MHz`, `1` = Turing/Ampere/Ada `15.0 MHz`).
+pub const fn vf_clock_step_for_divisor(clock_domain_divisor: u32) -> i32 {
+    match clock_domain_divisor {
+        1 => VF_TURING_PLUS_CLOCK_STEP_KHZ,
+        _ => VF_PASCAL_CLOCK_STEP_KHZ,
+    }
+}
+
+/// Infere o passo efetivo de quantizacao V/F (em kHz):
+/// 1. Se `clock_domain_divisor` for `Some(1)` ou `Some(2)`, usa o passo canonico da arquitetura
+///    (`15_000 kHz` para Turing+ e `12_500 kHz` para Pascal).
+/// 2. Caso contrario, calcula a mediana dos deltas positivos adjacentes em `base_freq_khz`
+///    (na faixa `5_000..=30_000 kHz`), classificando `>= 13_750 kHz` como `15_000 kHz` e
+///    `< 13_750 kHz` como `12_500 kHz`, com fallback conservador para `12_500 kHz`.
+pub fn infer_vf_clock_step_khz(points: &[VfPoint], clock_domain_divisor: Option<u32>) -> i32 {
+    if let Some(div @ (1 | 2)) = clock_domain_divisor {
+        return vf_clock_step_for_divisor(div);
+    }
+
+    if points.len() < 2 {
+        return VF_PASCAL_CLOCK_STEP_KHZ;
+    }
+
+    let mut sorted: Vec<&VfPoint> = points.iter().collect();
+    sorted.sort_by_key(|p| p.index);
+
+    let mut deltas: Vec<u32> = Vec::new();
+    for pair in sorted.windows(2) {
+        let delta = pair[1].base_freq_khz.saturating_sub(pair[0].base_freq_khz);
+        if (5_000..=30_000).contains(&delta) {
+            deltas.push(delta);
+        }
+    }
+
+    if deltas.len() < 3 {
+        return VF_PASCAL_CLOCK_STEP_KHZ;
+    }
+
+    deltas.sort_unstable();
+    let median = deltas[deltas.len() / 2];
+    if median >= 13_750 {
+        VF_TURING_PLUS_CLOCK_STEP_KHZ
+    } else {
+        VF_PASCAL_CLOCK_STEP_KHZ
+    }
+}
+
+/// Formata um passo de clock em kHz para exibicao em MHz (`12_500` -> `"12.5"`, `15_000` -> `"15.0"`).
+pub fn format_vf_clock_step_mhz(clock_step_khz: i32) -> String {
+    let step = clock_step_khz.max(1);
+    format!("{:.1}", f64::from(step) / 1000.0)
+}
+
+/// Quantiza um valor em kHz para o multiplo mais proximo de `clock_step_khz`
+/// (ex.: `12_500` em Pascal, `15_000` em Turing/Ampere/Ada), com arredondamento
+/// simetrico half-away-from-zero.
+pub fn quantize_vf_khz(khz: i64, clock_step_khz: i32) -> i64 {
+    let step = i64::from(clock_step_khz.max(1));
     if khz >= 0 {
         ((khz.saturating_add(step / 2)) / step).saturating_mul(step)
     } else {
@@ -147,19 +205,31 @@ pub fn quantize_pascal_khz(khz: i64) -> i64 {
     }
 }
 
-/// Converte uma frequencia alvo em MHz (ex.: `1850.0` ou `1987.5`) para kHz
-/// quantizados no passo Pascal (`12.5 MHz`), rejeitando valores nao-finitos,
-/// nulos, negativos ou fora de faixa razoavel.
-pub fn mhz_to_pascal_khz(freq_mhz: f64) -> Result<u32, VfCurveError> {
+/// Quantiza um valor em kHz para o multiplo mais proximo do passo Pascal
+/// (`12_500 kHz` = `12.5 MHz`), com arredondamento simetrico half-away-from-zero.
+pub fn quantize_pascal_khz(khz: i64) -> i64 {
+    quantize_vf_khz(khz, VF_PASCAL_CLOCK_STEP_KHZ)
+}
+
+/// Converte uma frequencia alvo em MHz para kHz quantizados em `clock_step_khz`,
+/// rejeitando valores nao-finitos, nulos, negativos ou fora de faixa razoavel.
+pub fn mhz_to_vf_khz(freq_mhz: f64, clock_step_khz: i32) -> Result<u32, VfCurveError> {
     if !freq_mhz.is_finite() || freq_mhz <= 0.0 || freq_mhz > 10_000.0 {
         return Err(VfCurveError::InvalidTargetFreq);
     }
     let raw_khz = (freq_mhz * 1000.0).round() as i64;
-    let quantized = quantize_pascal_khz(raw_khz);
+    let quantized = quantize_vf_khz(raw_khz, clock_step_khz);
     if quantized <= 0 {
         return Err(VfCurveError::InvalidTargetFreq);
     }
     u32::try_from(quantized).map_err(|_| VfCurveError::InvalidTargetFreq)
+}
+
+/// Converte uma frequencia alvo em MHz (ex.: `1850.0` ou `1987.5`) para kHz
+/// quantizados no passo Pascal (`12.5 MHz`), rejeitando valores nao-finitos,
+/// nulos, negativos ou fora de faixa razoavel.
+pub fn mhz_to_pascal_khz(freq_mhz: f64) -> Result<u32, VfCurveError> {
+    mhz_to_vf_khz(freq_mhz, VF_PASCAL_CLOCK_STEP_KHZ)
 }
 
 /// Calcula a frequencia efetiva (em kHz) somando `base_freq_khz + offset_khz`
@@ -283,16 +353,36 @@ pub fn normalize_vf_rounding_jitter(
 }
 
 /// Estabiliza um plato V/F achatado na cauda da curva contra drift termico do
-/// GPU Boost 3.0 Pascal (reaplicando perfis salvos ou `boot.toml` em temperatura
-/// diferente). Apenas reduz pontos acima de `min_eff` da cauda (nunca eleva),
-/// preservando o prefixo anterior ao ponto ancora.
+/// GPU Boost usando `VF_PASCAL_CLOCK_STEP_KHZ` (`12.5 MHz`).
 pub fn stabilize_vf_flatline_for_temp_drift(
     current_points: &[VfPoint],
     point_offsets_khz: &BTreeMap<u8, i32>,
 ) -> Option<VfFlatlineStabilization> {
+    stabilize_vf_flatline_for_temp_drift_with_step(
+        current_points,
+        point_offsets_khz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+/// Estabiliza um plato V/F achatado na cauda da curva contra drift termico do
+/// GPU Boost usando `clock_step_khz` da arquitetura (`12_500 kHz` em Pascal,
+/// `15_000 kHz` em Turing/Ampere/Ada/Blackwell). Apenas reduz pontos acima de
+/// `min_eff` da cauda (nunca eleva), preservando a rejeicao de curvas quebradas.
+pub fn stabilize_vf_flatline_for_temp_drift_with_step(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+    clock_step_khz: i32,
+) -> Option<VfFlatlineStabilization> {
     if current_points.len() < VF_THERMAL_FLATLINE_MIN_POINTS {
         return None;
     }
+
+    let step_u32 = u32::try_from(clock_step_khz.max(1)).unwrap_or(12_500);
+    // ~4 bins de drift termico (50 MHz em Pascal 12.5 MHz; 60 MHz em Turing+ 15 MHz)
+    let max_drift_khz = step_u32.saturating_mul(4);
+    // ~1 bin de queda minima no plato (12 MHz em Pascal; 14.5 MHz em Turing+)
+    let min_offset_drop_khz = i64::from(step_u32).saturating_sub(500).max(1);
 
     let mut sorted: Vec<&VfPoint> = current_points.iter().collect();
     sorted.sort_by_key(|p| p.index);
@@ -318,7 +408,7 @@ pub fn stabilize_vf_flatline_for_temp_drift(
         let eff = effective_vf_freq_khz(p.base_freq_khz, off);
         let next_min = min_eff.min(eff);
         let next_max = max_eff.max(eff);
-        if next_max.saturating_sub(next_min) > VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ {
+        if next_max.saturating_sub(next_min) > max_drift_khz {
             break;
         }
         // Somente promove `best_start` quando ha reducao real de offset logo apos,
@@ -337,7 +427,7 @@ pub fn stabilize_vf_flatline_for_temp_drift(
         return None;
     }
     let start_off = *point_offsets_khz.get(&tail[0].index)?;
-    if i64::from(start_off) - i64::from(last_off) < VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ {
+    if i64::from(start_off) - i64::from(last_off) < min_offset_drop_khz {
         return None;
     }
 
@@ -367,12 +457,10 @@ pub fn stabilize_vf_flatline_for_temp_drift(
         }
     }
 
-    // Quando a GPU esta mais quente (drift termico Pascal), a cauda `tail` pode cair
-    // 1..2 bins abaixo dos pontos de prefixo imediatamente anteriores (ex.: idx 44 em 1883 MHz
-    // enquanto idx 45..79 estabilizam em 1870 MHz, embora antes do recorte idx 44 <= idx 45).
-    // Recorta tambem esse prefixo contiguo excedente SOMENTE quando o prefixo ja era
-    // monotonico em relacao ao ponto ancora bruto (`eff <= anchor_raw_eff`) e dentro de
-    // `VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ`, preservando a rejeicao de curvas quebradas abaixo do plato.
+    // Quando a GPU esta mais quente (drift termico), a cauda `tail` pode cair
+    // 1..2 bins abaixo dos pontos de prefixo imediatamente anteriores. Recorta tambem
+    // esse prefixo contiguo excedente SOMENTE quando o prefixo ja era monotonico em
+    // relacao ao ponto ancora bruto (`eff <= anchor_raw_eff`) e dentro de `max_drift_khz`.
     let anchor_raw_off = *point_offsets_khz.get(&tail[0].index)?;
     let anchor_raw_eff = effective_vf_freq_khz(tail[0].base_freq_khz, anchor_raw_off);
     let mut effective_start_index = tail[0].index;
@@ -391,7 +479,7 @@ pub fn stabilize_vf_flatline_for_temp_drift(
             break;
         }
         let trim_khz = eff - cap_khz;
-        if trim_khz > VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ {
+        if trim_khz > max_drift_khz {
             return None;
         }
         let adjusted_off = i64::from(cap_khz) - i64::from(p.base_freq_khz);
@@ -423,17 +511,32 @@ pub fn stabilize_vf_flatline_for_temp_drift(
 
 /// Normaliza jitter de arredondamento sub-1 MHz e, em caso de curva nao
 /// monotonica causada por drift termico em plato V/F achatado, tenta estabilizar
-/// a cauda antes de rejeitar com `NonMonotonicCurve`.
+/// a cauda usando o passo Pascal padrao (`12.5 MHz`).
 pub fn normalize_and_stabilize_vf_offsets(
     current_points: &[VfPoint],
     point_offsets_khz: &BTreeMap<u8, i32>,
 ) -> Result<BTreeMap<u8, i32>, VfCurveError> {
+    normalize_and_stabilize_vf_offsets_with_step(
+        current_points,
+        point_offsets_khz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+/// Variante parametrizada por `clock_step_khz` (`12_500 kHz` Pascal, `15_000 kHz` Turing+).
+pub fn normalize_and_stabilize_vf_offsets_with_step(
+    current_points: &[VfPoint],
+    point_offsets_khz: &BTreeMap<u8, i32>,
+    clock_step_khz: i32,
+) -> Result<BTreeMap<u8, i32>, VfCurveError> {
     match normalize_vf_rounding_jitter(current_points, point_offsets_khz, true) {
         Ok(offsets) => Ok(offsets),
         Err(err @ VfCurveError::NonMonotonicCurve { .. }) => {
-            if let Some(stabilized) =
-                stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)
-            {
+            if let Some(stabilized) = stabilize_vf_flatline_for_temp_drift_with_step(
+                current_points,
+                point_offsets_khz,
+                clock_step_khz,
+            ) {
                 normalize_vf_rounding_jitter(current_points, &stabilized.offsets, true)
             } else {
                 Err(err)
@@ -593,6 +696,23 @@ pub fn incorporate_global_core_offset(
     current_mode: CoreMode,
     global_core_offset_mhz: i32,
 ) -> Result<(BTreeMap<u8, i32>, i32), VfCurveError> {
+    incorporate_global_core_offset_with_step(
+        points,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+/// Variante parametrizada por `clock_step_khz` (`12_500 kHz` Pascal, `15_000 kHz` Turing+).
+pub fn incorporate_global_core_offset_with_step(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    clock_step_khz: i32,
+) -> Result<(BTreeMap<u8, i32>, i32), VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
     validate_vf_point_offsets(existing_offsets_khz)?;
 
@@ -616,7 +736,7 @@ pub fn incorporate_global_core_offset(
     }
 
     let raw_global_khz = i64::from(global_core_offset_mhz).saturating_mul(1_000);
-    let quantized_global_khz = quantize_pascal_khz(raw_global_khz);
+    let quantized_global_khz = quantize_vf_khz(raw_global_khz, clock_step_khz);
     if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
         .contains(&quantized_global_khz)
     {
@@ -662,17 +782,50 @@ pub fn flatten_from(
     v_cap_mv: u32,
     f_cap_khz: Option<u32>,
 ) -> Result<VfFlattenResult, VfCurveError> {
+    flatten_from_with_step(
+        points,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        v_cap_mv,
+        f_cap_khz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+struct FlattenContext<'a> {
+    points: &'a [VfPoint],
+    sorted: &'a [&'a VfPoint],
+    anchor_pos: usize,
+    existing_offsets_khz: &'a BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    f_cap_khz: Option<u32>,
+    clock_step_khz: i32,
+}
+
+/// Variante de `flatten_from` parametrizada por `clock_step_khz`.
+pub fn flatten_from_with_step(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    v_cap_mv: u32,
+    f_cap_khz: Option<u32>,
+    clock_step_khz: i32,
+) -> Result<VfFlattenResult, VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
     let anchor_pos = resolve_anchor_position(&sorted, v_cap_mv)?;
-    flatten_from_anchor_pos(
+    flatten_from_anchor_pos(FlattenContext {
         points,
-        &sorted,
+        sorted: &sorted,
         anchor_pos,
         existing_offsets_khz,
         current_mode,
         global_core_offset_mhz,
         f_cap_khz,
-    )
+        clock_step_khz,
+    })
 }
 
 /// Achatamento generico da curva V/F a partir de `v_cap_uv` (em microvolts),
@@ -685,17 +838,39 @@ pub fn flatten_from_uv(
     v_cap_uv: u32,
     f_cap_khz: Option<u32>,
 ) -> Result<VfFlattenResult, VfCurveError> {
+    flatten_from_uv_with_step(
+        points,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        v_cap_uv,
+        f_cap_khz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+/// Variante de `flatten_from_uv` parametrizada por `clock_step_khz`.
+pub fn flatten_from_uv_with_step(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    v_cap_uv: u32,
+    f_cap_khz: Option<u32>,
+    clock_step_khz: i32,
+) -> Result<VfFlattenResult, VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
     let anchor_pos = resolve_anchor_position_uv(&sorted, v_cap_uv)?;
-    flatten_from_anchor_pos(
+    flatten_from_anchor_pos(FlattenContext {
         points,
-        &sorted,
+        sorted: &sorted,
         anchor_pos,
         existing_offsets_khz,
         current_mode,
         global_core_offset_mhz,
         f_cap_khz,
-    )
+        clock_step_khz,
+    })
 }
 
 /// Achatamento generico da curva V/F usando a identidade exata do ponto ancora
@@ -709,36 +884,62 @@ pub fn flatten_from_anchor(
     anchor_index: u8,
     f_cap_khz: Option<u32>,
 ) -> Result<VfFlattenResult, VfCurveError> {
+    flatten_from_anchor_with_step(
+        points,
+        existing_offsets_khz,
+        current_mode,
+        global_core_offset_mhz,
+        anchor_index,
+        f_cap_khz,
+        VF_PASCAL_CLOCK_STEP_KHZ,
+    )
+}
+
+/// Variante de `flatten_from_anchor` parametrizada por `clock_step_khz`.
+pub fn flatten_from_anchor_with_step(
+    points: &[VfPoint],
+    existing_offsets_khz: &BTreeMap<u8, i32>,
+    current_mode: CoreMode,
+    global_core_offset_mhz: i32,
+    anchor_index: u8,
+    f_cap_khz: Option<u32>,
+    clock_step_khz: i32,
+) -> Result<VfFlattenResult, VfCurveError> {
     let sorted = sorted_points_by_index(points)?;
     let anchor_pos = resolve_anchor_position_by_index(&sorted, anchor_index)?;
-    flatten_from_anchor_pos(
+    flatten_from_anchor_pos(FlattenContext {
         points,
-        &sorted,
+        sorted: &sorted,
         anchor_pos,
         existing_offsets_khz,
         current_mode,
         global_core_offset_mhz,
         f_cap_khz,
-    )
+        clock_step_khz,
+    })
 }
 
-fn flatten_from_anchor_pos(
-    points: &[VfPoint],
-    sorted: &[&VfPoint],
-    anchor_pos: usize,
-    existing_offsets_khz: &BTreeMap<u8, i32>,
-    current_mode: CoreMode,
-    global_core_offset_mhz: i32,
-    f_cap_khz: Option<u32>,
-) -> Result<VfFlattenResult, VfCurveError> {
-    let anchor = sorted[anchor_pos];
-
-    let (mut working_offsets, incorporated_global_offset_khz) = incorporate_global_core_offset(
+fn flatten_from_anchor_pos(ctx: FlattenContext<'_>) -> Result<VfFlattenResult, VfCurveError> {
+    let FlattenContext {
         points,
+        sorted,
+        anchor_pos,
         existing_offsets_khz,
         current_mode,
         global_core_offset_mhz,
-    )?;
+        f_cap_khz,
+        clock_step_khz,
+    } = ctx;
+    let anchor = sorted[anchor_pos];
+
+    let (mut working_offsets, incorporated_global_offset_khz) =
+        incorporate_global_core_offset_with_step(
+            points,
+            existing_offsets_khz,
+            current_mode,
+            global_core_offset_mhz,
+            clock_step_khz,
+        )?;
 
     // 1. Valida prefixo estritamente abaixo da ancora preservando offsets efetivos
     //    e aplicando apenas snap de jitter sub-1 MHz consistente com o daemon.
@@ -773,7 +974,7 @@ fn flatten_from_anchor_pos(
     let mut cap_khz = match f_cap_khz {
         Some(0) => return Err(VfCurveError::InvalidTargetFreq),
         Some(raw_khz) => {
-            let quantized = quantize_pascal_khz(i64::from(raw_khz));
+            let quantized = quantize_vf_khz(i64::from(raw_khz), clock_step_khz);
             if quantized <= 0 {
                 return Err(VfCurveError::InvalidTargetFreq);
             }
@@ -831,7 +1032,8 @@ fn flatten_from_anchor_pos(
     }
 
     // 4. Autoverificacao usando a mesma regra canonica de normalizacao do daemon.
-    let validated_offsets = normalize_and_stabilize_vf_offsets(points, &result_offsets)?;
+    let validated_offsets =
+        normalize_and_stabilize_vf_offsets_with_step(points, &result_offsets, clock_step_khz)?;
 
     Ok(VfFlattenResult {
         point_offsets_khz: validated_offsets,
@@ -1502,5 +1704,117 @@ mod tests {
                 pt.index
             );
         }
+    }
+
+    fn sample_turing_ada_curve() -> Vec<VfPoint> {
+        // Curva sintetica Turing/Ampere/Ada (divisor 1x, bins de 15.0 MHz = 15_000 kHz)
+        (0u8..12)
+            .map(|idx| {
+                let base = 1_800_000 + u32::from(idx) * 15_000;
+                VfPoint {
+                    index: idx,
+                    voltage_uv: 800_000 + u32::from(idx) * 25_000,
+                    base_freq_khz: base,
+                    offset_khz: 0,
+                    effective_freq_khz: base,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn architecture_aware_step_quantizes_and_infers_pascal_12_5mhz_and_turing_15mhz() {
+        assert_eq!(vf_clock_step_for_divisor(2), VF_PASCAL_CLOCK_STEP_KHZ);
+        assert_eq!(vf_clock_step_for_divisor(1), VF_TURING_PLUS_CLOCK_STEP_KHZ);
+        assert_eq!(format_vf_clock_step_mhz(12_500), "12.5");
+        assert_eq!(format_vf_clock_step_mhz(15_000), "15.0");
+
+        // Quantizacao em 15 MHz (Turing/Ampere/Ada)
+        assert_eq!(quantize_vf_khz(150_000, 15_000), 150_000);
+        assert_eq!(quantize_vf_khz(140_000, 15_000), 135_000);
+        assert_eq!(quantize_vf_khz(-140_000, 15_000), -135_000);
+        assert_eq!(quantize_vf_khz(7_500, 15_000), 15_000);
+        assert_eq!(quantize_vf_khz(-7_500, 15_000), -15_000);
+        assert_eq!(mhz_to_vf_khz(2_505.0, 15_000).unwrap(), 2_505_000);
+        assert_eq!(mhz_to_vf_khz(2_510.0, 15_000).unwrap(), 2_505_000);
+        assert_eq!(mhz_to_vf_khz(2_513.0, 15_000).unwrap(), 2_520_000);
+
+        // Inferencia por divisor explicito e por mediana dos bins da curva
+        let turing = sample_turing_ada_curve();
+        assert_eq!(infer_vf_clock_step_khz(&turing, Some(1)), 15_000);
+        assert_eq!(infer_vf_clock_step_khz(&turing, None), 15_000);
+
+        let pascal_12_5: Vec<VfPoint> = (0u8..10)
+            .map(|idx| {
+                let base = 1_500_000 + u32::from(idx) * 12_500;
+                VfPoint {
+                    index: idx,
+                    voltage_uv: 800_000 + u32::from(idx) * 12_500,
+                    base_freq_khz: base,
+                    offset_khz: 0,
+                    effective_freq_khz: base,
+                }
+            })
+            .collect();
+        assert_eq!(infer_vf_clock_step_khz(&pascal_12_5, Some(2)), 12_500);
+        assert_eq!(infer_vf_clock_step_khz(&pascal_12_5, None), 12_500);
+
+        // Flatten em curva 15 MHz incorpora +100 MHz -> +105 MHz (multiplo de 15 MHz) e nivela plato em 2010 MHz
+        let res = flatten_from_with_step(
+            &turing,
+            &BTreeMap::new(),
+            CoreMode::NvmlOffset,
+            100,
+            900,
+            Some(2_012_000),
+            VF_TURING_PLUS_CLOCK_STEP_KHZ,
+        )
+        .unwrap();
+        assert_eq!(res.incorporated_global_offset_khz, 105_000);
+        assert_eq!(res.cap_freq_khz, 2_010_000);
+        assert_eq!(res.anchor_index, 4);
+        assert_eq!(res.point_offsets_khz[&0], 105_000);
+        assert_eq!(
+            effective_vf_freq_khz(turing[11].base_freq_khz, res.point_offsets_khz[&11]),
+            2_010_000
+        );
+    }
+
+    #[test]
+    fn stabilize_vf_flatline_with_15mhz_step_accepts_60mhz_4bin_drift_rejected_by_pascal() {
+        let turing = sample_turing_ada_curve();
+        // Plato achatado nos pontos 5..=11 onde o ponto final sofreu drift de 60 MHz (4 bins de 15 MHz)
+        let mut offsets = BTreeMap::new();
+        for p in &turing[..5] {
+            offsets.insert(p.index, 0);
+        }
+        // Plato alvo nominal 2_040_000 kHz em 5..=10, e ponto 11 caiu 60 MHz (1_980_000 kHz)
+        for p in &turing[5..11] {
+            offsets.insert(p.index, 2_040_000i32 - p.base_freq_khz as i32);
+        }
+        offsets.insert(11, 1_980_000i32 - turing[11].base_freq_khz as i32);
+
+        // Passo Pascal (12.5 MHz -> max drift 50 MHz) rejeita 60 MHz de amplitude
+        assert!(stabilize_vf_flatline_for_temp_drift_with_step(
+            &turing,
+            &offsets,
+            VF_PASCAL_CLOCK_STEP_KHZ
+        )
+        .is_none());
+
+        // Passo Turing+ (15.0 MHz -> max drift 60 MHz) estabiliza o plato com sucesso
+        let stab = stabilize_vf_flatline_for_temp_drift_with_step(
+            &turing,
+            &offsets,
+            VF_TURING_PLUS_CLOCK_STEP_KHZ,
+        )
+        .expect("passo 15 MHz deve estabilizar drift de 4 bins (60 MHz)");
+        assert_eq!(stab.cap_khz, 1_980_000);
+        assert!(normalize_and_stabilize_vf_offsets_with_step(
+            &turing,
+            &offsets,
+            VF_TURING_PLUS_CLOCK_STEP_KHZ
+        )
+        .is_ok());
     }
 }

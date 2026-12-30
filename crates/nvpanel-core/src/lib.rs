@@ -28,13 +28,19 @@ pub use recovery::{
 };
 pub use vf::{
     effective_vf_freq_khz, find_vf_anchor_point, find_vf_anchor_point_uv, flatten_from,
-    flatten_from_anchor, flatten_from_uv, format_vf_voltage_mv, incorporate_global_core_offset,
-    mhz_to_pascal_khz, normalize_and_stabilize_vf_offsets, normalize_vf_rounding_jitter,
-    quantize_pascal_khz, reachable_vf_cap_range_for_anchor_khz, reachable_vf_cap_range_khz,
-    stabilize_vf_flatline_for_temp_drift, validate_vf_point_offsets, VfCurveError,
-    VfFlatlineStabilization, VfFlattenResult, VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ,
-    VF_POINT_OFFSET_MIN_KHZ, VF_ROUNDING_SNAP_MAX_KHZ, VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ,
+    flatten_from_anchor, flatten_from_anchor_with_step, flatten_from_uv, flatten_from_uv_with_step,
+    flatten_from_with_step, format_vf_clock_step_mhz, format_vf_voltage_mv,
+    incorporate_global_core_offset, incorporate_global_core_offset_with_step,
+    infer_vf_clock_step_khz, mhz_to_pascal_khz, mhz_to_vf_khz, normalize_and_stabilize_vf_offsets,
+    normalize_and_stabilize_vf_offsets_with_step, normalize_vf_rounding_jitter,
+    quantize_pascal_khz, quantize_vf_khz, reachable_vf_cap_range_for_anchor_khz,
+    reachable_vf_cap_range_khz, stabilize_vf_flatline_for_temp_drift,
+    stabilize_vf_flatline_for_temp_drift_with_step, validate_vf_point_offsets,
+    vf_clock_step_for_divisor, VfCurveError, VfFlatlineStabilization, VfFlattenResult,
+    VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
+    VF_ROUNDING_SNAP_MAX_KHZ, VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ,
     VF_THERMAL_FLATLINE_MIN_OFFSET_DROP_KHZ, VF_THERMAL_FLATLINE_MIN_POINTS,
+    VF_TURING_PLUS_CLOCK_STEP_KHZ,
 };
 
 pub mod dbus {
