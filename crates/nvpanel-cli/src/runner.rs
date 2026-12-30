@@ -7,7 +7,9 @@ use nvpanel_core::GpuProfile;
 use std::future::Future;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
-use tokio::process::Command;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
@@ -92,6 +94,109 @@ where
     exec_result
 }
 
+/// Executa o ciclo completo `acquire -> apply_vibrance -> spawn/wait -> restore_vibrance -> release`.
+/// Garante que `apply_vibrance` nunca e chamado se `acquire` falhar e que tanto o
+/// Digital Vibrance quanto o lease sejam sempre restaurados em erro ou encerramento por sinal.
+pub async fn run_with_lease_and_vibrance_lifecycle<
+    FAcquire,
+    FutAcquire,
+    FApplyVibrance,
+    FutApplyVibrance,
+    FSpawnWait,
+    FutSpawnWait,
+    FRestoreVibrance,
+    FutRestoreVibrance,
+    FRelease,
+    FutRelease,
+>(
+    profile_name: &str,
+    pid: u32,
+    acquire: FAcquire,
+    apply_vibrance: FApplyVibrance,
+    spawn_and_wait: FSpawnWait,
+    restore_vibrance: FRestoreVibrance,
+    release: FRelease,
+) -> Result<i32>
+where
+    FAcquire: FnOnce(&str, u32) -> FutAcquire,
+    FutAcquire: Future<Output = Result<String>>,
+    FApplyVibrance: FnOnce() -> FutApplyVibrance,
+    FutApplyVibrance: Future<Output = Vec<(String, i32)>>,
+    FSpawnWait: FnOnce() -> FutSpawnWait,
+    FutSpawnWait: Future<Output = Result<i32>>,
+    FRestoreVibrance: FnOnce(Vec<(String, i32)>) -> FutRestoreVibrance,
+    FutRestoreVibrance: Future<Output = ()>,
+    FRelease: FnOnce(String) -> FutRelease,
+    FutRelease: Future<Output = Result<()>>,
+{
+    let lease_id = acquire(profile_name, pid).await?;
+    let saved_vibrance = apply_vibrance().await;
+    let exec_result = spawn_and_wait().await;
+
+    if !saved_vibrance.is_empty() {
+        restore_vibrance(saved_vibrance).await;
+    }
+
+    if let Err(release_err) = release(lease_id.clone()).await {
+        eprintln!("nvpanel-run: aviso ao liberar lease '{lease_id}': {release_err}");
+    }
+
+    exec_result
+}
+
+const CHILD_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn wait_child_until_exit_or_signal<F>(
+    child: &mut Child,
+    program: &str,
+    interrupt_signal: F,
+) -> Result<i32>
+where
+    F: Future<Output = i32>,
+{
+    tokio::pin!(interrupt_signal);
+    tokio::select! {
+        wait_res = child.wait() => {
+            let status = wait_res.with_context(|| {
+                format!("falha ao aguardar encerramento do comando '{program}'")
+            })?;
+            let exit_code = status
+                .code()
+                .or_else(|| status.signal().map(|sig| 128 + sig))
+                .unwrap_or(1);
+            Ok(exit_code)
+        }
+        sig_code = &mut interrupt_signal => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(CHILD_KILL_WAIT_TIMEOUT, child.wait()).await;
+            Ok(sig_code)
+        }
+    }
+}
+
+async fn wait_termination_signal() -> i32 {
+    let sigint = signal(SignalKind::interrupt()).ok();
+    let sigterm = signal(SignalKind::terminate()).ok();
+
+    match (sigint, sigterm) {
+        (Some(mut si), Some(mut st)) => {
+            tokio::select! {
+                _ = si.recv() => 130,
+                _ = st.recv() => 143,
+            }
+        }
+        (Some(mut si), None) => {
+            let _ = si.recv().await;
+            130
+        }
+        (None, Some(mut st)) => {
+            let _ = st.recv().await;
+            143
+        }
+        (None, None) => std::future::pending::<i32>().await,
+    }
+}
+
 /// Constroi o comando final aplicando `gamescope` (quando habilitado no perfil)
 /// e devolve `(executavel, args_finais)`.
 pub fn build_command_invocation(
@@ -137,17 +242,12 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
     };
     let (program, program_args) = build_command_invocation(args, profile.as_ref())?;
 
-    let saved_vibrance: Vec<(String, i32)> = if let Some(ref prof) = profile {
-        if prof.has_vibrance_override {
-            apply_vibrance_override(prof.vibrance_override).await
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+    let vibrance_target = profile
+        .as_ref()
+        .filter(|p| p.has_vibrance_override)
+        .map(|p| p.vibrance_override);
 
-    let result = run_with_lease_lifecycle(
+    run_with_lease_and_vibrance_lifecycle(
         &args.profile_name,
         caller_pid,
         |profile_name, pid| {
@@ -168,6 +268,12 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
                 Ok(info.lease_id)
             }
         },
+        || async move {
+            match vibrance_target {
+                Some(target) => apply_vibrance_override(target).await,
+                None => Vec::new(),
+            }
+        },
         || async {
             let mut cmd = Command::new(&program);
             cmd.args(&program_args)
@@ -183,15 +289,10 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
                 .spawn()
                 .with_context(|| format!("falha ao iniciar comando '{program}'"))?;
 
-            let status = child.wait().await.with_context(|| {
-                format!("falha ao aguardar encerramento do comando '{program}'")
-            })?;
-
-            let exit_code = status
-                .code()
-                .or_else(|| status.signal().map(|sig| 128 + sig))
-                .unwrap_or(1);
-            Ok(exit_code)
+            wait_child_until_exit_or_signal(&mut child, &program, wait_termination_signal()).await
+        },
+        |saved_vibrance| async move {
+            restore_vibrance_override(&saved_vibrance).await;
         },
         |lease_id| {
             let proxy = proxy.clone();
@@ -207,13 +308,7 @@ pub async fn execute_with_lease(args: &RunArgs) -> Result<i32> {
             }
         },
     )
-    .await;
-
-    if !saved_vibrance.is_empty() {
-        restore_vibrance_override(&saved_vibrance).await;
-    }
-
-    result
+    .await
 }
 
 async fn apply_vibrance_override(target_vibrance: i32) -> Vec<(String, i32)> {
@@ -429,5 +524,165 @@ mod tests {
                 "180", "--", "vkcube", "--width", "800"
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn lease_and_vibrance_lifecycle_applies_vibrance_only_after_acquire_and_always_restores()
+    {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Fluxo normal: acquire -> apply_vibrance -> spawn -> restore_vibrance -> release
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let e1 = Arc::clone(&events);
+        let e2 = Arc::clone(&events);
+        let e3 = Arc::clone(&events);
+        let e4 = Arc::clone(&events);
+        let e5 = Arc::clone(&events);
+
+        let code = run_with_lease_and_vibrance_lifecycle(
+            "gaming",
+            1234,
+            |_, _| async move {
+                e1.lock().unwrap().push("acquire");
+                Ok(String::from("lease-v1"))
+            },
+            || async move {
+                e2.lock().unwrap().push("apply_vibrance");
+                vec![(String::from("DP-1"), 0)]
+            },
+            || async move {
+                e3.lock().unwrap().push("spawn_wait");
+                Ok(0)
+            },
+            |saved| async move {
+                assert_eq!(saved, vec![(String::from("DP-1"), 0)]);
+                e4.lock().unwrap().push("restore_vibrance");
+            },
+            |id| async move {
+                assert_eq!(id, "lease-v1");
+                e5.lock().unwrap().push("release");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "acquire",
+                "apply_vibrance",
+                "spawn_wait",
+                "restore_vibrance",
+                "release"
+            ]
+        );
+
+        // 2. Falha no acquire: vibrance nunca e mutado nem restaurado
+        let denied_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let d1 = Arc::clone(&denied_events);
+        let d2 = Arc::clone(&denied_events);
+        let d3 = Arc::clone(&denied_events);
+        let d4 = Arc::clone(&denied_events);
+        let d5 = Arc::clone(&denied_events);
+
+        assert!(run_with_lease_and_vibrance_lifecycle(
+            "denied",
+            1234,
+            |_, _| async move {
+                d1.lock().unwrap().push("acquire_err");
+                bail!("Polkit negado")
+            },
+            || async move {
+                d2.lock().unwrap().push("apply_vibrance");
+                vec![(String::from("DP-1"), 0)]
+            },
+            || async move {
+                d3.lock().unwrap().push("spawn_wait");
+                Ok(0)
+            },
+            |_| async move {
+                d4.lock().unwrap().push("restore_vibrance");
+            },
+            |_| async move {
+                d5.lock().unwrap().push("release");
+                Ok(())
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(*denied_events.lock().unwrap(), vec!["acquire_err"]);
+
+        // 3. Falha no spawn: vibrance e restaurado e lease e liberado
+        let spawn_err_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let s1 = Arc::clone(&spawn_err_events);
+        let s2 = Arc::clone(&spawn_err_events);
+        let s3 = Arc::clone(&spawn_err_events);
+        let s4 = Arc::clone(&spawn_err_events);
+        let s5 = Arc::clone(&spawn_err_events);
+
+        assert!(run_with_lease_and_vibrance_lifecycle(
+            "gaming",
+            1234,
+            |_, _| async move {
+                s1.lock().unwrap().push("acquire");
+                Ok(String::from("lease-v2"))
+            },
+            || async move {
+                s2.lock().unwrap().push("apply_vibrance");
+                vec![(String::from("DP-1"), 256)]
+            },
+            || async move {
+                s3.lock().unwrap().push("spawn_err");
+                bail!("comando inexistente")
+            },
+            |saved| async move {
+                assert_eq!(saved, vec![(String::from("DP-1"), 256)]);
+                s4.lock().unwrap().push("restore_vibrance");
+            },
+            |_| async move {
+                s5.lock().unwrap().push("release");
+                Ok(())
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            *spawn_err_events.lock().unwrap(),
+            vec![
+                "acquire",
+                "apply_vibrance",
+                "spawn_err",
+                "restore_vibrance",
+                "release"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_child_until_exit_or_signal_kills_child_and_returns_signal_code() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep deve estar disponivel no ambiente POSIX");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<i32>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(143);
+        });
+
+        let code =
+            wait_child_until_exit_or_signal(
+                &mut child,
+                "sleep",
+                async move { rx.await.unwrap_or(143) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(code, 143);
     }
 }
