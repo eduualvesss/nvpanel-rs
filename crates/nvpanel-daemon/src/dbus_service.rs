@@ -39,6 +39,7 @@ const SYSFS_DRM_MODESET_PATH: &str = "/sys/module/nvidia_drm/parameters/modeset"
 const SYSFS_DRM_FBDEV_PATH: &str = "/sys/module/nvidia_drm/parameters/fbdev";
 const NVKMS_DEVICE_PATH: &str = "/dev/nvidia-modeset";
 pub const DEFAULT_READ_CACHE_TTL: Duration = Duration::from_millis(250);
+pub const AUTO_SWITCH_LEASE_OWNER: &str = "org.nvpanel.AutoSwitch";
 
 #[derive(Default)]
 struct ReadCache {
@@ -125,6 +126,41 @@ impl DaemonState {
             Ok(g) => g.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    pub fn is_safe_mode_active(&self) -> bool {
+        self.safe_mode_snapshot().0
+    }
+
+    /// Lista pares `(profile_name, process_name)` de perfis salvos no `ProfileStore`
+    /// com `auto_switch == true` e `process_name` nao vazio. Deve ser chamado fora de
+    /// threads async bloqueantes (via `spawn_blocking`).
+    pub fn list_auto_switch_rules(&self) -> Vec<(String, String)> {
+        let names = match self.profiles.list() {
+            Ok(n) => n,
+            Err(err) => {
+                warn!("falha ao listar perfis para auto_switch: {err}");
+                return Vec::new();
+            }
+        };
+        let mut rules = Vec::new();
+        for name in names {
+            match self.profiles.load(&name) {
+                Ok(profile) => {
+                    let proc_name = profile.process_name.trim();
+                    if profile.auto_switch && !proc_name.is_empty() {
+                        rules.push((profile.name, proc_name.to_owned()));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        profile = %name,
+                        "ignorando perfil invalido ao carregar regras auto_switch: {err}"
+                    );
+                }
+            }
+        }
+        rules
     }
 
     fn handle_hw_error(&self, context: &str, err: HwError) -> fdo::Error {
@@ -542,14 +578,52 @@ impl DaemonState {
         pid: u32,
     ) -> fdo::Result<LeaseInfo> {
         self.authorize(sender, ACTION_ACQUIRE_LEASE).await?;
+        self.acquire_lease_verified(sender, profile_name, pid, false)
+            .await
+    }
 
+    /// Adquire um lease interno para o watcher `auto_switch` usando exclusivamente
+    /// perfis salvos no `ProfileStore` do daemon. Rejeita em modo seguro, revalida
+    /// `auto_switch == true`, limites da VBIOS e aplica com rollback atomico.
+    pub async fn acquire_auto_switch_lease(
+        &self,
+        profile_name: &str,
+        pid: u32,
+    ) -> fdo::Result<LeaseInfo> {
+        if self.is_safe_mode_active() {
+            return Err(fdo::Error::Failed(String::from(
+                "auto_switch bloqueado enquanto modo seguro esta ativo",
+            )));
+        }
+        self.acquire_lease_verified(AUTO_SWITCH_LEASE_OWNER, profile_name, pid, true)
+            .await
+    }
+
+    async fn acquire_lease_verified(
+        &self,
+        owner: &str,
+        profile_name: &str,
+        pid: u32,
+        require_auto_switch: bool,
+    ) -> fdo::Result<LeaseInfo> {
         let profile = self
             .profiles
             .load(profile_name)
             .map_err(profile_err_to_fdo)?;
+        if require_auto_switch && (!profile.auto_switch || profile.process_name.trim().is_empty()) {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "perfil '{}' nao possui auto_switch ativo com process_name valido",
+                profile.name
+            )));
+        }
         validate_profile_before_apply(&profile)?;
 
         let _guard = self.apply_lock.lock().await;
+        if require_auto_switch && self.is_safe_mode_active() {
+            return Err(fdo::Error::Failed(String::from(
+                "auto_switch bloqueado enquanto modo seguro esta ativo",
+            )));
+        }
 
         // Re-valida o perfil carregado contra os limites atuais da VBIOS no momento
         // da aquisicao do lease, antes de empilhar ou mutar hardware.
@@ -567,7 +641,7 @@ impl DaemonState {
         let (lease_info, effective_profile) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             let (info, effective) = mgr
-                .acquire(sender, profile, pid, now_secs)
+                .acquire(owner, profile, pid, now_secs)
                 .map_err(lease_err_to_fdo)?;
             (info, effective.clone())
         };
@@ -624,7 +698,7 @@ impl DaemonState {
         self.log_event(
             "IPC",
             format!(
-                "AcquireLease id={} profile='{}' pid={pid}",
+                "AcquireLease id={} profile='{}' pid={pid} owner={owner}",
                 lease_info.lease_id, lease_info.profile_name
             ),
         );
@@ -633,11 +707,38 @@ impl DaemonState {
 
     pub async fn release_lease_as(&self, sender: &str, lease_id: &str) -> fdo::Result<()> {
         self.authorize(sender, ACTION_ACQUIRE_LEASE).await?;
+        let _ = self.release_lease_verified(sender, lease_id, false).await?;
+        Ok(())
+    }
 
+    /// Libera um lease interno adquirido pelo watcher `auto_switch` com rollback atomico.
+    /// Retorna `Ok(true)` se o lease existia e foi liberado, ou `Ok(false)` se ja havia sido removido.
+    pub async fn release_auto_switch_lease(&self, lease_id: &str) -> fdo::Result<bool> {
+        self.release_lease_verified(AUTO_SWITCH_LEASE_OWNER, lease_id, true)
+            .await
+    }
+
+    /// Libera todos os leases internos de `auto_switch` (ex.: no encerramento do daemon)
+    /// e restaura o perfil subjacente se o topo da pilha mudou.
+    pub async fn release_all_auto_switch_leases(&self) {
+        self.handle_name_owner_changed(AUTO_SWITCH_LEASE_OWNER, "")
+            .await;
+    }
+
+    async fn release_lease_verified(
+        &self,
+        owner: &str,
+        lease_id: &str,
+        ignore_not_found: bool,
+    ) -> fdo::Result<bool> {
         let _guard = self.apply_lock.lock().await;
         let (removed, next_profile) = {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
-            mgr.take_by_id(lease_id, sender).map_err(lease_err_to_fdo)?
+            match mgr.take_by_id(lease_id, owner) {
+                Ok(pair) => pair,
+                Err(LeaseError::NotFound(_)) if ignore_not_found => return Ok(false),
+                Err(err) => return Err(lease_err_to_fdo(err)),
+            }
         };
 
         if let Some(profile) = next_profile {
@@ -659,7 +760,7 @@ impl DaemonState {
 
         self.invalidate_read_cache();
         self.log_event("IPC", format!("ReleaseLease id={lease_id} liberado"));
-        Ok(())
+        Ok(true)
     }
 
     /// Reaplica o perfil efetivo atual apos retorno da suspensao (`PrepareForSleep(false)`),
