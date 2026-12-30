@@ -215,3 +215,79 @@ fn run_bin_help_and_invalid_args() {
     assert!(err.contains("Uso: nvpanel-run --profile"));
     assert_no_forbidden_chars(&err, "nvpanel-run sem comando stderr");
 }
+
+#[test]
+fn cli_bin_profiles_validate_works_offline_for_valid_and_invalid_files() {
+    let bin = resolve_workspace_bin("nvpanel-cli");
+    let dir = std::env::temp_dir().join(format!(
+        "nvpanel-cli-subproc-validate-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Valid profile must exit 0 even with an unreachable D-Bus system bus.
+    let valid_path = dir.join("valid.toml");
+    let mut prof = nvpanel_core::GpuProfile::stock_default();
+    prof.name = String::from("offline_ok");
+    prof.power_limit_mw = 120_000;
+    prof.core.offset_mhz = 50;
+    std::fs::write(&valid_path, prof.to_toml_string().unwrap()).unwrap();
+
+    let ok_out = Command::new(&bin)
+        .args(["profiles", "validate"])
+        .arg(&valid_path)
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/nonexistent-nvpanel-offline-test-bus",
+        )
+        .output()
+        .expect("failed to run nvpanel-cli profiles validate");
+    assert_eq!(ok_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(stdout.contains("Profile valid:"));
+    assert!(stdout.contains("offline_ok"));
+    assert!(stderr.is_empty());
+    assert_no_forbidden_chars(&stdout, "profiles validate valid stdout");
+
+    // Syntax-invalid TOML must exit non-zero with diagnostic in stderr.
+    let syntax_path = dir.join("broken.toml");
+    std::fs::write(&syntax_path, "name = [invalid toml").unwrap();
+    let bad_syntax = Command::new(&bin)
+        .args(["profiles", "validate"])
+        .arg(&syntax_path)
+        .output()
+        .expect("failed to run nvpanel-cli profiles validate on broken toml");
+    assert_ne!(bad_syntax.status.code(), Some(0));
+    let syntax_err = String::from_utf8_lossy(&bad_syntax.stderr);
+    assert!(syntax_err.contains("invalid profile"));
+    assert_no_forbidden_chars(&syntax_err, "profiles validate broken toml stderr");
+
+    // Forbidden env_3d key must exit non-zero with CoreError diagnostic.
+    let forbidden_path = dir.join("forbidden_env.toml");
+    let mut bad_prof = prof.clone();
+    bad_prof
+        .env_3d
+        .insert(String::from("LD_PRELOAD"), String::from("/tmp/evil.so"));
+    std::fs::write(&forbidden_path, bad_prof.to_toml_string().unwrap()).unwrap();
+    let bad_env = Command::new(&bin)
+        .args(["profiles", "validate"])
+        .arg(&forbidden_path)
+        .output()
+        .expect("failed to run nvpanel-cli profiles validate on forbidden env_3d");
+    assert_ne!(bad_env.status.code(), Some(0));
+    let env_err = String::from_utf8_lossy(&bad_env.stderr);
+    assert!(env_err.contains("LD_PRELOAD"));
+    assert_no_forbidden_chars(&env_err, "profiles validate forbidden env stderr");
+
+    // Missing path argument must exit non-zero with usage.
+    let missing_arg = Command::new(&bin)
+        .args(["profiles", "validate"])
+        .output()
+        .expect("failed to run nvpanel-cli profiles validate without path");
+    assert_ne!(missing_arg.status.code(), Some(0));
+    let missing_err = String::from_utf8_lossy(&missing_arg.stderr);
+    assert!(missing_err.contains("usage: nvpanel-cli profiles validate"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
