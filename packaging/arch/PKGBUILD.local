@@ -27,14 +27,32 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-  cargo build --release --no-default-features --workspace
+  cargo build --release --locked --no-default-features --workspace
 
-  # Garantia de seguranca: binario de producao nunca pode conter test-backend.
-  if command -v strings >/dev/null 2>&1; then
-    if strings "$CARGO_TARGET_DIR/release/nvpanel-daemon" | grep -Eq 'NVPANEL_TEST_BACKEND_ACTIVE|FaultInjectingBackend'; then
-      echo "Erro: nvpanel-daemon de producao contem simbolos de test-backend." >&2
+  # Garantia de seguranca fail-closed: binario de producao nunca pode conter test-backend.
+  local daemon_bin="$CARGO_TARGET_DIR/release/nvpanel-daemon"
+  local pattern='NVPANEL_TEST_BACKEND_ACTIVE|FaultInjectingBackend'
+  local checked=0
+
+  if command -v nm >/dev/null 2>&1; then
+    checked=1
+    if nm --defined-only "$daemon_bin" 2>/dev/null | grep -Eq "$pattern"; then
+      echo "Erro: nvpanel-daemon de producao contem simbolos de test-backend (via nm)." >&2
       return 1
     fi
+  fi
+
+  if command -v strings >/dev/null 2>&1; then
+    checked=1
+    if strings "$daemon_bin" | grep -Eq "$pattern"; then
+      echo "Erro: nvpanel-daemon de producao contem strings de test-backend (via strings)." >&2
+      return 1
+    fi
+  fi
+
+  if [ "$checked" -eq 0 ]; then
+    echo "Erro: nem 'nm' nem 'strings' estao disponiveis para auditar $daemon_bin." >&2
+    return 1
   fi
 }
 
