@@ -1,6 +1,20 @@
 //! Contrato D-Bus canonico para `org.nvpanel.Daemon` e `org.nvpanel.Kde`,
 //! derivado diretamente de `zbus::zvariant::Type::SIGNATURE` dos tipos planos
 //! definidos em `nvpanel-core`.
+//!
+//! ## D-Bus Interface Versioning Policy
+//!
+//! - `DBUS_CONTRACT_VERSION` tracks the canonical wire contract (`"0.1.0"`).
+//! - All IPC structs (`GpuProfile`, `GpuTelemetry`, `SystemDiagnostics`, etc.)
+//!   must remain flat `zvariant::Type` structs (no `Option<T>`, no heterogeneous
+//!   enums, no dynamic `v` variants).
+//! - Within a minor contract series, existing method signatures on
+//!   `org.nvpanel.Daemon` and `org.nvpanel.Kde` are immutable (golden-tested by
+//!   `e2e_09_dbus_contract_golden`).
+//! - Breaking signature changes must introduce a versioned interface name
+//!   (e.g., `org.nvpanel.Daemon2`) rather than mutating existing method signatures
+//!   in place, allowing old and new clients to negotiate via `SystemDiagnostics`
+//!   (`daemon_version`) and standard D-Bus introspection.
 
 use crate::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
@@ -9,6 +23,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use zbus::zvariant::Type;
+
+pub const DBUS_CONTRACT_VERSION: &str = "0.1.0";
 
 pub const POLKIT_ACTION_APPLY_PROFILE: &str = "org.nvpanel.daemon.apply-profile";
 pub const POLKIT_ACTION_MANAGE_PROFILES: &str = "org.nvpanel.daemon.manage-profiles";

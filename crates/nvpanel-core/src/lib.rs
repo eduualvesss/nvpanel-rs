@@ -83,6 +83,10 @@ pub enum CoreError {
     TomlSerialize(String),
     #[error("falha ao desserializar perfil TOML: {0}")]
     TomlDeserialize(String),
+    #[error(
+        "unsupported profile schema_version {found}: this version of nvpanel-rs supports schema versions 1..={max_supported}"
+    )]
+    UnsupportedProfileSchemaVersion { found: u32, max_supported: u32 },
     #[error("nome de saida de video invalido: {0}")]
     InvalidOutputName(String),
     #[error(
@@ -737,9 +741,80 @@ pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> 
 }
 
 pub const DEFAULT_FAN_UPDATE_INTERVAL_MS: u32 = 1000;
+pub const CURRENT_PROFILE_SCHEMA_VERSION: u32 = 1;
+pub const LEGACY_PROFILE_SCHEMA_VERSION: u32 = 1;
 
 fn default_fan_update_interval_ms() -> u32 {
     DEFAULT_FAN_UPDATE_INTERVAL_MS
+}
+
+/// Result of parsing and migrating a `GpuProfile` TOML document to
+/// `CURRENT_PROFILE_SCHEMA_VERSION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratedProfileToml {
+    pub source_version: u32,
+    pub target_version: u32,
+    pub was_legacy_unversioned: bool,
+    pub profile: GpuProfile,
+}
+
+#[derive(Serialize)]
+struct VersionedProfileToml<'a> {
+    schema_version: u32,
+    #[serde(flatten)]
+    profile: &'a GpuProfile,
+}
+
+/// Parses a `GpuProfile` TOML document, validates its `schema_version`
+/// (defaulting legacy unversioned files to v1 and failing closed on unknown
+/// future versions), runs any required sequential migrations, and validates
+/// the resulting `GpuProfile`.
+pub fn migrate_profile_toml(input: &str) -> Result<MigratedProfileToml, CoreError> {
+    let mut table: toml::Table =
+        toml::from_str(input).map_err(|err| CoreError::TomlDeserialize(err.to_string()))?;
+
+    let (source_version, was_legacy_unversioned) = match table.remove("schema_version") {
+        None => (LEGACY_PROFILE_SCHEMA_VERSION, true),
+        Some(toml::Value::Integer(raw)) => {
+            if raw < 0 {
+                return Err(CoreError::TomlDeserialize(format!(
+                    "invalid schema_version {raw}: expected a positive integer"
+                )));
+            }
+            let version = u32::try_from(raw).unwrap_or(u32::MAX);
+            if version == 0 || version > CURRENT_PROFILE_SCHEMA_VERSION {
+                return Err(CoreError::UnsupportedProfileSchemaVersion {
+                    found: version,
+                    max_supported: CURRENT_PROFILE_SCHEMA_VERSION,
+                });
+            }
+            (version, false)
+        }
+        Some(other) => {
+            return Err(CoreError::TomlDeserialize(format!(
+                "invalid schema_version type: expected integer, got {}",
+                other.type_str()
+            )));
+        }
+    };
+
+    let mut current_version = source_version;
+    while current_version < CURRENT_PROFILE_SCHEMA_VERSION {
+        // Sequential migration hooks (e.g., 1 => migrate_v1_to_v2(&mut table)?) plug in here.
+        current_version = current_version.saturating_add(1);
+    }
+
+    let profile: GpuProfile = toml::Value::Table(table)
+        .try_into()
+        .map_err(|err: toml::de::Error| CoreError::TomlDeserialize(err.to_string()))?;
+    profile.validate()?;
+
+    Ok(MigratedProfileToml {
+        source_version,
+        target_version: CURRENT_PROFILE_SCHEMA_VERSION,
+        was_legacy_unversioned,
+        profile,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -863,17 +938,18 @@ impl GpuProfile {
         Ok(())
     }
 
-    /// Serializa o perfil em TOML legivel.
+    /// Serializa o perfil em TOML legivel com cabecalho `schema_version`.
     pub fn to_toml_string(&self) -> Result<String, CoreError> {
-        toml::to_string_pretty(self).map_err(|err| CoreError::TomlSerialize(err.to_string()))
+        let doc = VersionedProfileToml {
+            schema_version: CURRENT_PROFILE_SCHEMA_VERSION,
+            profile: self,
+        };
+        toml::to_string_pretty(&doc).map_err(|err| CoreError::TomlSerialize(err.to_string()))
     }
 
-    /// Desserializa um perfil TOML e valida o perfil completo antes de retornar.
+    /// Desserializa um perfil TOML via `migrate_profile_toml` e valida o perfil completo.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
-        let profile: Self =
-            toml::from_str(input).map_err(|err| CoreError::TomlDeserialize(err.to_string()))?;
-        profile.validate()?;
-        Ok(profile)
+        migrate_profile_toml(input).map(|migrated| migrated.profile)
     }
 }
 
@@ -3762,5 +3838,78 @@ speed_percent = 25
             .map(|(k, _)| ((*k).to_owned(), String::from("1")))
             .collect();
         assert!(validate_env_3d(&known).is_ok());
+    }
+
+    #[test]
+    fn profile_toml_schema_version_migration_roundtrip_and_fail_closed() {
+        // 1. Legacy unversioned TOML migrates cleanly as v1.
+        let legacy = r#"
+name = "legacy_v0"
+power_limit_mw = 120000
+mem_offset_mhz = 200
+[core]
+mode = "NvmlOffset"
+offset_mhz = 50
+locked_max_clock_mhz = 0
+[core.point_offsets_khz]
+[fan]
+mode = "Auto"
+speed_percent = 0
+[fan_curve]
+hysteresis_c = 3
+critical_temp_c = 85
+[[fan_curve.points]]
+temp_c = 40
+speed_percent = 30
+"#;
+        let migrated = migrate_profile_toml(legacy).unwrap();
+        assert_eq!(migrated.source_version, 1);
+        assert_eq!(migrated.target_version, CURRENT_PROFILE_SCHEMA_VERSION);
+        assert!(migrated.was_legacy_unversioned);
+        assert_eq!(migrated.profile.name, "legacy_v0");
+
+        // 2. Roundtrip serialization writes explicit schema_version = 1 and parses as versioned.
+        let serialized = migrated.profile.to_toml_string().unwrap();
+        assert!(
+            serialized.contains("schema_version = 1"),
+            "serialized TOML must include schema_version = 1:\n{serialized}"
+        );
+        let roundtrip = migrate_profile_toml(&serialized).unwrap();
+        assert_eq!(roundtrip.source_version, 1);
+        assert!(!roundtrip.was_legacy_unversioned);
+        assert_eq!(roundtrip.profile, migrated.profile);
+
+        // 3. Unknown future schema versions fail closed without silent data loss.
+        let future_toml = format!("schema_version = 99\n{legacy}");
+        assert!(matches!(
+            migrate_profile_toml(&future_toml),
+            Err(CoreError::UnsupportedProfileSchemaVersion {
+                found: 99,
+                max_supported: CURRENT_PROFILE_SCHEMA_VERSION,
+            })
+        ));
+        assert!(matches!(
+            GpuProfile::from_toml_str(&future_toml),
+            Err(CoreError::UnsupportedProfileSchemaVersion { found: 99, .. })
+        ));
+
+        // 4. Schema version 0, negative integers, and non-integers fail closed.
+        let zero_toml = format!("schema_version = 0\n{legacy}");
+        assert!(matches!(
+            migrate_profile_toml(&zero_toml),
+            Err(CoreError::UnsupportedProfileSchemaVersion { found: 0, .. })
+        ));
+
+        let neg_toml = format!("schema_version = -1\n{legacy}");
+        assert!(matches!(
+            migrate_profile_toml(&neg_toml),
+            Err(CoreError::TomlDeserialize(_))
+        ));
+
+        let str_toml = format!("schema_version = \"1\"\n{legacy}");
+        assert!(matches!(
+            migrate_profile_toml(&str_toml),
+            Err(CoreError::TomlDeserialize(_))
+        ));
     }
 }
