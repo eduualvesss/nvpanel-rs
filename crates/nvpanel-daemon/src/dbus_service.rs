@@ -422,9 +422,14 @@ impl DaemonState {
         if let Some(next_base) = pending_deferred_base {
             if next_base.core.mode == CoreMode::NvApiVfCurve {
                 let current_vf = self.worker.read_vf_curve().await.map_err(hw_err_to_fdo)?;
+                let clock_step_khz = nvpanel_core::infer_vf_clock_step_khz(
+                    &current_vf.points,
+                    Some(current_vf.clock_domain_divisor),
+                );
                 normalize_and_stabilize_vf_offsets(
                     &current_vf.points,
                     &next_base.core.point_offsets_khz,
+                    clock_step_khz,
                 )
                 .map_err(hw_err_to_fdo)?;
             }

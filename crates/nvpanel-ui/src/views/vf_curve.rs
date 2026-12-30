@@ -8,8 +8,8 @@ use crate::widgets::{effective_vf_khz, view_vf_curve_chart};
 use iced::widget::{button, column, container, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{
-    find_vf_anchor_point_uv, reachable_vf_cap_range_for_anchor_khz, CoreMode,
-    VF_PASCAL_CLOCK_STEP_KHZ,
+    find_vf_anchor_point_uv, format_vf_clock_step_mhz, reachable_vf_cap_range_for_anchor_khz,
+    CoreMode,
 };
 
 pub(crate) const VF_READONLY_NOTICE: &str = "Escrita da curva V/F desabilitada pelo daemon em execucao (vf_write_validated = false). Leitura e inspecao NvAPI permanecem disponiveis.";
@@ -197,6 +197,8 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let range_hint = build_reachable_range_hint(app);
+    let clock_step_khz = app.vf_clock_step_khz();
+    let step_label = format_vf_clock_step_mhz(clock_step_khz);
 
     let quick_row = row![
         button(text("Achatar 900 mV").size(theme::TEXT_LABEL))
@@ -204,21 +206,21 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .style(theme::secondary_button_style)
             .on_press_maybe(editable.then_some(Message::VfFlattenFrom900Mv)),
         button(
-            text("Deslocar Tudo +12.5 MHz")
+            text(format!("Deslocar Tudo +{step_label} MHz"))
                 .font(theme::font_mono())
                 .size(theme::TEXT_LABEL)
         )
         .padding([5.0, 10.0])
         .style(theme::secondary_button_style)
-        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(VF_PASCAL_CLOCK_STEP_KHZ))),
+        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(clock_step_khz))),
         button(
-            text("Deslocar Tudo -12.5 MHz")
+            text(format!("Deslocar Tudo -{step_label} MHz"))
                 .font(theme::font_mono())
                 .size(theme::TEXT_LABEL)
         )
         .padding([5.0, 10.0])
         .style(theme::secondary_button_style)
-        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(-VF_PASCAL_CLOCK_STEP_KHZ))),
+        .on_press_maybe(editable.then_some(Message::VfShiftAllKhz(-clock_step_khz))),
         Space::with_width(Length::Fill),
         text(range_hint)
             .font(theme::font_mono())
@@ -244,6 +246,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         &app.staged.tuning.vf_offsets_khz,
         app.selected_vf_point_idx,
         editable,
+        clock_step_khz,
         &app.chart_caches.vf_curve,
     );
 
@@ -327,7 +330,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                 .push(
                     row![
                         button(
-                            text("-12.5 MHz")
+                            text(format!("-{step_label} MHz"))
                                 .font(theme::font_mono())
                                 .size(theme::TEXT_LABEL)
                         )
@@ -335,11 +338,10 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .width(Length::Fill)
                         .style(theme::secondary_button_style)
                         .on_press_maybe(
-                            editable
-                                .then_some(Message::VfPointStepDeltaKhz(-VF_PASCAL_CLOCK_STEP_KHZ))
+                            editable.then_some(Message::VfPointStepDeltaKhz(-clock_step_khz))
                         ),
                         button(
-                            text("+12.5 MHz")
+                            text(format!("+{step_label} MHz"))
                                 .font(theme::font_mono())
                                 .size(theme::TEXT_LABEL)
                         )
@@ -347,8 +349,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                         .width(Length::Fill)
                         .style(theme::secondary_button_style)
                         .on_press_maybe(
-                            editable
-                                .then_some(Message::VfPointStepDeltaKhz(VF_PASCAL_CLOCK_STEP_KHZ))
+                            editable.then_some(Message::VfPointStepDeltaKhz(clock_step_khz))
                         ),
                     ]
                     .spacing(8)
@@ -421,8 +422,9 @@ pub(crate) fn build_reachable_range_hint(app: &NvPanelApp) -> String {
         min_uv = min_uv.min(p.voltage_uv);
         max_uv = max_uv.max(p.voltage_uv);
     }
+    let step_label = format_vf_clock_step_mhz(app.vf_clock_step_khz());
     format!(
-        "Faixa curva: {} a {} mV | Passo 12.5 MHz",
+        "Faixa curva: {} a {} mV | Passo {step_label} MHz",
         min_uv / 1_000,
         max_uv.div_ceil(1_000)
     )
