@@ -491,21 +491,25 @@ impl DaemonState {
         self.authorize(sender, ACTION_APPLY_PROFILE).await?;
 
         let _guard = self.apply_lock.lock().await;
+        // Falha rapido se o mutex de leases ja estiver envenenado antes de mutar o hardware.
+        drop(self.leases.lock().map_err(lock_poisoned_err)?);
+
+        if let Err(err) = self.worker.reset_to_stock().await {
+            self.invalidate_read_cache();
+            self.log_event("Aviso", format!("ResetToStock falhou: {err}"));
+            return Err(self.handle_hw_error("ResetToStock", err));
+        }
+
         {
             let mut mgr = self.leases.lock().map_err(lock_poisoned_err)?;
             mgr.clear_and_set_base(GpuProfile::stock_default());
         }
-
-        let res = self.worker.reset_to_stock().await.map_err(hw_err_to_fdo);
         if let Err(lock_err) = self.lock_coordinator.release_now() {
             warn!("falha ao liberar applying.lock durante reset_to_stock: {lock_err}");
         }
         self.invalidate_read_cache();
-        match &res {
-            Ok(()) => self.log_event("NVML", "ResetToStock executado com sucesso"),
-            Err(err) => self.log_event("Aviso", format!("ResetToStock falhou: {err}")),
-        }
-        res
+        self.log_event("NVML", "ResetToStock executado com sucesso");
+        Ok(())
     }
 
     pub async fn save_profile_as(&self, sender: &str, profile: GpuProfile) -> fdo::Result<()> {
@@ -1254,6 +1258,7 @@ mod tests {
         fail_mem_offset: bool,
         fail_restore_snapshot: bool,
         fail_vf_rollback: bool,
+        fail_reset_to_stock: bool,
         telemetry_reads: usize,
         fan_manual_calls: usize,
         applied_vf_offsets: BTreeMap<u8, i32>,
@@ -1289,6 +1294,7 @@ mod tests {
                 fail_mem_offset: false,
                 fail_restore_snapshot: false,
                 fail_vf_rollback: false,
+                fail_reset_to_stock: false,
                 telemetry_reads: 0,
                 fan_manual_calls: 0,
                 applied_vf_offsets: BTreeMap::new(),
@@ -1487,6 +1493,11 @@ mod tests {
         fn reset_to_stock(&mut self) -> Result<(), HwError> {
             let mut st = self.state.lock().unwrap();
             st.reset_called = true;
+            if st.fail_reset_to_stock {
+                return Err(HwError::Nvml(String::from(
+                    "simulated reset_to_stock failure",
+                )));
+            }
             st.power_limit_mw = st.limits.power_default_mw;
             st.core_offset_mhz = 0;
             st.mem_offset_mhz = 0;
@@ -3062,6 +3073,69 @@ mod tests {
                 Some(&50_000)
             );
         }
+
+        fixture.worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_to_stock_failure_preserves_leases_base_profile_and_lock() {
+        let polkit = MockPolkitAuthorizer::allow_all();
+        let fixture = setup_fixture("reset_to_stock_fail", polkit);
+
+        let base = make_profile("base-oc", 130_000, 100, 150);
+        fixture.state.apply_profile_as(":1.10", base).await.unwrap();
+
+        let game = make_profile("game-oc", 138_000, 150, 200);
+        fixture.state.save_profile_as(":1.10", game).await.unwrap();
+        let lease = fixture
+            .state
+            .acquire_lease_as(":1.20", "game-oc", 4321)
+            .await
+            .unwrap();
+
+        let lock_path = fixture.root_dir.join("applying.lock");
+        assert!(lock_path.exists());
+
+        // Simula falha de hardware em reset_to_stock: leases, perfil base e lock
+        // devem ser preservados sem split-brain com o hardware real.
+        fixture.hw_state.lock().unwrap().fail_reset_to_stock = true;
+        let err = fixture
+            .state
+            .reset_to_stock_as(":1.10")
+            .await
+            .expect_err("reset_to_stock deve propagar erro do backend");
+        assert!(err.to_string().contains("simulated reset_to_stock failure"));
+
+        let leases_after_fail = fixture.state.list_leases().unwrap();
+        assert_eq!(leases_after_fail.len(), 1);
+        assert_eq!(leases_after_fail[0].lease_id, lease.lease_id);
+        assert_eq!(
+            fixture.state.leases.lock().unwrap().base_profile().name,
+            "base-oc"
+        );
+        let tel_after_fail = fixture.state.get_telemetry().await.unwrap();
+        assert_eq!(tel_after_fail.active_profile, "game-oc");
+        assert_eq!(tel_after_fail.active_lease_count, 1);
+        assert_eq!(tel_after_fail.power_limit_mw, 138_000);
+        assert!(
+            lock_path.exists(),
+            "applying.lock nao pode ser removido quando reset_to_stock falha"
+        );
+
+        // Quando o reset de hardware tem sucesso, leases sao limpos, base volta a stock e lock e removido.
+        fixture.hw_state.lock().unwrap().fail_reset_to_stock = false;
+        fixture.state.reset_to_stock_as(":1.10").await.unwrap();
+
+        assert!(fixture.state.list_leases().unwrap().is_empty());
+        assert_eq!(
+            fixture.state.leases.lock().unwrap().base_profile().name,
+            "stock"
+        );
+        let tel_after_ok = fixture.state.get_telemetry().await.unwrap();
+        assert_eq!(tel_after_ok.active_profile, "stock");
+        assert_eq!(tel_after_ok.active_lease_count, 0);
+        assert_eq!(tel_after_ok.power_limit_mw, 120_000);
+        assert!(!lock_path.exists());
 
         fixture.worker.shutdown().await.unwrap();
     }
