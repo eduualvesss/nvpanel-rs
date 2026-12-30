@@ -565,10 +565,9 @@ async fn run_daemon() -> Result<()> {
     info!("sinal de encerramento recebido; finalizando nvpanel-daemon");
 
     let _ = shutdown_tx.send(true);
-    if tokio::time::timeout(std::time::Duration::from_secs(3), &mut process_watcher_handle)
-        .await
-        .is_err()
-    {
+    let shutdown_timeout = std::time::Duration::from_secs(3);
+    let waited = tokio::time::timeout(shutdown_timeout, &mut process_watcher_handle).await;
+    if waited.is_err() {
         warn!("timeout ao aguardar encerramento do watcher auto_switch; abortando task");
         process_watcher_handle.abort();
     }
