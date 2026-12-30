@@ -95,7 +95,8 @@ fn assert_all_edid_blocks_valid(edid: &[u8]) {
         edid[126],
         blocks - 1
     );
-    for (idx, block) in edid.as_chunks::<128>().0.iter().enumerate() {
+    let (blocks, _) = edid.as_chunks::<128>();
+    for (idx, block) in blocks.iter().enumerate() {
         let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
         assert_eq!(
             sum % 256,

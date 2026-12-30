@@ -978,7 +978,8 @@ pub fn build_edid_with_custom_modes(
             base_edid[126], existing_ext_count
         )));
     }
-    for (idx, block) in base_edid.as_chunks::<EDID_BLOCK_SIZE>().0.iter().enumerate() {
+    let (blocks, _) = base_edid.as_chunks::<EDID_BLOCK_SIZE>();
+    for (idx, block) in blocks.iter().enumerate() {
         if !edid_block_checksum_valid(block) {
             return Err(CoreError::InvalidCvtTiming(format!(
                 "EDID base com checksum invalido no bloco {idx}"
