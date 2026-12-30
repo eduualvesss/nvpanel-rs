@@ -146,6 +146,13 @@ pub struct NvPanelApp {
 }
 
 impl NvPanelApp {
+    /// Retorna o passo efetivo de quantizacao V/F em kHz conforme a arquitetura/divisor
+    /// reportado pelo daemon (`12_500 kHz` para Pascal 2x, `15_000 kHz` para Turing+ 1x).
+    pub fn vf_clock_step_khz(&self) -> i32 {
+        let divisor = self.daemon_diagnostics.as_ref().map(|d| d.vf_clock_divisor);
+        nvpanel_core::infer_vf_clock_step_khz(&self.vf_curve, divisor)
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         let mut app = Self::new_headless();
         if let Some(screen) = std::env::var("NVPANEL_START_SCREEN")

@@ -8,10 +8,11 @@ use crate::state::{parse_watts_to_mw, Message, Screen, ServiceStatus, ThreeDScop
 use crate::widgets::effective_vf_khz;
 use iced::{window, Task};
 use nvpanel_core::{
-    effective_vf_freq_khz, flatten_from, flatten_from_anchor, flatten_from_uv,
-    incorporate_global_core_offset, mhz_to_pascal_khz, quantize_pascal_khz, CoreMode, FanMode,
-    GpuProfile, VfFlattenResult, VfPoint, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ,
-    MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
+    effective_vf_freq_khz, flatten_from_anchor_with_step, flatten_from_uv_with_step,
+    flatten_from_with_step, incorporate_global_core_offset_with_step, mhz_to_vf_khz,
+    quantize_vf_khz, CoreMode, FanMode, GpuProfile, VfFlattenResult, VfPoint, CORE_OFFSET_MAX_MHZ,
+    CORE_OFFSET_MIN_MHZ, MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ, VF_POINT_OFFSET_MAX_KHZ,
+    VF_POINT_OFFSET_MIN_KHZ,
 };
 
 pub(crate) fn zero_vf_curve_offsets(points: &mut [VfPoint]) {
@@ -60,7 +61,7 @@ pub(crate) fn parse_vf_cap_uv(input: &str) -> Result<u32, String> {
     }
 }
 
-fn parse_vf_cap_mhz(input: &str) -> Result<Option<u32>, String> {
+fn parse_vf_cap_mhz(input: &str, clock_step_khz: i32) -> Result<Option<u32>, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -71,7 +72,7 @@ fn parse_vf_cap_mhz(input: &str) -> Result<Option<u32>, String> {
             "Frequencia F_cap invalida '{trimmed}': informe um valor em MHz (ex.: 1850 ou 1987.5)."
         )
     })?;
-    mhz_to_pascal_khz(freq_mhz)
+    mhz_to_vf_khz(freq_mhz, clock_step_khz)
         .map(Some)
         .map_err(|err| err.to_string())
 }
@@ -449,8 +450,10 @@ impl NvPanelApp {
                     let eff_khz = if self.current_staged_core_mode() == CoreMode::NvmlOffset
                         && self.staged.tuning.core_offset_mhz != 0
                     {
-                        let q = quantize_pascal_khz(
+                        let step = self.vf_clock_step_khz();
+                        let q = quantize_vf_khz(
                             i64::from(self.staged.tuning.core_offset_mhz).saturating_mul(1_000),
+                            step,
                         )
                         .clamp(
                             i64::from(VF_POINT_OFFSET_MIN_KHZ),
@@ -489,7 +492,8 @@ impl NvPanelApp {
                         return Task::none();
                     }
                 };
-                let f_cap_khz = match parse_vf_cap_mhz(&self.vf_cap_mhz_input) {
+                let step = self.vf_clock_step_khz();
+                let f_cap_khz = match parse_vf_cap_mhz(&self.vf_cap_mhz_input, step) {
                     Ok(f) => f,
                     Err(err) => {
                         self.vf_curve_error = Some(err.clone());
@@ -639,11 +643,13 @@ impl NvPanelApp {
             return Ok(());
         }
         let mode = self.current_staged_core_mode();
-        let (offsets, _) = incorporate_global_core_offset(
+        let step = self.vf_clock_step_khz();
+        let (offsets, _) = incorporate_global_core_offset_with_step(
             &self.vf_curve,
             &self.staged.tuning.vf_offsets_khz,
             mode,
             self.staged.tuning.core_offset_mhz,
+            step,
         )
         .map_err(|err| err.to_string())?;
         self.staged.tuning.vf_offsets_khz = offsets;
@@ -658,26 +664,30 @@ impl NvPanelApp {
 
     fn apply_vf_flatten(&mut self, v_cap_mv: u32, f_cap_khz: Option<u32>) -> Task<Message> {
         let mode = self.current_staged_core_mode();
-        let res = flatten_from(
+        let step = self.vf_clock_step_khz();
+        let res = flatten_from_with_step(
             &self.vf_curve,
             &self.staged.tuning.vf_offsets_khz,
             mode,
             self.staged.tuning.core_offset_mhz,
             v_cap_mv,
             f_cap_khz,
+            step,
         );
         self.finish_vf_flatten(res)
     }
 
     fn apply_vf_flatten_uv(&mut self, v_cap_uv: u32, f_cap_khz: Option<u32>) -> Task<Message> {
         let mode = self.current_staged_core_mode();
-        let res = flatten_from_uv(
+        let step = self.vf_clock_step_khz();
+        let res = flatten_from_uv_with_step(
             &self.vf_curve,
             &self.staged.tuning.vf_offsets_khz,
             mode,
             self.staged.tuning.core_offset_mhz,
             v_cap_uv,
             f_cap_khz,
+            step,
         );
         self.finish_vf_flatten(res)
     }
@@ -688,13 +698,15 @@ impl NvPanelApp {
         f_cap_khz: Option<u32>,
     ) -> Task<Message> {
         let mode = self.current_staged_core_mode();
-        let res = flatten_from_anchor(
+        let step = self.vf_clock_step_khz();
+        let res = flatten_from_anchor_with_step(
             &self.vf_curve,
             &self.staged.tuning.vf_offsets_khz,
             mode,
             self.staged.tuning.core_offset_mhz,
             anchor_index,
             f_cap_khz,
+            step,
         );
         self.finish_vf_flatten(res)
     }
