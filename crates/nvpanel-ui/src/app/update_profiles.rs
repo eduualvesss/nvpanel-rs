@@ -220,7 +220,7 @@ fn export_diagnostics_to_dir(dir: &Path, ts: u64, report: &str) -> Result<PathBu
 }
 
 impl NvPanelApp {
-    fn selected_three_d_program_ready(&self) -> bool {
+    pub(crate) fn selected_three_d_program_ready(&self) -> bool {
         matches!(
             (&self.selected_three_d_program, &self.three_d_program_detail),
             (Some(sel), Some(detail)) if !sel.is_empty() && detail.name == *sel
@@ -235,9 +235,12 @@ impl NvPanelApp {
                 self.three_d_detail_request_id = self.three_d_detail_request_id.wrapping_add(1);
                 if scope_changed {
                     self.three_d_program_detail = None;
+                    self.applied.three_d.env_3d.clear();
+                    self.staged.three_d.env_3d.clear();
                     if scope == ThreeDScope::Program {
-                        self.applied.three_d.env_3d.clear();
-                        self.staged.three_d.env_3d.clear();
+                        if self.selected_three_d_program.is_none() {
+                            self.selected_three_d_program = self.saved_profiles.first().cloned();
+                        }
                         if let Some(prog) = self.selected_three_d_program.clone() {
                             return self.fetch_three_d_program_task(prog);
                         }
