@@ -578,9 +578,13 @@ pub(crate) fn normalize_vf_rounding_jitter(
 fn stabilize_vf_flatline_for_temp_drift(
     current_points: &[VfPoint],
     point_offsets_khz: &BTreeMap<u8, i32>,
+    clock_step_khz: i32,
 ) -> Option<BTreeMap<u8, i32>> {
-    let stabilized =
-        nvpanel_core::stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)?;
+    let stabilized = nvpanel_core::stabilize_vf_flatline_for_temp_drift_with_step(
+        current_points,
+        point_offsets_khz,
+        clock_step_khz,
+    )?;
 
     info!(
         start = stabilized.start_index,
@@ -588,7 +592,8 @@ fn stabilize_vf_flatline_for_temp_drift(
         cap_khz = stabilized.cap_khz,
         adjusted_count = stabilized.adjusted_count,
         max_trim_khz = stabilized.max_trim_khz,
-        "plato V/F estabilizado contra drift termico Pascal"
+        clock_step_khz,
+        "plato V/F estabilizado contra drift termico"
     );
 
     Some(stabilized.offsets)
@@ -596,17 +601,21 @@ fn stabilize_vf_flatline_for_temp_drift(
 
 /// Normaliza jitter de arredondamento sub-1 MHz e, em caso de curva nao
 /// monotonica causada por drift termico em plato V/F achatado, tenta estabilizar
-/// a cauda antes de rejeitar com `NonMonotonicVfCurve`.
+/// a cauda antes de rejeitar com `NonMonotonicVfCurve`, usando `clock_step_khz`
+/// apropriado para a arquitetura da GPU.
 pub(crate) fn normalize_and_stabilize_vf_offsets(
     current_points: &[VfPoint],
     point_offsets_khz: &BTreeMap<u8, i32>,
+    clock_step_khz: i32,
 ) -> Result<BTreeMap<u8, i32>, HwError> {
     match normalize_vf_rounding_jitter(current_points, point_offsets_khz, true) {
         Ok(offsets) => Ok(offsets),
         Err(err @ HwError::NonMonotonicVfCurve { .. }) => {
-            if let Some(stabilized) =
-                stabilize_vf_flatline_for_temp_drift(current_points, point_offsets_khz)
-            {
+            if let Some(stabilized) = stabilize_vf_flatline_for_temp_drift(
+                current_points,
+                point_offsets_khz,
+                clock_step_khz,
+            ) {
                 normalize_vf_rounding_jitter(current_points, &stabilized, true)
             } else {
                 Err(err)
@@ -782,9 +791,14 @@ fn apply_profile_atomic<B: GpuBackend>(
                 backend.set_core_offset_mhz(profile.core.offset_mhz)?;
             }
             let current_vf = backend.read_vf_curve()?;
+            let clock_step_khz = nvpanel_core::infer_vf_clock_step_khz(
+                &current_vf.points,
+                Some(current_vf.clock_domain_divisor),
+            );
             let normalized_offsets = normalize_and_stabilize_vf_offsets(
                 &current_vf.points,
                 &profile.core.point_offsets_khz,
+                clock_step_khz,
             )?;
             let prior_offsets = current_vf
                 .points

@@ -14,8 +14,7 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{column, container, row, stack, text, Space};
 use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Theme};
 use nvpanel_core::{
-    effective_vf_freq_khz, VfPoint, VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ,
-    VF_POINT_OFFSET_MIN_KHZ,
+    effective_vf_freq_khz, VfPoint, VF_POINT_OFFSET_MAX_KHZ, VF_POINT_OFFSET_MIN_KHZ,
 };
 use std::collections::BTreeMap;
 
@@ -75,6 +74,7 @@ pub struct InteractiveVfCurveChart<'a> {
     pub staged_offsets: &'a BTreeMap<u8, i32>,
     pub selected_idx: Option<usize>,
     pub editable: bool,
+    pub clock_step_khz: i32,
     pub cache: &'a canvas::Cache,
 }
 
@@ -153,7 +153,7 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
                             );
                             let base_mhz = p.base_freq_khz as f32 / 1000.0;
                             let raw_delta_khz = (new_mhz - base_mhz) * 1000.0;
-                            let step = VF_PASCAL_CLOCK_STEP_KHZ as f32;
+                            let step = self.clock_step_khz.max(1) as f32;
                             let offset_khz = ((raw_delta_khz / step).round() * step).round() as i32;
                             let clamped =
                                 offset_khz.clamp(VF_POINT_OFFSET_MIN_KHZ, VF_POINT_OFFSET_MAX_KHZ);
@@ -371,6 +371,7 @@ pub fn view_vf_curve_chart<'a>(
     staged_offsets: &'a BTreeMap<u8, i32>,
     selected_idx: Option<usize>,
     editable: bool,
+    clock_step_khz: i32,
     cache: &'a canvas::Cache,
 ) -> Element<'a, Message> {
     let chart_h = 310.0;
@@ -381,6 +382,7 @@ pub fn view_vf_curve_chart<'a>(
         staged_offsets,
         selected_idx,
         editable,
+        clock_step_khz,
         cache,
     })
     .width(Length::Fill)

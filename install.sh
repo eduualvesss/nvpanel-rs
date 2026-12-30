@@ -35,14 +35,17 @@ for arg in "$@"; do
   esac
 done
 
+if [ "$EUID" -eq 0 ]; then
+  echo "Erro: nao execute ./install.sh como root (makepkg recusa root). Execute como usuario normal; o script chama sudo apenas nas etapas necessarias." >&2
+  exit 1
+fi
+
 require_cmd makepkg "instale o pacote base-devel"
 if [ "$BUILD_ONLY" -eq 0 ]; then
   require_cmd pacman "ambiente Arch/CachyOS obrigatorio"
   require_cmd systemctl "systemd obrigatorio"
   require_cmd udevadm "systemd/udev obrigatorio"
-  if [ "$EUID" -ne 0 ]; then
-    require_cmd sudo "necessario para instalar o pacote e recarregar servicos do sistema"
-  fi
+  require_cmd sudo "necessario para instalar o pacote e recarregar servicos do sistema"
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -113,11 +116,11 @@ sudo systemctl daemon-reload
 sudo systemctl reload dbus || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=drm --subsystem-match=misc || true
-sudo systemctl enable --now nvpanel-daemon.service
+sudo systemctl enable nvpanel-daemon.service
 sudo systemctl restart nvpanel-daemon.service
 
 systemctl --user daemon-reload
-systemctl --user enable --now nvpanel-kde.service
+systemctl --user enable nvpanel-kde.service
 systemctl --user restart nvpanel-kde.service
 
 echo "==> [5/5] Atualizando caches do Menu Iniciar do KDE Plasma 6..."
