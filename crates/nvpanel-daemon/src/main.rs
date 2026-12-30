@@ -12,6 +12,7 @@ use nvpanel_daemon::hw::backend::GpuBackend;
 use nvpanel_daemon::hw::nvml::{RealGpuBackend, STOCK_TEMP_LIMIT_MAX_C, STOCK_TEMP_LIMIT_MIN_C};
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
 use nvpanel_daemon::polkit::RealPolkitAuthorizer;
+use nvpanel_daemon::process_watcher::spawn_process_watcher;
 use nvpanel_daemon::profiles::ProfileStore;
 use nvpanel_daemon::watchdog::{self, WatchdogConfig};
 use std::io::Write;
@@ -544,8 +545,12 @@ async fn run_daemon() -> Result<()> {
         Arc::clone(&state),
         shutdown_rx.clone(),
     );
-    let resume_watcher_handle =
-        spawn_login1_resume_watcher_with_address(Arc::clone(&state), shutdown_rx, test_bus_address);
+    let resume_watcher_handle = spawn_login1_resume_watcher_with_address(
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+        test_bus_address,
+    );
+    let mut process_watcher_handle = spawn_process_watcher(Arc::clone(&state), shutdown_rx);
 
     connection
         .request_name(DAEMON_BUS_NAME)
@@ -560,6 +565,12 @@ async fn run_daemon() -> Result<()> {
     info!("sinal de encerramento recebido; finalizando nvpanel-daemon");
 
     let _ = shutdown_tx.send(true);
+    let shutdown_timeout = std::time::Duration::from_secs(3);
+    let waited = tokio::time::timeout(shutdown_timeout, &mut process_watcher_handle).await;
+    if waited.is_err() {
+        warn!("timeout ao aguardar encerramento do watcher auto_switch; abortando task");
+        process_watcher_handle.abort();
+    }
     watcher_handle.abort();
     resume_watcher_handle.abort();
     if let Err(err) = worker.shutdown().await {
