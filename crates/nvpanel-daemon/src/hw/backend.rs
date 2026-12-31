@@ -120,6 +120,19 @@ pub trait GpuBackend: Send {
         Ok(())
     }
 
+    fn locked_max_clock_mhz(&self) -> u32 {
+        0
+    }
+
+    fn set_locked_max_clock_mhz(&mut self, max_clock_mhz: u32) -> Result<(), HwError> {
+        let _ = max_clock_mhz;
+        Err(HwError::LockedClocksUnsupported)
+    }
+
+    fn reset_locked_clocks(&mut self) -> Result<(), HwError> {
+        Ok(())
+    }
+
     fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError>;
 
     fn reset_to_stock(&mut self) -> Result<(), HwError>;

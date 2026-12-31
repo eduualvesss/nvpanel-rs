@@ -804,6 +804,18 @@ pub struct BackendFaultConfig {
     pub fail_restore_snapshot: bool,
     pub fail_telemetry: bool,
     pub fail_vf_write: bool,
+    #[serde(default)]
+    pub fail_locked_clocks: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_clocks_supported: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vf_clock_divisor: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_dump_path: Option<String>,
 }
@@ -815,6 +827,16 @@ pub struct BackendStateDump {
     pub mem_offset_mhz: i32,
     pub fan_manual: bool,
     pub fan_speed_percent: u8,
+    #[serde(default)]
+    pub fan_speeds_percent: Vec<u8>,
+    #[serde(default)]
+    pub fan_count: u32,
+    #[serde(default)]
+    pub locked_clocks_supported: bool,
+    #[serde(default)]
+    pub locked_max_clock_mhz: u32,
+    #[serde(default)]
+    pub vf_clock_divisor: u32,
     pub temp_c: u32,
     pub vf_offsets_khz: BTreeMap<String, i32>,
     pub ops_history: Vec<String>,

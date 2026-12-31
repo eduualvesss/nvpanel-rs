@@ -773,6 +773,7 @@ fn apply_profile_atomic<B: GpuBackend>(
 
     // 5. Captura snapshot antes de qualquer mutacao.
     let snap = backend.snapshot()?;
+    let prior_locked_max_clock_mhz = backend.locked_max_clock_mhz();
     if profile.temp_limit_c > 0 && snap.temp_limit_c == 0 {
         return Err(HwError::TempLimitUnsupported);
     }
@@ -856,6 +857,7 @@ fn apply_profile_atomic<B: GpuBackend>(
     // 6. Aplicacao ordenada com rollback atomico em caso de erro em qualquer etapa.
     let mut vf_mutated = false;
     let mut temp_mutated = false;
+    let mut locked_clocks_mutated = false;
     let apply_result: Result<Option<ActiveFanCurve>, HwError> = (|| {
         backend.set_power_limit_mw(target_power_mw)?;
         if let Some(temp_c) = target_temp_opt {
@@ -871,6 +873,15 @@ fn apply_profile_atomic<B: GpuBackend>(
                 backend.reset_vf_point_offsets()?;
             }
             backend.set_core_offset_mhz(profile.core.offset_mhz)?;
+        }
+        if limits.locked_clocks_supported {
+            if profile.core.mode == CoreMode::NvmlOffset && profile.core.locked_max_clock_mhz > 0 {
+                backend.set_locked_max_clock_mhz(profile.core.locked_max_clock_mhz)?;
+                locked_clocks_mutated = true;
+            } else if prior_locked_max_clock_mhz > 0 {
+                backend.reset_locked_clocks()?;
+                locked_clocks_mutated = true;
+            }
         }
         if prior_vf_offsets.is_some() {
             vf_mutated = true;
@@ -958,6 +969,20 @@ fn apply_profile_atomic<B: GpuBackend>(
         if let Err(rollback_err) = backend.restore_snapshot(&rollback_snap) {
             error!("falha no rollback atomico apos erro de aplicacao ({err}): {rollback_err}");
             rollback_errors.push(format!("restore_snapshot: {rollback_err}"));
+        }
+
+        if locked_clocks_mutated {
+            let lock_rb = if prior_locked_max_clock_mhz > 0 {
+                backend.set_locked_max_clock_mhz(prior_locked_max_clock_mhz)
+            } else {
+                backend.reset_locked_clocks()
+            };
+            if let Err(lock_rb_err) = lock_rb {
+                error!(
+                    "failed to restore locked clocks during atomic rollback after ({err}): {lock_rb_err}"
+                );
+                rollback_errors.push(format!("locked_clocks: {lock_rb_err}"));
+            }
         }
 
         // Com curva V/F nao-zero previa: reaplica APOS `restore_snapshot` porque
