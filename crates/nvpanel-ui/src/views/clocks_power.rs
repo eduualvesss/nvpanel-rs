@@ -225,10 +225,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             ]
             .spacing(12)
             .align_y(Alignment::Center),
-            text("Nota Pascal/GDDR5: NVML aplica valor bruto (~0.5x efetivo em MCLK real).")
-                .font(theme::font_ui())
-                .size(theme::TEXT_MICRO)
-                .color(theme::TEXT_MUTED),
+            text(vram_offset_caption(
+                app.telemetry.as_ref().map(|t| t.name.as_str()),
+            ))
+            .font(theme::font_ui())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_MUTED),
         ]
         .spacing(6),
         // Power Limit (sincronizado W e %)
@@ -344,4 +346,88 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         .spacing(14)
         .width(Length::Fill)
         .into()
+}
+
+pub(crate) const VRAM_OFFSET_NOTE_PASCAL_GDDR5: &str =
+    "Nota Pascal/GDDR5: NVML aplica valor bruto (~0.5x efetivo em MCLK real).";
+pub(crate) const VRAM_OFFSET_NOTE_GENERIC: &str =
+    "Nota NVML: o offset de VRAM e aplicado em taxa efetiva bruta reportada pelo driver (a escala MCLK varia conforme GDDR6/GDDR6X/GDDR7).";
+
+pub(crate) fn is_maxwell_or_pascal_gddr5_gpu(gpu_name: &str) -> bool {
+    let upper = gpu_name.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if tokens.contains(&"RTX") {
+        return false;
+    }
+
+    for window in tokens.windows(2) {
+        if matches!(window[0], "GTX" | "GT") {
+            let digits: String = window[1].chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(model) = digits.parse::<u32>() {
+                if (900..=1099).contains(&model) {
+                    return true;
+                }
+            }
+        }
+        if window[0] == "TITAN" && matches!(window[1], "X" | "XP") {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(crate) fn vram_offset_caption(gpu_name: Option<&str>) -> &'static str {
+    match gpu_name {
+        Some(name) if is_maxwell_or_pascal_gddr5_gpu(name) => VRAM_OFFSET_NOTE_PASCAL_GDDR5,
+        _ => VRAM_OFFSET_NOTE_GENERIC,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_offset_caption_shows_gddr5_hint_for_maxwell_and_pascal_gpus() {
+        for name in [
+            "NVIDIA GeForce GTX 1060 6GB",
+            "NVIDIA GeForce GTX 1080 Ti",
+            "NVIDIA GeForce GTX 1050 Ti",
+            "NVIDIA GeForce GTX 970",
+            "NVIDIA GeForce GTX 980M",
+            "NVIDIA GeForce GT 1030",
+            "NVIDIA TITAN Xp",
+        ] {
+            assert_eq!(
+                vram_offset_caption(Some(name)),
+                VRAM_OFFSET_NOTE_PASCAL_GDDR5,
+                "expected Pascal/GDDR5 hint for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn vram_offset_caption_shows_neutral_note_for_turing_ampere_ada_blackwell_and_unknown() {
+        for name in [
+            "NVIDIA GeForce GTX 1660 SUPER",
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 3080",
+            "NVIDIA GeForce RTX 4070",
+            "NVIDIA GeForce RTX 5090",
+            "Unknown GPU",
+            "",
+        ] {
+            assert_eq!(
+                vram_offset_caption(Some(name)),
+                VRAM_OFFSET_NOTE_GENERIC,
+                "expected architecture-neutral note for {name}"
+            );
+        }
+        assert_eq!(vram_offset_caption(None), VRAM_OFFSET_NOTE_GENERIC);
+    }
 }
