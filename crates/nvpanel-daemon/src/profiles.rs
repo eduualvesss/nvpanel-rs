@@ -350,4 +350,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn store_loads_legacy_unversioned_toml_persists_schema_v1_and_rejects_future_schema() {
+        let (store, root) = temp_store("schema_v1");
+        fs::create_dir_all(root.join("profiles")).unwrap();
+
+        let legacy = r#"
+name = "legacy_boot"
+power_limit_mw = 120000
+mem_offset_mhz = 100
+[core]
+mode = "NvmlOffset"
+offset_mhz = 45
+locked_max_clock_mhz = 0
+[core.point_offsets_khz]
+[fan]
+mode = "Auto"
+speed_percent = 0
+[fan_curve]
+hysteresis_c = 3
+critical_temp_c = 85
+[[fan_curve.points]]
+temp_c = 40
+speed_percent = 30
+"#;
+        fs::write(root.join("profiles").join("legacy_boot.toml"), legacy).unwrap();
+        let loaded = store.load("legacy_boot").unwrap();
+        assert_eq!(loaded.name, "legacy_boot");
+
+        store.save(&loaded).unwrap();
+        let saved_raw = fs::read_to_string(root.join("profiles").join("legacy_boot.toml")).unwrap();
+        assert!(saved_raw.contains("schema_version = 1"));
+
+        let future = format!("schema_version = 2\n{legacy}");
+        fs::write(root.join("profiles").join("legacy_boot.toml"), future).unwrap();
+        assert!(matches!(
+            store.load("legacy_boot"),
+            Err(ProfileStoreError::Core(
+                CoreError::UnsupportedProfileSchemaVersion {
+                    found: 2,
+                    max_supported: nvpanel_core::CURRENT_PROFILE_SCHEMA_VERSION,
+                }
+            ))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

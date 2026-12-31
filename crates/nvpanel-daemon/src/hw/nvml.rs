@@ -6,7 +6,7 @@ use crate::hw::nvapi::{NvApi, VfCurveReading};
 use nvml_wrapper::enum_wrappers::device::{
     Clock, PerformanceState, TemperatureSensor, TemperatureThreshold,
 };
-use nvml_wrapper::enums::device::{DeviceArchitecture, FanControlPolicy};
+use nvml_wrapper::enums::device::{DeviceArchitecture, FanControlPolicy, GpuLockedClocksSetting};
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::{Device, Nvml};
 use nvpanel_core::{FanMode, GpuTelemetry};
@@ -103,6 +103,7 @@ pub struct RealGpuBackend {
     gpu_identity: Option<String>,
     nvapi: Option<NvApi>,
     persisted_stock_temp_limit_c: Option<u32>,
+    locked_max_clock_mhz: u32,
 }
 
 impl RealGpuBackend {
@@ -142,6 +143,7 @@ impl RealGpuBackend {
             gpu_identity,
             nvapi,
             persisted_stock_temp_limit_c: cached_stock_temp_limit_c,
+            locked_max_clock_mhz: 0,
         })
     }
 
@@ -674,6 +676,40 @@ impl GpuBackend for RealGpuBackend {
         Ok(())
     }
 
+    fn locked_max_clock_mhz(&self) -> u32 {
+        self.locked_max_clock_mhz
+    }
+
+    fn set_locked_max_clock_mhz(&mut self, max_clock_mhz: u32) -> Result<(), HwError> {
+        let mut dev = self.device()?;
+        match dev.set_gpu_locked_clocks(GpuLockedClocksSetting::Numeric {
+            min_clock_mhz: 0,
+            max_clock_mhz,
+        }) {
+            Ok(()) => {
+                self.locked_max_clock_mhz = max_clock_mhz;
+                Ok(())
+            }
+            Err(NvmlError::NotSupported) => Err(HwError::LockedClocksUnsupported),
+            Err(err) => Err(HwError::Nvml(err.to_string())),
+        }
+    }
+
+    fn reset_locked_clocks(&mut self) -> Result<(), HwError> {
+        let mut dev = self.device()?;
+        match dev.reset_gpu_locked_clocks() {
+            Ok(()) => {
+                self.locked_max_clock_mhz = 0;
+                Ok(())
+            }
+            Err(NvmlError::NotSupported) => {
+                self.locked_max_clock_mhz = 0;
+                Ok(())
+            }
+            Err(err) => Err(HwError::Nvml(err.to_string())),
+        }
+    }
+
     fn restore_snapshot(&mut self, snap: &HardwareSnapshot) -> Result<(), HwError> {
         let mut first_err: Option<HwError> = None;
 
@@ -774,6 +810,8 @@ impl GpuBackend for RealGpuBackend {
             if let Ok(mut dev) = self.device() {
                 if let Err(err) = dev.reset_gpu_locked_clocks() {
                     first_err.get_or_insert(HwError::Nvml(err.to_string()));
+                } else {
+                    self.locked_max_clock_mhz = 0;
                 }
             }
         }
