@@ -5,7 +5,10 @@ use nvpanel_cli::display::{execute_display_command, parse_display_args};
 use nvpanel_cli::kde_proxy::connect_kde;
 use nvpanel_cli::proxy::{connect_daemon, format_dbus_error};
 use nvpanel_cli::runner::{execute_with_lease, parse_run_args};
-use nvpanel_cli::tools::{run_cvt_command, run_gamescope_command, run_recovery_guide_command};
+use nvpanel_cli::tools::{
+    run_cvt_command, run_gamescope_command, run_profiles_validate_command,
+    run_recovery_guide_command,
+};
 use nvpanel_core::FanMode;
 
 fn daemon_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
@@ -59,6 +62,7 @@ fn print_usage() {
     println!("  nvpanel-cli profiles show <name>");
     println!("  nvpanel-cli profiles apply <name>");
     println!("  nvpanel-cli profiles delete <name>");
+    println!("  nvpanel-cli profiles validate <path.toml>");
     println!("  nvpanel-cli leases");
     println!("  nvpanel-cli logs [--daemon|--kde]");
     println!("  nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]");
@@ -231,6 +235,10 @@ async fn run_vf_curve() -> Result<()> {
 }
 
 async fn run_profiles(args: &[String]) -> Result<()> {
+    if matches!(args.first().map(String::as_str), Some("validate")) {
+        return run_profiles_validate_command(&args[1..]);
+    }
+
     let (_conn, proxy) = connect_daemon().await?;
 
     match args.first().map(String::as_str) {
@@ -281,7 +289,9 @@ async fn run_profiles(args: &[String]) -> Result<()> {
             println!("Perfil '{name}' removido.");
             Ok(())
         }
-        _ => bail!("uso: nvpanel-cli profiles <list|show <name>|apply <name>|delete <name>>"),
+        _ => bail!(
+            "uso: nvpanel-cli profiles <list|show <name>|apply <name>|delete <name>|validate <path.toml>>"
+        ),
     }
 }
 

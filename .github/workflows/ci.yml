@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,31 +16,28 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   check:
     name: Build, Lint, and Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils \
-            clang \
-            dbus \
-            desktop-file-utils \
-            libclang-dev \
-            liblcms2-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            lld \
-            llvm-dev \
-            pkg-config \
-            python3 \
-            ripgrep
+            binutils clang dbus desktop-file-utils libclang-dev \
+            liblcms2-dev libx11-dev libx11-xcb-dev lld llvm-dev \
+            pkg-config python3 ripgrep
           if [ ! -e /usr/lib/liblcms2.so.2 ] && [ -e /usr/lib/x86_64-linux-gnu/liblcms2.so.2 ]; then
             sudo ln -s /usr/lib/x86_64-linux-gnu/liblcms2.so.2 /usr/lib/liblcms2.so.2
           fi
@@ -52,8 +49,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run CI gate script
-        run: |
-          chmod +x scripts/ci-check.sh
-          ./scripts/ci-check.sh
+        run: ./scripts/ci-check.sh
